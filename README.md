@@ -50,6 +50,12 @@ craftctl doctor
 craftctl ui
 ```
 
+The same command under the tool's own name, for when `craftctl` is not on your PATH:
+
+```
+python -m blockminion ui
+```
+
 The UI prints a **localhost-only URL containing an ephemeral authentication token**. Open it in your browser; create a mod, inspect its specification, approve it and generate source. The generated workspace is under `%USERPROFILE%\.minecraft-mod-orchestra\projects\<mod_id>` unless you set `CRAFTCTL_HOME`.
 
 ### Run through the CLI instead

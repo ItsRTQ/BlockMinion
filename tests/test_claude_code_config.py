@@ -148,9 +148,22 @@ class Guard(unittest.TestCase):
 
     def test_blocks_user_only_craftctl_in_both_spellings(self):
         for cmd in USER_ONLY:
-            for prefix in ("craftctl", "python -m mod_orchestra.cli"):
+            for prefix in ("craftctl", "python -m mod_orchestra.cli", "python -m blockminion", "py  -m   blockminion"):
                 code, err = self.run_guard({"tool_name": "Bash", "tool_input": {"command": f"{prefix} {cmd} x"}})
                 self.assertEqual(code, 2, f"{prefix} {cmd}"); self.assertIn("USER-ONLY", err)
+
+    def test_the_tools_own_name_is_a_command(self):
+        # `python -m blockminion ui` is the same CLI as `python -m mod_orchestra.cli ui` and `craftctl ui`, and the guard knows it by that name too.
+        import subprocess, sys
+        main = (ROOT / "src/blockminion/__main__.py").read_text(encoding="utf8")
+        self.assertIn("from mod_orchestra.cli import main", main); self.assertIn("raise SystemExit(main())", main)
+        env = dict(__import__("os").environ, PYTHONPATH=str(ROOT / "src"))
+        new = subprocess.run([sys.executable, "-m", "blockminion", "--help"], capture_output=True, text=True, env=env, timeout=60)
+        old = subprocess.run([sys.executable, "-m", "mod_orchestra.cli", "--help"], capture_output=True, text=True, env=env, timeout=60)
+        self.assertEqual(new.returncode, 0, new.stderr); self.assertIn("ui", new.stdout)
+        self.assertEqual(new.stdout.split("\n", 1)[1], old.stdout.split("\n", 1)[1], "the same commands under either name")
+        self.assertEqual(self.run_guard({"tool_name": "Bash", "tool_input": {"command": "python -m blockminion ui"}})[0], 0, "what is not USER-ONLY stays allowed")
+        self.assertEqual(self.run_guard({"tool_name": "Bash", "tool_input": {"command": "ls src/blockminion build"}})[0], 0, "the folder's name next to a word is not the command")
 
     def test_the_requests_that_start_work_are_the_users_too(self):
         marked = cli_user_only()
