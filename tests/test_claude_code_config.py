@@ -152,6 +152,15 @@ class Guard(unittest.TestCase):
                 code, err = self.run_guard({"tool_name": "Bash", "tool_input": {"command": f"{prefix} {cmd} x"}})
                 self.assertEqual(code, 2, f"{prefix} {cmd}"); self.assertIn("USER-ONLY", err)
 
+    def test_an_id_the_tool_makes_is_never_read_as_an_option(self):
+        from unittest.mock import patch
+        from mod_orchestra import state
+        from mod_orchestra.cli import parser
+        with patch.object(state.secrets, "token_urlsafe", side_effect=["-abc", "_abc", "x-y_z"]):
+            self.assertEqual(state._token(18), "x-y_z")
+        self.assertTrue(all(state._token(9)[0] not in "-_" for _ in range(300)))
+        args = parser().parse_args(["decide", state._token(18), "grant"]); self.assertEqual(args.decision, "grant")
+
     def test_the_tools_own_name_is_a_command(self):
         # `python -m blockminion ui` is the same CLI as `python -m mod_orchestra.cli ui` and `craftctl ui`, and the guard knows it by that name too.
         import subprocess, sys
