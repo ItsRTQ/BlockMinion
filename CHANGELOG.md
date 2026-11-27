@@ -2,6 +2,12 @@
 
 ## Unreleased (on `dev` after merge)
 
+- **A worker that asks can be answered**: when a worker stopped with a question, the only choices were to run it again (it asked again)
+  or to take it to the chat. An answer box now sits under the question in Activity and under the waiting task in Tasks: your answer goes
+  into that task's instructions, next to what it asked, and the task is ready to run again.
+- **Nothing is CLI-only by accident**: a test lists every command only the user may run and requires a place in the UI for each, or a
+  stated reason. The gaps it found are written down (recipes, block drops, the creative tab, a mob's body plan after it is added, sounds,
+  block variants after the block is added, accepting outside changes, making a release).
 - **The coder's skills by task, for the tasks the tool writes too**: wiring a model in, registering content and playing animations loaded all
   fifteen coder skills. Their briefs say exactly what to do, so the same choice is now made from them (the core plus what the brief names;
   the rest one tool call away).

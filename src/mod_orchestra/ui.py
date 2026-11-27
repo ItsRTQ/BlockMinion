@@ -477,6 +477,9 @@ def serve(store: Store, port: int = 8765) -> None:
                                                jar=Path(payload["jar"]) if payload.get("jar") else None)
                 if path.startswith("/api/task/"):
                     parts = path.strip("/").split("/")
+                    if len(parts) == 4 and parts[3] == "answer":
+                        from .dispatch import answer_task
+                        return answer_task(store, parts[2], str(payload.get("text") or ""))
                     if len(parts) != 4 or parts[3] != "requeue": raise InputError("Unknown task command")
                     return store.requeue(parts[2], str(payload.get("reason") or "requeued from UI"))
                 if path.startswith("/api/approval/"):
