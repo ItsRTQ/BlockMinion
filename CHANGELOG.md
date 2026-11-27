@@ -2,6 +2,8 @@
 
 ## Unreleased (on `dev` after merge)
 
+- **Fix: an approval id could not be used from the command line about once in 64 times**: ids are random and one that began with "-"
+  was read as an option (`craftctl decide: error: the following arguments are required`). Ids the tool makes no longer start with "-" or "_".
 - **`python -m blockminion ui`**: the tool answers to its own name. A small `blockminion` package forwards to the same CLI, so
   `python -m blockminion <command>`, `python -m mod_orchestra.cli <command>` and `craftctl <command>` are one thing. Reinstall once
   (`python -m pip install -e .`) to get it. The guard blocks the user's own commands under the new name as well.
