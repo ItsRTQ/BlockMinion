@@ -23,7 +23,7 @@ function answerForm(p, task) {   // a worker stopped to ask: the answer goes int
   input.oninput = () => { note.textContent = ""; };
   form.append(input, send, note); return form;
 }
-const isToolCommand = (text) => /^\s*(?:\$\s*)?(?:craftctl|python3?\s+-m\s+mod_orchestra(?:\.cli)?)(?:\s|$)/i.test(text);   // a CLI line: the tool offers those as buttons, the user is never handed one
+const isToolCommand = (text) => /^\s*(?:\$\s*)?(?:craftctl|python3?\s+-m\s+(?:mod_orchestra(?:\.cli)?|blockminion))(?:\s|$)/i.test(text);   // a CLI line: the tool offers those as buttons, the user is never handed one
 function codeLine(text) { const w = el("div", null, "codeline"); const c = el("code", text); const b = el("button", "copy", "mini secondary"); b.onclick = async (e) => { e.preventDefault(); try { await navigator.clipboard.writeText(text); b.textContent = "copied"; setTimeout(() => (b.textContent = "copy"), 1500); } catch { toast("Clipboard blocked; select and copy manually", "bad"); } }; w.append(c, b); return w; }
 const fileUrl = (pid, rel) => `/api/project/${encodeURIComponent(pid)}/file?path=${encodeURIComponent(rel)}&token=${encodeURIComponent(token)}&v=${Date.now()}`;
 

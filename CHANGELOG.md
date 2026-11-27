@@ -2,6 +2,9 @@
 
 ## Unreleased (on `dev` after merge)
 
+- **`python -m blockminion ui`**: the tool answers to its own name. A small `blockminion` package forwards to the same CLI, so
+  `python -m blockminion <command>`, `python -m mod_orchestra.cli <command>` and `craftctl <command>` are one thing. Reinstall once
+  (`python -m pip install -e .`) to get it. The guard blocks the user's own commands under the new name as well.
 - **A worker that asks can be answered**: when a worker stopped with a question, the only choices were to run it again (it asked again)
   or to take it to the chat. An answer box now sits under the question in Activity and under the waiting task in Tasks: your answer goes
   into that task's instructions, next to what it asked, and the task is ready to run again.
