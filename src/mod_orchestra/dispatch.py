@@ -100,6 +100,41 @@ def build_envelope(store: Store, pid: str, task: dict) -> TaskEnvelope:
                         workspace=Path(proj["root"]), packet=packet, extra_instructions=extra, skills=for_task(task["role"], specific, task["id"]))
 
 
+ANSWERABLE = ("coder", "designer", "debugger", "researcher")   # the spec's questions are answered in Spec, the coordinator's in the chat
+MAX_ANSWER = 2000
+
+
+def answer_task(store: Store, task_id: str, text: str) -> dict:
+    """USER-ONLY: answer a worker that stopped to ask something, and let it go on.
+
+    A worker may end WAITING_USER with a question in `needs_user`. Running the task again without the answer only gets
+    the same question, so the answer is written into the task's own instructions (the question it asked, then the user's
+    words) and the task goes back to READY. Nothing runs by itself: the user starts it like any other task."""
+    text = (text or "").strip()
+    if not text:
+        raise InputError("Write your answer")
+    if len(text) > MAX_ANSWER:
+        raise InputError(f"Keep the answer under {MAX_ANSWER} characters")
+    with store.tx() as con:
+        row = con.execute("SELECT project_id, role, state FROM tasks WHERE id=?", (task_id,)).fetchone()
+    if row is None:
+        raise StateError(f"Task not found: {task_id}")
+    if row["role"] not in ANSWERABLE or task_id.endswith(":SPEC") or ":CHAT:" in task_id or ":ASK:" in task_id:
+        raise InputError("This task is not answered here: the spec's questions are answered in Spec, and the chat in the chat")
+    if row["state"] not in ("WAITING_USER", "BLOCKED"):
+        raise StateError(f"Task {task_id} is {row['state']}; only a task that stopped to ask (WAITING_USER or BLOCKED) can be answered")
+    pid = row["project_id"]
+    last = next((r for r in reversed(store.runs(pid)) if r["task_id"] == task_id and isinstance(r.get("handoff"), dict)), None)
+    asked = [" ".join(str(q).split())[:400] for q in ((last or {}).get("handoff") or {}).get("needs_user") or [] if isinstance(q, str) and q.strip()][:8]
+    block = ("\n\n## The user answered what you asked\nThese are the user's own words and they settle the question: go on with the task and do not ask it again.\n"
+             + ("You asked:\n" + "\n".join("- " + q for q in asked) + "\n" if asked else "") + "Their answer:\n" + text + "\n")
+    with store.tx() as con:
+        had = con.execute("SELECT text FROM task_instructions WHERE task_id=?", (task_id,)).fetchone()
+        con.execute("INSERT OR REPLACE INTO task_instructions(task_id, text) VALUES(?,?)", (task_id, (had["text"] if had else "") + block))
+    store.add_event(pid, "user", "TASK_ANSWERED", {"task": task_id, "asked": asked, "answer": text[:300]})
+    return store.requeue(task_id, "answered by the user") | {"answered": True}
+
+
 def apply_outcome(store: Store, pid: str, task: dict, lease: dict, run: dict, result: RunResult) -> dict:
     worker, version = lease["lease_owner"], lease["version"]
     log = str(result.log_path)

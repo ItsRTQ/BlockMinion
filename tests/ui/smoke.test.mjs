@@ -89,6 +89,27 @@ test('Activity never hands the user a command: a worker\'s commands are not show
   assert.equal(box.querySelector('button'), null, 'nothing to copy: it is a question, not a command'); assert.equal(box.querySelector('code'), null);
 });
 
+test('a worker that stopped to ask can be answered where the question is', async () => {
+  const run = {id: 7, state: 'WAITING_USER', role: 'coder', task_id: 'infect:CHANGE:x:7', created_at: 30, finished_at: 40, duration_s: 5, handoff: {scope: 'stopped', needs_user: ['Which block should it drop from?']}};
+  const old = {...run, id: 6, created_at: 10, finished_at: 20};
+  await page.eval(`renderRuns({id: 'infect', runs_all: ${JSON.stringify([old, run])}, evidence: [], tasks: [{id: 'infect:CHANGE:x:7', role: 'coder', state: 'WAITING_USER', title: 'Change x'}]})`);
+  const cards = [...page.$('#runs-list').querySelectorAll('.run')];
+  const latest = cards.find((c) => c.dataset.run === '7'), earlier = cards.find((c) => c.dataset.run === '6');
+  assert.equal(earlier.querySelector('.answer-form'), null, 'only the newest run of the task offers the answer');
+  const form = latest.querySelector('.answer-form'); assert.ok(form, 'the answer box sits under the question');
+  const box = form.querySelector('textarea'), send = form.querySelector('button');
+  const before = page.calls.length; page.click(send);
+  await page.waitFor(() => /Write your answer first/.test(form.textContent), 'an empty answer is refused in place');
+  assert.equal(page.calls.slice(before).filter((c) => c.method === 'POST').length, 0);
+  box.value = ' from the ruby ore '; box.dispatchEvent(new page.w.Event('input')); assert.doesNotMatch(form.textContent, /Write your answer first/);
+  page.click(send);
+  await page.waitFor(() => page.calls.slice(before).some((c) => c.method === 'POST' && /\/api\/task\/.*\/answer$/.test(c.path)), 'the answer is sent');
+  const sent = page.calls.slice(before).find((c) => c.method === 'POST' && /\/answer$/.test(c.path));
+  assert.equal(sent.body.text, 'from the ruby ore'); assert.match(decodeURIComponent(sent.path), /infect:CHANGE:x:7/);
+  await page.eval(`renderRuns({id: 'infect', runs_all: ${JSON.stringify([run])}, evidence: [], tasks: [{id: 'infect:CHANGE:x:7', role: 'coder', state: 'READY', title: 'Change x'}]})`);
+  assert.equal(page.$('#runs-list').querySelector('.answer-form'), null, 'answered: the task is ready and the box is gone');
+});
+
 test('Environment: a model for every role and one per role, saved for the runtime in force', async () => {
   page.click(page.$('#nav-env')); await page.waitFor(() => page.$('#env-role-rows') && page.$('#env-role-rows').querySelectorAll('input').length >= 6, 'a box per role');
   assert.ok(!page.hidden('#env-model-row'), 'the model for every role is offered for Claude Code too');
