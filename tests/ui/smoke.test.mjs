@@ -124,6 +124,8 @@ test('each project in the sidebar has a three-dot menu, and Delete lives there',
   page.click(other.querySelector('.proj-more'));
   assert.ok(menu.hidden, 'one menu at a time'); assert.ok(!other.querySelector('.proj-menu').hidden);
   page.click(page.$('#p-name')); assert.ok(other.querySelector('.proj-menu').hidden, 'a click elsewhere closes it');
+  const del = menu.querySelector('[data-action=delete]');
+  assert.ok(del.classList.contains('is-risky') && !del.classList.contains('danger'), 'red text in the menu, never the filled red button of the dialogs');
   page.click(more); page.click(menu.querySelector('[data-action=delete]'));
   assert.ok(menu.hidden); assert.ok(!page.hidden('#modal-delete'));
   assert.equal(page.$('#del-id').textContent, 'draft', 'the dialog is about the project whose menu was used, not the open one'); assert.notEqual(page.$('#del-name').textContent, '');

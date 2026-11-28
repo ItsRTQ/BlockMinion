@@ -338,4 +338,12 @@ class FrontendConsistency(unittest.TestCase):
         for handler in ("sprites-btn", "sprites-go", "addmob-form", "addmat-form", "addfood-form", "del-go", "theme-save", "pol-all"):
             self.assertRegex(js, re.escape(f'qs("{handler}")') + r"\.(onclick|onsubmit)", f"{handler} has no handler")
         self.assertIn('const addForm = qs("addfeature-form");', js); self.assertIn("addForm.onsubmit", js)
+        # The project menu sits among buttons with strong global styles: `button:active` moves a button (a three-dot button
+        # centred with a transform jumped away under the pointer, so only a click on its very middle landed), and
+        # `button.danger` paints a filled red button (red text on it could not be read).
+        css = (static / "style.css").read_text(encoding="utf8")
+        more = re.search(r"button\.proj-more\{([^}]*)\}", css).group(1)
+        self.assertNotIn("translate", more); self.assertIn("transform:none", more); self.assertIn("margin:auto 0", more)
+        self.assertIn("button.proj-more:active{transform:none}", css); self.assertIn("button.proj-menu-item:active{transform:none}", css)
+        self.assertNotRegex(css, r"proj-menu-item\.danger"); self.assertNotIn('" danger" : "")', js.split("function projectMenu")[1].split("function ")[0])
         self.assertIn("let featureCache", js)
