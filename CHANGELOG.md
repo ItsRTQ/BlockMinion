@@ -2,6 +2,9 @@
 
 ## Unreleased (on `dev` after merge)
 
+- **Fix: the project menu**: the three dots open wherever you click inside their button (a press moved the button from under the
+  pointer, so only its very middle worked), the button is larger, and **Delete project…** is red text like the rest of the menu instead of a
+  filled red block with unreadable text.
 - **Backups**: before a change you are not sure about, make a backup from the project's menu in the sidebar (**Make a backup**, or
   **Backups…** to name it and see the list). Restoring one brings the project back as it was: its files and its record (spec, cards, tasks,
   chat, evidence). A restore first makes a backup of the present, so it can be undone. Build caches and the worlds you played in are not

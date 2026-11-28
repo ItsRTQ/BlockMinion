@@ -129,7 +129,7 @@ function projectMenu(p) {
   const more = el("button", "\u22EE", "proj-more"); more.type = "button"; more.title = "More options"; more.setAttribute("aria-label", `More options for ${p.name}`); more.setAttribute("aria-haspopup", "menu"); more.setAttribute("aria-expanded", "false");
   const menu = el("div", null, "proj-menu"); menu.setAttribute("role", "menu"); menu.hidden = true;
   for (const a of PROJECT_ACTIONS) {
-    const item = el("button", a.label, "proj-menu-item" + (a.danger ? " danger" : "")); item.type = "button"; item.setAttribute("role", "menuitem"); item.dataset.action = a.key;
+    const item = el("button", a.label, "proj-menu-item" + (a.danger ? " is-risky" : "")); item.type = "button"; item.setAttribute("role", "menuitem"); item.dataset.action = a.key;
     item.onclick = (e) => { e.stopPropagation(); closeProjectMenus(); a.run(p); };
     menu.append(item);
   }
