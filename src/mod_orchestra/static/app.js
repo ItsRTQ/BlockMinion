@@ -53,13 +53,20 @@ for (const x of document.querySelectorAll(".modal-close")) x.onclick = () => x.c
 for (const m of document.querySelectorAll(".lightbox")) m.addEventListener("click", (e) => { if (e.target === m && m.id !== "picker") m.classList.add("hidden"); });
 document.addEventListener("keydown", (e) => { if (e.key === "Escape") for (const m of document.querySelectorAll(".lightbox:not(.hidden)")) if (m.id !== "picker") m.classList.add("hidden"); });
 const closeModal = (id) => qs(id).classList.add("hidden");
-qs("p-delete").onclick = () => { if (!lastProject) return; qs("del-confirm").value = ""; qs("del-name").textContent = lastProject.name; qs("del-id").textContent = lastProject.id; qs("del-path").textContent = lastProject.root || ""; qs("modal-delete").classList.remove("hidden"); qs("del-confirm").focus(); };
+let deleteTarget = null;   // the project the Delete dialog is about: the one whose menu was used, open or not
+function askDelete(project) {
+  deleteTarget = { id: project.id, name: project.name, root: project.root || "" };
+  qs("del-confirm").value = ""; qs("del-name").textContent = deleteTarget.name; qs("del-id").textContent = deleteTarget.id; qs("del-path").textContent = deleteTarget.root;
+  qs("modal-delete").classList.remove("hidden"); qs("del-confirm").focus();
+}
 qs("del-go").onclick = async () => {
-  if (!lastProject) return;
+  if (!deleteTarget) return;
   if (qs("del-confirm").value.trim().toUpperCase() !== "DELETE") return toast("Type DELETE to confirm", "bad");
   try {
-    const out = await api(`/api/project/${lastProject.id}/delete`, { confirm: lastProject.id, workspace: qs("del-workspace").checked });
-    closeModal("modal-delete"); toast(`Deleted ${lastProject.id}${out.workspace_removed ? " and its workspace" : ""}.`, "ok");
+    const gone = deleteTarget.id, wasOpen = gone === selected;
+    const out = await api(`/api/project/${gone}/delete`, { confirm: gone, workspace: qs("del-workspace").checked });
+    closeModal("modal-delete"); toast(`Deleted ${gone}${out.workspace_removed ? " and its workspace" : ""}.`, "ok"); deleteTarget = null;
+    if (!wasOpen) return void await renderProjectList();   // another project was deleted: the open one stays open
     selected = null; lastProject = null; await renderProjectList();
     const projects = await api("/api/projects").catch(() => []);
     if (projects.length) await openProject(projects[0].id); else show("new");
@@ -70,6 +77,35 @@ function openLightbox(src, caption) { qs("lightbox-img").src = src; qs("lightbox
 
 // ---------- projects list ----------
 const STAGE_CLASS = { verified: "ok", client: "info", server: "info", build: "warn", model: "purple", source: "warn", spec: "warn", idea: "" };
+// The "more options" menu of a project in the sidebar (the three dots to the right of its status light).
+const PROJECT_ACTIONS = [{ key: "delete", label: "Delete project…", danger: true, run: (p) => askDelete(p) }];
+function closeProjectMenus(except) {
+  for (const w of document.querySelectorAll(".proj-wrap.menu-open")) if (w !== except) { w.classList.remove("menu-open"); w.querySelector(".proj-more").setAttribute("aria-expanded", "false"); w.querySelector(".proj-menu").hidden = true; }
+}
+function projectMenu(p) {
+  const frag = document.createDocumentFragment();
+  const more = el("button", "\u22EE", "proj-more"); more.type = "button"; more.title = "More options"; more.setAttribute("aria-label", `More options for ${p.name}`); more.setAttribute("aria-haspopup", "menu"); more.setAttribute("aria-expanded", "false");
+  const menu = el("div", null, "proj-menu"); menu.setAttribute("role", "menu"); menu.hidden = true;
+  for (const a of PROJECT_ACTIONS) {
+    const item = el("button", a.label, "proj-menu-item" + (a.danger ? " danger" : "")); item.type = "button"; item.setAttribute("role", "menuitem"); item.dataset.action = a.key;
+    item.onclick = (e) => { e.stopPropagation(); closeProjectMenus(); a.run(p); };
+    menu.append(item);
+  }
+  more.onclick = (e) => {
+    e.stopPropagation(); const wrap = more.parentElement, open = !wrap.classList.contains("menu-open");
+    closeProjectMenus(wrap); wrap.classList.toggle("menu-open", open); more.setAttribute("aria-expanded", String(open)); menu.hidden = !open;
+    if (open) menu.querySelector("button")?.focus();
+  };
+  menu.onkeydown = (e) => {
+    const items = [...menu.querySelectorAll("button")], i = items.indexOf(document.activeElement);
+    if (e.key === "Escape") { e.stopPropagation(); closeProjectMenus(); more.focus(); }
+    else if (e.key === "ArrowDown") { e.preventDefault(); items[(i + 1) % items.length].focus(); }
+    else if (e.key === "ArrowUp") { e.preventDefault(); items[(i - 1 + items.length) % items.length].focus(); }
+  };
+  frag.append(more, menu); return frag;
+}
+document.addEventListener("click", () => closeProjectMenus());
+document.addEventListener("keydown", (e) => { if (e.key === "Escape") closeProjectMenus(); });
 async function renderProjectList() {
   const list = qs("project-list"); list.replaceChildren();
   let projects = []; try { projects = await api("/api/projects"); } catch (e) { toast(e.message, "bad"); return; }
@@ -80,7 +116,8 @@ async function renderProjectList() {
     const work = el("div", null, "pwork"); work.hidden = true;
     const left = el("div"); left.append(el("div", p.name, "pname"), el("div", p.status.toLowerCase().replace(/_/g, " "), "pstage"), work);
     const dot = el("span", null, "dot"); dot.style.background = p.status === "GAME_VERIFIED" ? "var(--ok)" : p.status.startsWith("BUILD_PASSED") ? "var(--info)" : p.status === "BUILD_FAILED" ? "var(--bad)" : "var(--dim)";
-    b.append(left, dot); b.onclick = () => openProject(p.id); list.append(b);
+    b.append(left, dot); b.onclick = () => openProject(p.id);
+    const wrap = el("div", null, "proj-wrap"); wrap.append(b, projectMenu(p)); list.append(wrap);
   }
   Activity.render();   // the markers of what is running or just finished
 }
