@@ -2,6 +2,10 @@
 
 ## Unreleased (on `dev` after merge)
 
+- **Backups**: before a change you are not sure about, make a backup from the project's menu in the sidebar (**Make a backup**, or
+  **Backups…** to name it and see the list). Restoring one brings the project back as it was: its files and its record (spec, cards, tasks,
+  chat, evidence). A restore first makes a backup of the present, so it can be undone. Build caches and the worlds you played in are not
+  part of a backup and are never touched. Backups live in `<home>/backups/<project>/`, outside the project's folder.
 - **A menu on each project**: three dots to the right of a project's status light in the sidebar open its options. **Delete project** moved
   there from the project's header, so a project can be deleted without opening it; deleting one that is not open leaves the open one open.
 - **Fix: an approval id could not be used from the command line about once in 64 times**: ids are random and one that began with "-"

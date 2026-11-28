@@ -120,7 +120,7 @@ test('each project in the sidebar has a three-dot menu, and Delete lives there',
   const open = page.$('#p-name').textContent;
   page.click(more);
   assert.equal(more.getAttribute('aria-expanded'), 'true'); assert.ok(!menu.hidden); assert.equal(page.$('#p-name').textContent, open, 'opening the menu does not open the project');
-  assert.deepEqual([...menu.querySelectorAll('[role=menuitem]')].map((b) => b.textContent), ['Delete project\u2026']);
+  assert.deepEqual([...menu.querySelectorAll('[role=menuitem]')].map((b) => b.textContent), ['Make a backup', 'Backups\u2026', 'Delete project\u2026']);
   page.click(other.querySelector('.proj-more'));
   assert.ok(menu.hidden, 'one menu at a time'); assert.ok(!other.querySelector('.proj-menu').hidden);
   page.click(page.$('#p-name')); assert.ok(other.querySelector('.proj-menu').hidden, 'a click elsewhere closes it');
@@ -128,6 +128,30 @@ test('each project in the sidebar has a three-dot menu, and Delete lives there',
   assert.ok(menu.hidden); assert.ok(!page.hidden('#modal-delete'));
   assert.equal(page.$('#del-id').textContent, 'draft', 'the dialog is about the project whose menu was used, not the open one'); assert.notEqual(page.$('#del-name').textContent, '');
   await page.eval('closeModal("modal-delete")');
+});
+
+test('backups from the project menu: make one, see it, restore it, delete it (against the real server)', async () => {
+  await page.eval('renderProjectList()'); await page.waitFor(() => page.$$('#project-list .proj-wrap').length >= 2, 'the list');
+  const wrap = page.$$('#project-list .proj-wrap').find((w) => w.querySelector('.proj').dataset.pid === 'draft');
+  page.click(wrap.querySelector('.proj-more')); page.click(wrap.querySelector('[data-action=backups]'));
+  await page.waitFor(() => !page.hidden('#modal-backups') && /No backups yet/.test(page.$('#bk-list').textContent), 'the empty list');
+  page.$('#bk-note').value = 'before the big change'; page.click(page.$('#bk-make'));
+  await page.waitFor(() => page.$$('#bk-list .bk-row').length === 1, 'the new backup in the list');
+  const row = () => page.$('#bk-list .bk-row');
+  assert.match(row().textContent, /before the big change/); assert.match(row().textContent, /files/); assert.equal(page.$('#bk-note').value, '');
+  const button = (label) => row() && [...row().querySelectorAll('button')].find((b) => b.textContent === label);
+  page.click(button('Restore'));
+  assert.match(row().textContent, /Replace the project with this backup\? A backup of now is made first\./, 'asked in place, no popup');
+  page.click(button('Cancel')); await page.waitFor(() => button('Restore') && !/Replace the project/.test(row().textContent), 'cancelled');
+  page.click(button('Restore')); page.click(button('Yes, restore'));
+  await page.waitFor(() => page.$$('#bk-list .bk-row').length === 2, 'the restore made its own backup of the present first');
+  assert.match(page.$('#bk-list').textContent, /before restoring/); assert.match(page.$('#bk-list').textContent, /made automatically/);
+  for (let left = 2; left > 0; left--) {
+    await page.waitFor(() => button('Delete'), 'the row is drawn'); page.click(button('Delete')); page.click(button('Yes, delete'));
+    await page.waitFor(() => page.$$('#bk-list .bk-row').length === left - 1, 'one fewer');
+  }
+  assert.match(page.$('#bk-list').textContent, /No backups yet/);
+  await page.eval('closeModal("modal-backups")');
 });
 
 test('Environment: a model for every role and one per role, saved for the runtime in force', async () => {

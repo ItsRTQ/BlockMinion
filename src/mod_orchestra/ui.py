@@ -148,6 +148,9 @@ def serve(store: Store, port: int = 8765) -> None:
                     if len(parts) != 4: raise InputError("Unexpected subpath")
                     pid, op = parts[2], parts[3]
                     if op == "runs": return store.runs(pid)
+                    if op == "backups":
+                        from .backups import listing
+                        return listing(store, pid)
                     if op == "guidance": return guidance(store, pid)
                     if op == "gallery": return model_gallery(store, pid)
                     if op == "job": return job_status(pid) or {"job": None, "running": False}
@@ -272,6 +275,17 @@ def serve(store: Store, port: int = 8765) -> None:
                         policy = {k: bool(payload.get(k, False)) for k in AUTOPILOT_DEFAULT}
                         store.set_setting(pid, "autopilot", policy)
                         return policy
+                    if op in ("backup", "restore", "delete-backup"):
+                        from . import backups
+                        with inflight_lock:
+                            cur = inflight.get(pid)
+                            if cur and cur["thread"].is_alive():
+                                raise StateError("A job is still running for this project")
+                        if op == "backup":
+                            return backups.create(store, pid, str(payload.get("note") or ""))
+                        if op == "restore":
+                            return backups.restore(store, pid, str(payload.get("backup") or ""))
+                        return backups.remove(store, pid, str(payload.get("backup") or ""))
                     if op == "delete":
                         from .workflow import delete_project
                         if payload.get("confirm") != pid:
