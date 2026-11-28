@@ -453,6 +453,12 @@
   <label>Type <code>DELETE</code> to confirm <input id="del-confirm" placeholder="DELETE" autocomplete="off"></label>
   <div class="actions"><button type="button" id="del-go" class="danger">Delete</button></div>
 </div></div>
+<div id="modal-backups" class="lightbox hidden"><div class="modal">
+  <div class="modal-head"><h3>Backups of <span id="bk-name"></span></h3><button type="button" class="secondary mini modal-close">✕</button></div>
+  <p class="muted">A backup keeps the project as it is now: its files and its record (spec, cards, tasks, chat, evidence). Make one before a change you are not sure about, and restore it if the change goes wrong. Build caches and the worlds you played in are not part of a backup and are never touched.</p>
+  <div class="form inline"><input id="bk-note" maxlength="200" placeholder="What this backup is (optional)" autocomplete="off"><button type="button" id="bk-make">Make a backup</button></div>
+  <div id="bk-list" class="bk-list"></div>
+</div></div>
 <div id="picker" class="lightbox hidden"><div class="picker-inner">
   <div class="picker-head"><h3 id="picker-title">Drops on death</h3><input id="picker-search" placeholder="Search items and blocks…"></div>
   <div class="picker-cols">

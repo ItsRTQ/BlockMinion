@@ -1,0 +1,122 @@
+"""Backups: a point a project can be brought back to, files and record together."""
+import json
+import zipfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+from mod_orchestra import backups, chat
+from mod_orchestra.dispatch import dispatch
+from mod_orchestra.modmap import request_change
+from mod_orchestra.provider import FakeProvider
+from mod_orchestra.state import StateError
+from mod_orchestra.validation import InputError
+
+from test_art_requests import Base, handoff
+
+
+class Backups(Base):
+    def setUp(self):
+        super().setUp()
+        self.home = Path(self.ws).parent / "backups-home"
+        p = patch.object(backups, "BACKUPS", self.home); p.start(); self.addCleanup(p.stop)
+
+    def snapshot(self):
+        files = {p.relative_to(self.ws).as_posix(): p.read_bytes() for p in sorted(self.ws.rglob("*")) if p.is_file()}
+        rows = backups._rows(self.store, "s_mod")
+        for table in ("events",):   # a backup and a restore are themselves events; compare the rest of the record
+            rows.pop(table)
+        return files, json.dumps(rows, sort_keys=True, default=str)
+
+    def test_a_restore_brings_back_the_files_and_the_record(self):
+        (self.ws / "src/main/java").mkdir(parents=True, exist_ok=True)
+        code = self.ws / "src/main/java/Thing.java"; code.write_text("class Thing { int damage = 2; }", encoding="utf8")
+        chat.send(self.store, "s_mod", "before the risky change")
+        files, record = self.snapshot()
+        made = backups.create(self.store, "s_mod", "  before   the big change ")
+        self.assertEqual(made["note"], "before the big change"); self.assertFalse(made["automatic"]); self.assertGreaterEqual(made["files"], 1)
+        # the risky change: a file edited, one added, one removed, a new task, more chat, a card changed
+        code.write_text("class Thing { int damage = 999; }", encoding="utf8"); (self.ws / "src/main/java/New.java").write_text("class New {}", encoding="utf8")
+        gone = next(p for p in self.ws.rglob("*") if p.is_file() and p != code and "java/New" not in p.as_posix()); gone.unlink()
+        tid = request_change(self.store, "s_mod", "spitter", "much faster")["task"]
+        dispatch(self.store, "s_mod", task_id=tid, provider=FakeProvider(handoff(tid, card=False)))
+        chat.send(self.store, "s_mod", "after")
+        self.assertNotEqual(self.snapshot(), (files, record))
+        out = backups.restore(self.store, "s_mod", made["id"])
+        self.assertEqual(out["restored"], made["id"]); self.assertEqual(self.snapshot(), (files, record), "the same files and the same record as when the backup was made")
+        self.assertEqual(code.read_text(encoding="utf8"), "class Thing { int damage = 2; }"); self.assertFalse((self.ws / "src/main/java/New.java").exists()); self.assertTrue(gone.exists())
+        self.assertNotIn(tid, [t["id"] for t in self.store.tasks("s_mod")])
+        kinds = [e["kind"] for e in self.store.events("s_mod", 5)]; self.assertIn("BACKUP_RESTORED", kinds)
+
+    def test_a_restore_can_be_undone_because_the_present_is_backed_up_first(self):
+        first = backups.create(self.store, "s_mod", "first")
+        marker = self.ws / "notes.txt"; marker.write_text("work I did after", encoding="utf8")
+        out = backups.restore(self.store, "s_mod", first["id"]); self.assertFalse(marker.exists())
+        listed = backups.listing(self.store, "s_mod")
+        undo = next(b for b in listed if b["id"] == out["undo"]); self.assertTrue(undo["automatic"]); self.assertEqual(undo["note"], f"before restoring {first['id']}")
+        backups.restore(self.store, "s_mod", out["undo"])
+        self.assertEqual(marker.read_text(encoding="utf8"), "work I did after")
+
+    def test_caches_and_worlds_are_neither_taken_nor_touched(self):
+        for name in backups.LEFT_OUT:
+            (self.ws / name / "deep").mkdir(parents=True); (self.ws / name / "deep/keep.bin").write_bytes(b"x" * 10)
+        made = backups.create(self.store, "s_mod")
+        with zipfile.ZipFile(self.home / "s_mod" / f"{made['id']}.zip") as z:
+            names = z.namelist()
+        self.assertFalse([n for n in names if n.startswith("workspace/") and n.split("/")[1] in backups.LEFT_OUT]); self.assertIn("state.json", names); self.assertIn("manifest.json", names)
+        (self.ws / "run/deep/world.dat").write_bytes(b"a world made after the backup")
+        backups.restore(self.store, "s_mod", made["id"])
+        self.assertEqual((self.ws / "run/deep/world.dat").read_bytes(), b"a world made after the backup", "a world is never lost to a restore")
+        for name in backups.LEFT_OUT:
+            self.assertTrue((self.ws / name / "deep/keep.bin").exists())
+
+    def test_listing_newest_first_and_deleting_one(self):
+        self.assertEqual(backups.listing(self.store, "s_mod"), [])
+        with patch.object(backups.time, "strftime", side_effect=["20260101-000001", "20260101-000002"]):
+            a = backups.create(self.store, "s_mod", "a"); b = backups.create(self.store, "s_mod", "b")
+        (self.home / "s_mod" / "stranger.zip").write_bytes(b"not a zip")
+        self.assertEqual([x["id"] for x in backups.listing(self.store, "s_mod")], [b["id"], a["id"]])
+        self.assertEqual(backups.remove(self.store, "s_mod", a["id"]), {"deleted": a["id"]})
+        self.assertEqual([x["note"] for x in backups.listing(self.store, "s_mod")], ["b"])
+
+    def test_what_is_refused(self):
+        made = backups.create(self.store, "s_mod")
+        for bad in ("", "../x", "nope", "20260101-000001-abc/../../x"):
+            with self.assertRaises((InputError, StateError), msg=bad):
+                backups.restore(self.store, "s_mod", bad)
+        with self.assertRaises(StateError):
+            backups.create(self.store, "no_such_project")
+        tid = request_change(self.store, "s_mod", "spitter", "x")["task"]
+        with self.store.tx() as con:
+            con.execute("UPDATE tasks SET state='RUNNING' WHERE id=?", (tid,))
+        for act in (lambda: backups.create(self.store, "s_mod"), lambda: backups.restore(self.store, "s_mod", made["id"])):
+            with self.assertRaisesRegex(StateError, "A worker is running"):
+                act()
+        with self.store.tx() as con:
+            con.execute("UPDATE tasks SET state='READY' WHERE id=?", (tid,))
+        # a backup that tries to write outside the workspace, or into a folder a backup does not own, is refused whole
+        evil = self.home / "s_mod" / "20270101-000000-evl.zip"
+        with zipfile.ZipFile(self.home / "s_mod" / f"{made['id']}.zip") as src, zipfile.ZipFile(evil, "w") as z:
+            m = json.loads(src.read("manifest.json")) | {"id": "20270101-000000-evl"}
+            z.writestr("manifest.json", json.dumps(m)); z.writestr("state.json", src.read("state.json")); z.writestr("workspace/../../escaped.txt", "x"); z.writestr("workspace/run/world.dat", "x")
+        before = sorted(p.as_posix() for p in self.ws.rglob("*"))
+        with self.assertRaisesRegex(StateError, "holds a path it should not"):
+            backups.restore(self.store, "s_mod", "20270101-000000-evl")
+        self.assertEqual(sorted(p.as_posix() for p in self.ws.rglob("*")), before); self.assertFalse((self.ws.parent / "escaped.txt").exists())
+
+    def test_a_backup_of_another_shape_is_refused_and_nothing_is_lost(self):
+        made = backups.create(self.store, "s_mod")
+        path = self.home / "s_mod" / f"{made['id']}.zip"
+        with zipfile.ZipFile(path) as src:
+            rows = json.loads(src.read("state.json")); manifest = src.read("manifest.json")
+        rows["tasks"][0]["a_column_from_the_future"] = 1
+        with zipfile.ZipFile(path, "w") as z:
+            z.writestr("manifest.json", manifest); z.writestr("state.json", json.dumps(rows))
+        tasks = len(self.store.tasks("s_mod"))
+        with self.assertRaisesRegex(StateError, "another version of the tool"):
+            backups.restore(self.store, "s_mod", made["id"])
+        self.assertEqual(len(self.store.tasks("s_mod")), tasks, "the record is replaced whole or not at all")
+
+
+if __name__ == "__main__":
+    unittest.main()

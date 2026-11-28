@@ -78,7 +78,49 @@ function openLightbox(src, caption) { qs("lightbox-img").src = src; qs("lightbox
 // ---------- projects list ----------
 const STAGE_CLASS = { verified: "ok", client: "info", server: "info", build: "warn", model: "purple", source: "warn", spec: "warn", idea: "" };
 // The "more options" menu of a project in the sidebar (the three dots to the right of its status light).
-const PROJECT_ACTIONS = [{ key: "delete", label: "Delete project…", danger: true, run: (p) => askDelete(p) }];
+const PROJECT_ACTIONS = [
+  { key: "backup", label: "Make a backup", run: (p) => makeBackup(p, "") },
+  { key: "backups", label: "Backups…", run: (p) => openBackups(p) },
+  { key: "delete", label: "Delete project…", danger: true, run: (p) => askDelete(p) },
+];
+// Backups: a point the project can be brought back to (its files and its record).
+let backupsOf = null;
+const bytes = (n) => n >= 1048576 ? (n / 1048576).toFixed(1) + " MB" : Math.max(1, Math.round((n || 0) / 1024)) + " KB";
+async function makeBackup(p, note) {
+  try { const b = await api(`/api/project/${p.id}/backup`, { note }); toast(`Backup made of ${p.name} (${b.files} files)`, "ok"); return b; }
+  catch (e) { toast(e.message, "bad"); return null; }
+}
+async function openBackups(p) {
+  backupsOf = { id: p.id, name: p.name }; qs("bk-name").textContent = p.name; qs("bk-note").value = "";
+  qs("modal-backups").classList.remove("hidden"); await drawBackups();
+}
+async function drawBackups() {
+  const list = qs("bk-list"), p = backupsOf; list.replaceChildren();
+  let items = []; try { items = await api(`/api/project/${p.id}/backups`); } catch (e) { list.append(el("div", e.message, "bad")); return; }
+  if (!items.length) { list.append(el("div", "No backups yet.", "muted")); return; }
+  for (const b of items) {
+    const row = el("div", null, "bk-row"); row.dataset.backup = b.id;
+    const when = new Date((b.created_at || 0) * 1000).toLocaleString();
+    const text = el("div", null, "bk-text"); text.append(el("div", b.note || (b.automatic ? "Automatic backup" : "Backup"), "bk-note"),
+      el("div", `${when} · ${b.files} files · ${bytes(b.zip_bytes)} · ${(b.status || "").toLowerCase().replace(/_/g, " ")}${b.automatic ? " · made automatically" : ""}`, "muted bk-meta"));
+    const acts = el("div", null, "bk-acts");
+    const ask = (question, label, run) => {   // asked in place, no popup: the row turns into the question
+      acts.replaceChildren(el("span", question, "bk-ask"), btn(label, run, "mini danger"), btn("Cancel", () => drawBackups(), "mini secondary"));
+    };
+    acts.append(
+      btn("Restore", () => ask("Replace the project with this backup? A backup of now is made first.", "Yes, restore", async () => {
+        try { const out = await api(`/api/project/${p.id}/restore`, { backup: b.id }); toast(`${p.name} is back to this backup. To undo, restore the automatic backup made just now.`, "ok");
+          await drawBackups(); await renderProjectList(); if (selected === p.id) await openProject(p.id); return out; }
+        catch (e) { toast(e.message, "bad"); await drawBackups(); }
+      }), "mini"),
+      btn("Delete", () => ask("Delete this backup?", "Yes, delete", async () => {
+        try { await api(`/api/project/${p.id}/delete-backup`, { backup: b.id }); } catch (e) { toast(e.message, "bad"); }
+        await drawBackups();
+      }), "mini secondary"));
+    row.append(text, acts); list.append(row);
+  }
+}
+qs("bk-make").onclick = async () => { if (!backupsOf) return; if (await makeBackup(backupsOf, qs("bk-note").value.trim())) { qs("bk-note").value = ""; await drawBackups(); } };
 function closeProjectMenus(except) {
   for (const w of document.querySelectorAll(".proj-wrap.menu-open")) if (w !== except) { w.classList.remove("menu-open"); w.querySelector(".proj-more").setAttribute("aria-expanded", "false"); w.querySelector(".proj-menu").hidden = true; }
 }
