@@ -2,6 +2,8 @@
 
 ## Unreleased (on `dev` after merge)
 
+- **A menu on each project**: three dots to the right of a project's status light in the sidebar open its options. **Delete project** moved
+  there from the project's header, so a project can be deleted without opening it; deleting one that is not open leaves the open one open.
 - **Fix: an approval id could not be used from the command line about once in 64 times**: ids are random and one that began with "-"
   was read as an option (`craftctl decide: error: the following arguments are required`). Ids the tool makes no longer start with "-" or "_".
 - **`python -m blockminion ui`**: the tool answers to its own name. A small `blockminion` package forwards to the same CLI, so

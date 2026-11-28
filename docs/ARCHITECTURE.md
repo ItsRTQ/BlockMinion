@@ -187,6 +187,8 @@ Every project now ships GeckoLib and the 3D support classes from generation (`ne
 
 **The UI can do what the CLI can.** The tool is meant to be usable with no terminal. `tests/test_ui_parity.py` reads every command whose help says USER-ONLY and requires a route that the server has and a page calls (same name, or the one in `SAME_AS`), or an entry in `CLI_ONLY` with the reason. The entries marked GAP there are what the UI cannot do yet.
 
+**The project menu.** Each row of the sidebar's project list is a `.proj-wrap` holding the row button and, beside it (never inside it: a button cannot hold a button), a `.proj-more` three-dot button and its `.proj-menu` (`projectMenu` in `app.js`; actions in `PROJECT_ACTIONS`). One menu is open at a time; a click elsewhere or Escape closes it; arrows move between items. Delete is an entry there: `askDelete(project)` opens the same typed-confirmation dialog for the project whose menu was used (`deleteTarget`), which need not be the open one.
+
 ## Files in the chat (pictures, text, PDFs)
 
 The user can attach files to a chat message (`attachments.py`; UI: Attach, drop, or paste a screenshot; CLI: `craftctl chat <project> "text" --attach FILE…`). A file is uploaded on its own (`POST chat-attach`, base64, one per request), kept in the project at `attachments/att-<n>.<ext>` and indexed in the project setting `chat_attachments` ({id, name, kind, path, bytes, message}); it waits (visible as a chip, removable with `chat-detach`, surviving a reload) until a message claims it, and from then on it belongs to that message (`chat.meta.attachments`) and cannot be removed.

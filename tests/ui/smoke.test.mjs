@@ -110,6 +110,26 @@ test('a worker that stopped to ask can be answered where the question is', async
   assert.equal(page.$('#runs-list').querySelector('.answer-form'), null, 'answered: the task is ready and the box is gone');
 });
 
+test('each project in the sidebar has a three-dot menu, and Delete lives there', async () => {
+  await page.eval('renderProjectList()'); await page.waitFor(() => page.$$('#project-list .proj-wrap').length >= 2, 'the list');
+  assert.equal(page.$('#p-delete'), null, 'the Delete button left the project header');
+  const wraps = page.$$('#project-list .proj-wrap'), wrap = wraps.find((w) => w.querySelector('.proj').dataset.pid === 'draft'), other = wraps.find((w) => w !== wrap);
+  const more = wrap.querySelector('.proj-more'), menu = wrap.querySelector('.proj-menu');
+  assert.equal(more.textContent, '\u22EE'); assert.match(more.getAttribute('aria-label'), /More options for /); assert.equal(more.getAttribute('aria-expanded'), 'false'); assert.ok(menu.hidden);
+  assert.ok(more.compareDocumentPosition(wrap.querySelector('.proj .dot')) & 2, 'the dots come after the status light');
+  const open = page.$('#p-name').textContent;
+  page.click(more);
+  assert.equal(more.getAttribute('aria-expanded'), 'true'); assert.ok(!menu.hidden); assert.equal(page.$('#p-name').textContent, open, 'opening the menu does not open the project');
+  assert.deepEqual([...menu.querySelectorAll('[role=menuitem]')].map((b) => b.textContent), ['Delete project\u2026']);
+  page.click(other.querySelector('.proj-more'));
+  assert.ok(menu.hidden, 'one menu at a time'); assert.ok(!other.querySelector('.proj-menu').hidden);
+  page.click(page.$('#p-name')); assert.ok(other.querySelector('.proj-menu').hidden, 'a click elsewhere closes it');
+  page.click(more); page.click(menu.querySelector('[data-action=delete]'));
+  assert.ok(menu.hidden); assert.ok(!page.hidden('#modal-delete'));
+  assert.equal(page.$('#del-id').textContent, 'draft', 'the dialog is about the project whose menu was used, not the open one'); assert.notEqual(page.$('#del-name').textContent, '');
+  await page.eval('closeModal("modal-delete")');
+});
+
 test('Environment: a model for every role and one per role, saved for the runtime in force', async () => {
   page.click(page.$('#nav-env')); await page.waitFor(() => page.$('#env-role-rows') && page.$('#env-role-rows').querySelectorAll('input').length >= 6, 'a box per role');
   assert.ok(!page.hidden('#env-model-row'), 'the model for every role is offered for Claude Code too');
