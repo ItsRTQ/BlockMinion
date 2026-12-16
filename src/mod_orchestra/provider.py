@@ -43,6 +43,7 @@ class TaskEnvelope:
     workspace: Path
     packet: str                 # bounded handoff packet from capabilities.handoff (already redacted)
     extra_instructions: str = ""
+    skills: list | None = None  # the skills this run loads (skillset.for_task); None: the role's own list
 
 
 @dataclass
@@ -95,8 +96,8 @@ def validate_handoff(obj: object) -> list[str]:
                  for c in obj.get("checks_run", []))
         if not ok:
             problems.append("evidence.level BUILD_PASS requires a gradle command with exit_code 0 in checks_run")
-    # DONE + needs_user is legitimate: the worker's part is finished and the user's next steps
-    # (request-build/decide/build/evidence) follow. WAITING_USER means the worker itself is blocked.
+    # DONE + needs_user is legitimate: the worker's part is finished and it has something to ask the user.
+    # WAITING_USER means the worker itself is blocked until the user answers.
     return problems
 
 
@@ -109,20 +110,22 @@ Finish your reply with exactly one fenced block tagged `handoff` containing a JS
  "checks_run": [{"command": "...", "exit_code": 0}],
  "evidence": {"level": "STATIC|BUILD_PASS|BUILD_FAILED|NONE", "pointer": "<log/jar/path or note>"},
  "risks": ["..."], "unknowns": ["..."],
- "needs_user": ["<exact craftctl command the user must run, if any>"],
+ "needs_user": ["<a question or a decision only the user can give, in plain words; empty when there is none>"],
  "needs": [{"role": "coder", "what": "<what must exist that does not>", "why": "<why your task needs it>", "target": "<the item/mob/block id or card it belongs to, if any>"}],
  "next_agent": "<role or none>"}
 ```
-Status: DONE = your part is complete (list the user's next craftctl steps under needs_user);
-WAITING_USER = you cannot continue until the user acts; BLOCKED = missing information; FAILED = you could not do it.
+Status: DONE = your part is complete; WAITING_USER = you cannot continue until the user answers what you put under needs_user;
+BLOCKED = missing information; FAILED = you could not do it.
+`needs_user` is for the user's own words only: a question, a choice between options, something to try and report. Never a
+command: the tool itself offers the user every next step (approve, build, test, release) as a button, so do not list them.
 A limitation is work, not a stop: when what you were asked to build on does not exist yet (a mechanic, an entity, a moment the
 code never emits, a thing to animate), do not fake it and do not stop silently: report status BLOCKED with `needs` saying what
 must exist and why; the controller has it made by the right role and runs you again right after, with it in place.
 Rules: you are running with the project workspace as your current directory. Only claim BUILD_PASS if you ran
 `./gradlew build` (or `gradlew.bat build`) here and it exited 0. Never claim client/server/in-game results.
 Never run `craftctl approve-spec|request-build|decide|build|evidence|delete|release|new`, nor the commands that ask for work in the user's name
-(`craftctl chat|ask|change|animate|make-3d|modify-model|dispatch|gametest` and the like: what the CLI help marks USER-ONLY); list them under
-needs_user instead. Do not modify files outside this workspace.
+(`craftctl chat|ask|change|animate|make-3d|modify-model|dispatch|gametest` and the like: what the CLI help marks USER-ONLY), under either
+name of the tool (`craftctl …`, `python -m mod_orchestra.cli …` or `python -m blockminion …`). Do not modify files outside this workspace.
 """
 
 _HANDOFF_RE = re.compile(r"```handoff[ \t]*\n(.*?)```", re.S)
@@ -279,8 +282,18 @@ def parse_gemini_stream(raw: str) -> dict:
     return rec
 
 
+MODEL_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9 ._()\[\]:\-]{0,79}")   # what a CLI prints for a model: a name, an alias, a display string
+ROLES_WITH_TASKS = ("coordinator", "interpreter", "planner", "coder", "designer", "debugger", "researcher")   # the roles the tool gives tasks to
+
+
 class AgentProvider:
     name = "abstract"
+    model: str | None = None              # the runtime's model for every role; None lets the CLI choose
+    role_models: dict | None = None       # {role: model}: one role on another model (a cheaper one to talk, a stronger one to build)
+
+    def model_for(self, role: str) -> str | None:
+        """The model a run of this role asks for: the role's own, else the runtime's, else none (the CLI's default)."""
+        return (self.role_models or {}).get(role) or self.model or None
 
     def run(self, envelope: TaskEnvelope, log_path: Path) -> RunResult:  # synchronous, one worker
         raise NotImplementedError
@@ -302,10 +315,14 @@ class FakeProvider(AgentProvider):
         return RunResult(self.exit_code, self.duration_s, log_path, self.reply, handoff, errors)
 
 
-def _load_agent_definitions() -> dict:
-    """Agent JSON for `claude --agents`, with each role's skill inlined (no .claude/ dir in the workspace)."""
+def _load_agent_definitions(only: str | None = None, skills: list | None = None) -> dict:
+    """Agent JSON for `claude --agents`, with each role's skill inlined (no .claude/ dir in the workspace).
+    `only` keeps one role: a run is one role, and the other eleven definitions are text it pays for and never uses.
+    `skills` (with `only`) loads those of the role's skills instead of all of them and lists the rest by name."""
     agents = {}
     for path in sorted((RESOURCES / "agents").glob("*.md")):
+        if only is not None and path.stem != only:
+            continue
         text = path.read_text(encoding="utf8")
         head, _, body = text.partition("\n---\n")
         fm: dict[str, str] = {}
@@ -315,10 +332,17 @@ def _load_agent_definitions() -> dict:
         name = fm.get("name") or path.stem
         prompt = body.strip()
         preload = [l.strip()[2:] for l in head.splitlines() if l.strip().startswith("- ")] or [name]
+        later = []
+        if only is not None and skills is not None:   # a run with a known subject: the role's skills it touches, in the role's order
+            later = [sk for sk in preload if sk not in skills]
+            preload = [sk for sk in preload if sk in skills]
         for sk in preload:
             skill = RESOURCES / "skills" / sk / "SKILL.md"
             if skill.is_file():
                 prompt += "\n\n# Preloaded skill: " + sk + "\n" + skill.read_text(encoding="utf8")
+        if later:
+            from .skillset import later_block
+            prompt += later_block(later)
         entry = {"description": fm.get("description", name), "prompt": prompt}
         if fm.get("tools"):
             entry["tools"] = [t.strip() for t in fm["tools"].split(",") if t.strip()]
@@ -334,7 +358,8 @@ def _settings_for_run(guard: Path) -> dict:
                  "Bash(python *)", "Bash(python3 *)", "Bash(git status*)", "Bash(git diff*)", "Bash(mkdir *)",
                  "PowerShell(./gradlew *)", "PowerShell(.\\\\gradlew.bat *)", "PowerShell(gradlew.bat *)", "PowerShell(Get-FileHash *)",
                  "PowerShell(python *)", "PowerShell(python3 *)", "PowerShell(git status*)", "PowerShell(git diff*)",
-                 "Read", "Edit", "Write", "Grep", "Glob", "mcp__minecraft-orchestra__*", "mcp__blockbench__*"):
+                 "Read", "Edit", "Write", "Grep", "Glob", "mcp__minecraft-orchestra__*", "mcp__blockbench__*",
+                 "WebSearch", "WebFetch"):   # only the researcher's role lists the web tools; a headless run cannot be asked to allow them
         if rule not in base["permissions"]["allow"]:
             base["permissions"]["allow"].append(rule)
     base["hooks"] = {"PreToolUse": [{"matcher": "Bash|PowerShell|Write|Edit|MultiEdit",
@@ -346,15 +371,20 @@ class ClaudeCodeProvider(AgentProvider):
     """Runs one bounded worker with the user's installed Claude Code (`claude -p`), their session and subscription."""
     name = "claude-code"
 
-    def __init__(self, binary: str | None = None, timeout: int = AGENT_TIMEOUT, max_turns: int = AGENT_MAX_TURNS):
+    def __init__(self, binary: str | None = None, timeout: int = AGENT_TIMEOUT, max_turns: int = AGENT_MAX_TURNS, model: str | None = None):
         self.binary = binary or os.environ.get("CRAFTCTL_CLAUDE_BIN") or shutil.which("claude")
         self.timeout, self.max_turns = timeout, max_turns
+        self.model = model or os.environ.get("CRAFTCTL_CLAUDE_MODEL") or None   # none: the account's own default, as before
 
     def available(self) -> bool:
         return bool(self.binary) and Path(self.binary).exists() if self.binary and os.sep in self.binary else bool(self.binary)
 
     def _materialize(self, tmp: Path, envelope: TaskEnvelope | None = None) -> tuple[Path, Path, Path]:
-        agents = tmp / "agents.json"; agents.write_text(json.dumps(_load_agent_definitions()), encoding="utf8")
+        only = envelope.role if envelope is not None else None   # the run's own role, alone: no other role is described to it
+        defs = _load_agent_definitions(only, envelope.skills if envelope is not None else None)
+        if only is not None and only not in defs:
+            raise StateError(f"unknown role {only!r}; known: {', '.join(sorted(_load_agent_definitions()))}")
+        agents = tmp / "agents.json"; agents.write_text(json.dumps(defs), encoding="utf8")
         guard = RESOURCES / "hooks" / "guard.py"
         settings = tmp / "settings.json"; settings.write_text(json.dumps(_settings_for_run(guard), indent=1), encoding="utf8")
         servers = {"minecraft-orchestra": {"command": "python", "args": ["-m", "mod_orchestra.cli", "mcp"], "env": {"CRAFTCTL_HOME": str(HOME)}}}
@@ -376,6 +406,9 @@ class ClaudeCodeProvider(AgentProvider):
             cmd = [self.binary, "-p", "--agent", envelope.role, "--agents", str(agents),
                    "--settings", str(settings), "--mcp-config", str(mcp), "--strict-mcp-config",
                    "--permission-mode", "acceptEdits", "--max-turns", str(self.max_turns), "--output-format", "stream-json", "--verbose"]
+            model = self.model_for(envelope.role)
+            if model:   # every agent file says `model: inherit`, so the session's model is the role's model
+                cmd += ["--model", model]
             env = controlled_env({"CRAFTCTL_HOME": str(HOME), "CLAUDE_PROJECT_DIR": str(envelope.workspace)})
             for passthrough in ("HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "XDG_CONFIG_HOME"):
                 if passthrough in os.environ:
@@ -405,12 +438,11 @@ class ClaudeCodeProvider(AgentProvider):
         return RunResult(record["exit_code"], record["duration_s"], log_path, raw, handoff, errors, session_id, cost, turns, record["killed"])
 
 
-def _role_prompt(role: str) -> str:
+def _role_prompt(role: str, skills: list | None = None) -> str:
     """The role's agent definition with its skills inlined, as plain prompt text (for runtimes without `--agents`)."""
-    agents = _load_agent_definitions()
-    entry = agents.get(role)
+    entry = _load_agent_definitions(role, skills).get(role)
     if entry is None:
-        raise StateError(f"unknown role {role!r}; known: {', '.join(sorted(agents))}")
+        raise StateError(f"unknown role {role!r}; known: {', '.join(sorted(_load_agent_definitions()))}")
     return f"# You are the `{role}` worker\n{entry['description']}\n\n{entry['prompt']}"
 
 
@@ -454,7 +486,7 @@ class GeminiCliProvider(AgentProvider):
     def run(self, envelope: TaskEnvelope, log_path: Path) -> RunResult:
         if not self.binary:
             raise StateError("Gemini CLI (`gemini`) not found on PATH. Install Gemini CLI or set CRAFTCTL_GEMINI_BIN.")
-        prompt = _role_prompt(envelope.role) + "\n\n" + envelope.packet + "\n" + envelope.extra_instructions + HANDOFF_INSTRUCTIONS
+        prompt = _role_prompt(envelope.role, envelope.skills) + "\n\n" + envelope.packet + "\n" + envelope.extra_instructions + HANDOFF_INSTRUCTIONS
         settings_path = envelope.workspace / self.SETTINGS_REL
         previous = settings_path.read_text(encoding="utf8") if settings_path.is_file() else None
         try:
@@ -466,8 +498,9 @@ class GeminiCliProvider(AgentProvider):
         try:
             cmd = [self.binary, "--prompt", "Carry out the task described in the input below, in this workspace. Finish with the handoff block.",
                    "--output-format", "stream-json", "--approval-mode", self.approval_mode, "--skip-trust"]
-            if self.model:
-                cmd += ["--model", self.model]
+            model = self.model_for(envelope.role)
+            if model:
+                cmd += ["--model", model]
             env = controlled_env({"CRAFTCTL_HOME": str(HOME)})
             for passthrough in ("HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "XDG_CONFIG_HOME", "GEMINI_API_KEY", "GOOGLE_API_KEY",
                                 "GOOGLE_CLOUD_PROJECT", "GOOGLE_APPLICATION_CREDENTIALS", "NO_BROWSER"):
@@ -531,7 +564,7 @@ class AntigravityCliProvider(GeminiCliProvider):
     def run(self, envelope: TaskEnvelope, log_path: Path) -> RunResult:
         if not self.binary:
             raise StateError("Antigravity CLI (`agy`) not found on PATH. Install it from antigravity.google or set CRAFTCTL_AGY_BIN.")
-        prompt = _role_prompt(envelope.role) + "\n\n" + envelope.packet + "\n" + envelope.extra_instructions + HANDOFF_INSTRUCTIONS
+        prompt = _role_prompt(envelope.role, envelope.skills) + "\n\n" + envelope.packet + "\n" + envelope.extra_instructions + HANDOFF_INSTRUCTIONS
         settings_path = envelope.workspace / self.SETTINGS_REL
         task_path = envelope.workspace / self.TASK_REL
         previous = settings_path.read_text(encoding="utf8") if settings_path.is_file() else None
@@ -546,8 +579,9 @@ class AntigravityCliProvider(GeminiCliProvider):
             cmd = [self.binary, "--prompt",
                    f"Read {self.TASK_REL.as_posix()} in this workspace (the same text may also arrive on stdin) and carry out the task it describes. Finish with the handoff block.",
                    "--output-format", "stream-json", "--dangerously-skip-permissions", "--print-timeout", f"{self.timeout}s"]
-            if self.model:   # opt-in: without it agy picks its own default, which some accounts cannot use for every call
-                cmd += ["--model", self.model]
+            model = self.model_for(envelope.role)
+            if model:   # opt-in: without it agy picks its own default, which some accounts cannot use for every call
+                cmd += ["--model", model]
             env = controlled_env({"CRAFTCTL_HOME": str(HOME)})
             for passthrough in ("HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "XDG_CONFIG_HOME", "GEMINI_API_KEY", "GOOGLE_API_KEY",
                                 "GOOGLE_CLOUD_PROJECT", "GOOGLE_APPLICATION_CREDENTIALS", "NO_BROWSER"):

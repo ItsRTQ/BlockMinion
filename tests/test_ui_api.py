@@ -107,6 +107,21 @@ class UiApi(unittest.TestCase):
         code, out = self.call("/api/settings", {"provider": None})
         self.assertEqual((code, out["saved"]), (200, None))
 
+    def test_2c_a_model_per_role_belongs_to_the_runtime_in_force(self):
+        self.call("/api/settings", {"provider": None})
+        out = self.call("/api/settings")[1]
+        self.assertEqual(out["provider"], "claude-code"); self.assertEqual(out["role_models"], {}); self.assertIn("coordinator", out["roles"]); self.assertIn("coder", out["roles"])
+        code, out = self.call("/api/settings", {"role_models": {"coordinator": " light-one ", "coder": "strong[1m]", "designer": ""}})
+        self.assertEqual((code, out["role_models"]), (200, {"coordinator": "light-one", "coder": "strong[1m]"}))
+        self.assertEqual(self.call("/api/settings", {"role_models": {"coder": ""}})[1]["role_models"], {"coordinator": "light-one"}, "an empty model puts the role back; the others stay")
+        for bad in ({"wizard": "x"}, {"coder": "bad; rm -rf /"}, {"coder": 3}, ["coder"], {"coder": "x" * 81}):
+            self.assertEqual(self.call("/api/settings", {"role_models": bad})[0], 400, bad)
+        self.assertEqual(self.call("/api/settings")[1]["role_models"], {"coordinator": "light-one"}, "a refused save changes nothing")
+        self.call("/api/settings", {"provider": "gemini-cli"})
+        self.assertEqual(self.call("/api/settings")[1]["role_models"], {}, "another runtime has its own names")
+        self.call("/api/settings", {"provider": None})
+        self.assertEqual(self.call("/api/settings", {"role_models": {"coordinator": None}})[1]["role_models"], {})
+
     def test_the_ui_kit_is_served_and_loads_before_the_app(self):
         """kit.js (dialogs, refresh guard, activity banner) must be reachable, never cached, and run before app.js, which uses it."""
         import urllib.request
@@ -320,7 +335,15 @@ class FrontendConsistency(unittest.TestCase):
         used = set(re.findall(r'qs\("([a-zA-Z0-9_-]+)"\)', js))
         missing = sorted(u for u in used if u not in ids)
         self.assertEqual(missing, [], f"app.js references ids absent from index.html: {missing}")
-        for handler in ("sprites-btn", "sprites-go", "addmob-form", "addmat-form", "addfood-form", "p-delete", "del-go", "theme-save", "pol-all"):
+        for handler in ("sprites-btn", "sprites-go", "addmob-form", "addmat-form", "addfood-form", "del-go", "theme-save", "pol-all"):
             self.assertRegex(js, re.escape(f'qs("{handler}")') + r"\.(onclick|onsubmit)", f"{handler} has no handler")
         self.assertIn('const addForm = qs("addfeature-form");', js); self.assertIn("addForm.onsubmit", js)
+        # The project menu sits among buttons with strong global styles: `button:active` moves a button (a three-dot button
+        # centred with a transform jumped away under the pointer, so only a click on its very middle landed), and
+        # `button.danger` paints a filled red button (red text on it could not be read).
+        css = (static / "style.css").read_text(encoding="utf8")
+        more = re.search(r"button\.proj-more\{([^}]*)\}", css).group(1)
+        self.assertNotIn("translate", more); self.assertIn("transform:none", more); self.assertIn("margin:auto 0", more)
+        self.assertIn("button.proj-more:active{transform:none}", css); self.assertIn("button.proj-menu-item:active{transform:none}", css)
+        self.assertNotRegex(css, r"proj-menu-item\.danger"); self.assertNotIn('" danger" : "")', js.split("function projectMenu")[1].split("function ")[0])
         self.assertIn("let featureCache", js)

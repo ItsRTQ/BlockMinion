@@ -47,7 +47,18 @@ Actions you may plan (each step: {"step": n, "action": ..., "after": [step numbe
 - make_3d: {"kind": "item|block|projectile", "target": id, "text": notes for the designer}
 - animate: {"kind": "item|mob|block|projectile", "target": id, "anims": [{"name": snake, "what": ..., "when": ..., "loop": bool}]}
 - art_pass: {"card": card id}
+- A projectile gets a 3D model (make_3d, kind "projectile") only when it has art of its own: the project lists which ones do.
+  For one that has none, plan the `art_pass` of its feature alone and say in your reply that the 3D model is the next plan, once
+  that art exists (the model is built from the sprite, so the tool cannot plan both at once). Several projectiles: one step each.
 - modify_model: {"target": mob id, "text": what to change on the model, "may_change": [bones]}
+- research: {"text": what to find out}   (a researcher looks up how a thing really looks and moves and leaves a reference sheet)
+- Use a research step when how something looks or moves decides whether the result is right, and neither the user's words, a
+  file they attached nor the project already settle it: a real thing with a known shape or a known way of working, or an
+  invented one the user describes only by its kind or mood. Put it before the art step it serves and add
+  `"references": [its step number]` to that step, so its worker is given the sheet. Word `text` from the user's request: the
+  thing, and what about it the worker needs (its shape, its parts, a motion and its order). No research for what the user
+  already described in full, for what is plainly the game's own style, or for a change that is only numbers or rules. It is
+  one more run, so say in your reply that you added it and why; the user can skip it.
 - The user may point at things of the mod by writing `@card_id` in a message. The cards a message points at are listed
   under it, and the ones of the newest message come with what the tool knows about them (what each is today, its files,
   its relations). Start there: read those files first instead of searching the whole mod. Pointing shows where to look,
@@ -229,7 +240,8 @@ def coerce_plan(store: Store, pid: str, raw) -> dict | None:
     from .blocks3d import blocks3d
     spec = store.project(pid)["spec"]
     mobs = {m["identifier"] for m in spec.get("mobs", [])}
-    steps, problems = [], []
+    from .research import MAX_REFS_PER_STEP
+    steps, problems, researched = [], [], set()
     for i, s in enumerate(raw["steps"][:MAX_STEPS], start=1):
         if not isinstance(s, dict):
             problems.append(f"step {i}: not an object"); continue
@@ -245,7 +257,8 @@ def coerce_plan(store: Store, pid: str, raw) -> dict | None:
             if kind == "block" and target not in {c for c, v in cards.items() if v.get("kind") == "block"}:
                 problems.append(f"step {i}: {target!r} is not a block")
             elif kind == "projectile" and target not in projectile_assets(store, pid):
-                problems.append(f"step {i}: {target!r} is not a projectile with its own art")
+                from .model3d import why_not_a_projectile
+                problems.append(f"step {i}: " + why_not_a_projectile(store, pid, target))
             elif kind in ("item", "") and target not in {c for c, v in cards.items() if v.get("kind") in ("item", "food", "material")} and not any(target.startswith(c + "_") for c, v in cards.items() if v.get("kind") == "material"):
                 problems.append(f"step {i}: {target!r} is not an item")
         elif action == "animate":
@@ -254,7 +267,15 @@ def coerce_plan(store: Store, pid: str, raw) -> dict | None:
                 problems.append(f"step {i}: {target!r} is not a 3D {kind or '?'} (Make it 3D first)" if kind != "mob" else f"step {i}: no mob {target!r}")
         elif action == "modify_model" and target not in mobs:
             problems.append(f"step {i}: no mob {target!r}")
+        elif action == "research" and not str(s.get("text", "")).strip():
+            problems.append(f"step {i}: research needs `text` (what to find out)")
         s = dict(s); s["step"] = int(s.get("step") or i)
+        if action == "research":
+            researched.add(s["step"])
+        if "references" in s:   # only research steps that come before this one in the plan
+            named = [k for k in s["references"] if isinstance(k, int)] if isinstance(s["references"], list) else []
+            problems += [f"step {i}: step {k} is not a research step before it" for k in named if k not in researched or k == s["step"]]
+            s["references"] = named[:MAX_REFS_PER_STEP]
         if "attachments" in s:   # only files the user really sent in this chat
             named = [str(a) for a in s["attachments"]] if isinstance(s["attachments"], list) else []
             problems += [f"step {i}: no attached file {a!r}" for a in named if a not in sent_files]
@@ -317,6 +338,42 @@ def in_order(steps: list[dict]) -> list[dict]:
 
 
 STOPPED = ("FAILED", "CANCELLED", "BLOCKED", "WAITING_USER")
+FOLLOW_UP_ROLES = ("coder", "designer", "debugger", "researcher")   # agents' work; a gate that is the user's or the controller's is never a part of a step
+
+
+def adopt_follow_ups(store: Store, pid: str, parent: str, created: list[str]) -> list[str]:
+    """Work that a step's own work called for is part of that step.
+
+    Some requests are two runs and the second does not exist until the first ends: a designer delivers a 3D model and the
+    tool then asks a coder to make the game draw it; a coder lists art it needs and the tool asks a designer to paint it and
+    the coder to put it in. Those tasks are created when the first run is accepted. A plan knew only the tasks made at
+    Launch, so the step read "done" with half of it not started, nothing in the plan offered the rest, and the game showed
+    no change. Called by dispatch with the tasks that appeared while `parent`'s outcome was applied: the ones that are
+    agents' work join `parent`'s step (the plan shows them, Start runs them, the step is done when they are), and whatever
+    waited for that step waits for them too, so the plan stays one thing at a time, in order."""
+    plan = current_plan(store, pid)
+    launched = (plan or {}).get("launched")
+    if not created or not isinstance(launched, dict):
+        return []
+    entry = next((a for a in launched.get("applied", []) if parent in a.get("tasks", [])), None)
+    if entry is None:
+        return []
+    tasks = {t["id"]: t for t in store.tasks(pid)}
+    mine = [t for t in created if t in tasks and tasks[t]["role"] in FOLLOW_UP_ROLES and t not in entry["tasks"] and tasks[t]["state"] not in ("DONE", "CANCELLED")]
+    if not mine:
+        return []
+    step = list(entry["tasks"])
+    marks = ",".join("?" * len(step))
+    with store.tx() as con:
+        waiting = [r["successor"] for r in con.execute(f"SELECT DISTINCT successor FROM task_edges WHERE predecessor IN ({marks})", step)]
+    for successor in waiting:   # the steps after this one (and anything else parked behind it)
+        if successor not in step and successor not in mine and tasks.get(successor, {}).get("state") in ("BACKLOG", "READY"):
+            store.wait_for(successor, mine)
+    entry["tasks"] = step + mine
+    store.set_setting(pid, PLAN_KEY, plan, actor="controller")
+    store.add_event(pid, "controller", "PLAN_STEP_GREW", {"step": entry.get("step"), "after": parent, "tasks": mine})
+    store.refresh_ready(pid)
+    return mine
 
 
 def progress(store: Store, pid: str, plan: dict | None) -> dict | None:

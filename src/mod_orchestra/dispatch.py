@@ -95,8 +95,44 @@ def build_envelope(store: Store, pid: str, task: dict) -> TaskEnvelope:
     specific = store.task_instructions(task["id"])
     if specific:
         extra = extra + "\n\n## Task-specific instructions\n" + specific
+    from .skillset import for_task
     return TaskEnvelope(project_id=pid, task_id=task["id"], role=task["role"], title=task["title"],
-                        workspace=Path(proj["root"]), packet=packet, extra_instructions=extra)
+                        workspace=Path(proj["root"]), packet=packet, extra_instructions=extra, skills=for_task(task["role"], specific, task["id"]))
+
+
+ANSWERABLE = ("coder", "designer", "debugger", "researcher")   # the spec's questions are answered in Spec, the coordinator's in the chat
+MAX_ANSWER = 2000
+
+
+def answer_task(store: Store, task_id: str, text: str) -> dict:
+    """USER-ONLY: answer a worker that stopped to ask something, and let it go on.
+
+    A worker may end WAITING_USER with a question in `needs_user`. Running the task again without the answer only gets
+    the same question, so the answer is written into the task's own instructions (the question it asked, then the user's
+    words) and the task goes back to READY. Nothing runs by itself: the user starts it like any other task."""
+    text = (text or "").strip()
+    if not text:
+        raise InputError("Write your answer")
+    if len(text) > MAX_ANSWER:
+        raise InputError(f"Keep the answer under {MAX_ANSWER} characters")
+    with store.tx() as con:
+        row = con.execute("SELECT project_id, role, state FROM tasks WHERE id=?", (task_id,)).fetchone()
+    if row is None:
+        raise StateError(f"Task not found: {task_id}")
+    if row["role"] not in ANSWERABLE or task_id.endswith(":SPEC") or ":CHAT:" in task_id or ":ASK:" in task_id:
+        raise InputError("This task is not answered here: the spec's questions are answered in Spec, and the chat in the chat")
+    if row["state"] not in ("WAITING_USER", "BLOCKED"):
+        raise StateError(f"Task {task_id} is {row['state']}; only a task that stopped to ask (WAITING_USER or BLOCKED) can be answered")
+    pid = row["project_id"]
+    last = next((r for r in reversed(store.runs(pid)) if r["task_id"] == task_id and isinstance(r.get("handoff"), dict)), None)
+    asked = [" ".join(str(q).split())[:400] for q in ((last or {}).get("handoff") or {}).get("needs_user") or [] if isinstance(q, str) and q.strip()][:8]
+    block = ("\n\n## The user answered what you asked\nThese are the user's own words and they settle the question: go on with the task and do not ask it again.\n"
+             + ("You asked:\n" + "\n".join("- " + q for q in asked) + "\n" if asked else "") + "Their answer:\n" + text + "\n")
+    with store.tx() as con:
+        had = con.execute("SELECT text FROM task_instructions WHERE task_id=?", (task_id,)).fetchone()
+        con.execute("INSERT OR REPLACE INTO task_instructions(task_id, text) VALUES(?,?)", (task_id, (had["text"] if had else "") + block))
+    store.add_event(pid, "user", "TASK_ANSWERED", {"task": task_id, "asked": asked, "answer": text[:300]})
+    return store.requeue(task_id, "answered by the user") | {"answered": True}
 
 
 def apply_outcome(store: Store, pid: str, task: dict, lease: dict, run: dict, result: RunResult) -> dict:
@@ -178,6 +214,19 @@ def apply_outcome(store: Store, pid: str, task: dict, lease: dict, run: dict, re
         from .chat import receive
         h = h | {"chat": receive(store, pid, task["id"], h)}
         status = "DONE"   # a coordinator's question is still a finished turn
+    if ":RESEARCH:" in task["id"] and status == "DONE":
+        from .research import receive as receive_reference
+        from .validation import InputError
+        try:
+            ref = receive_reference(store, pid, task["id"], h)
+        except (InputError, StateError) as exc:
+            error = f"reference rejected: {exc}"
+            store.set_task_state(task["id"], worker, version, "FAILED", error=error[:500])
+            store.finish_run(run["id"], state="FAILED", exit_code=result.exit_code, duration_s=result.duration_s, log_path=log,
+                             session_id=result.session_id, cost_usd=result.cost_usd, turns=result.turns, handoff=h, error=error)
+            return {"task_state": "FAILED", "error": error, "handoff": h}
+        h = h | {"research": ref}
+        h["changed_files"] = []   # a reference sheet is not the mod's source: it reopens no build and voids no evidence
     if ":ASK:" in task["id"] and status == "DONE":
         from .ask import apply_plan
         from .validation import InputError
@@ -385,8 +434,11 @@ def provider_for(store: Store | None) -> AgentProvider:
     saved = store.get_global("provider") if store is not None else None
     provider = provider_by_name(saved) if saved else provider_from_env()
     model = store.get_global("model:" + provider.name) if store is not None else None   # chosen in the UI, per runtime
-    if model and isinstance(provider, GeminiCliProvider):   # also covers AntigravityCliProvider
+    if model and not isinstance(provider, FakeProvider):
         provider.model = str(model)
+    roles = store.get_global("role_models:" + provider.name) if store is not None else None   # {role: model}, per runtime
+    if isinstance(roles, dict) and not isinstance(provider, FakeProvider):
+        provider.role_models = {str(r): str(m) for r, m in roles.items() if m}
     return provider
 
 
@@ -417,12 +469,21 @@ def dispatch(store: Store, pid: str, *, task_id: str | None = None, provider: Ag
         store.release(task["id"], worker, lease["version"], f"provider error: {exc}")
         store.finish_run(run["id"], state="FAILED", exit_code=None, duration_s=None, log_path=str(log_path), error=str(exc)[:500])
         raise
+    existed = {t["id"] for t in store.tasks(pid)}
     outcome = apply_outcome(store, pid, task, lease, run, result)
     store.refresh_ready(pid)
+    try:   # work this run called for (wire a model, paint and place art) belongs to the plan step it came from
+        from .chat import adopt_follow_ups
+        adopt_follow_ups(store, pid, task["id"], [t["id"] for t in store.tasks(pid) if t["id"] not in existed])
+    except Exception as exc:
+        store.add_event(pid, "controller", "PLAN_NOTE_FAILED", {"task": task["id"], "error": str(exc)[:200]})
     try:   # a step of the chat's plan ended: the chat says so (never at the cost of the run's own result)
         from .chat import note_progress
         files = (outcome.get("handoff") or {}).get("changed_files") or []
-        note_progress(store, pid, task["id"], f"{len(files)} file{'' if len(files) == 1 else 's'} changed" if files else "")
+        sheet = (outcome.get("handoff") or {}).get("research")
+        note = (f"reference sheet on {sheet['subject']} at {sheet['path']}, from {sheet['sources']} source{'' if sheet['sources'] == 1 else 's'}" if sheet
+                else f"{len(files)} file{'' if len(files) == 1 else 's'} changed" if files else "")
+        note_progress(store, pid, task["id"], note)
     except Exception as exc:
         store.add_event(pid, "controller", "PLAN_NOTE_FAILED", {"task": task["id"], "error": str(exc)[:200]})
     return {"run": run["id"], "task": task["id"], "role": task["role"], "provider": provider.name,

@@ -79,6 +79,40 @@ class AgentFiles(unittest.TestCase):
                     for word in ("approve", "decide", "build_project", "evidence", "delete"):
                         self.assertNotIn(word, tool.removeprefix("mcp__minecraft-orchestra__orchestra_diagnose_"))
 
+    def test_the_coordinator_cannot_start_another_agent(self):
+        # The coordinator is the chat: it talks and proposes a plan, and every step of that plan waits for the user's click.
+        # With the Agent tool a chat turn could start a worker that edits the project before Launch, outside the task board
+        # (no task, no lease, no handoff). No role needs that tool: the controller dispatches tasks, agents do not.
+        shipped = ROOT / "src/mod_orchestra/resources/claude/agents"
+        for folder in (AGENTS, shipped):
+            for path in folder.glob("*.md"):
+                tools = [t.strip() for t in frontmatter(path)["tools"].split(",")]
+                self.assertNotIn("Agent", tools, f"{path}: no role may start another agent"); self.assertNotIn("Task", tools, path)
+            coordinator = frontmatter(folder / "coordinator.md")
+            self.assertFalse(re.search(r"\b(Edit|Write|Bash|PowerShell)\b", coordinator["tools"]), "the coordinator only reads")
+            body = (folder / "coordinator.md").read_text(encoding="utf8")
+            self.assertNotIn("delegate to", body); self.assertIn("never as a command", body); self.assertNotIn("python -m mod_orchestra.cli", body)
+            self.assertEqual(body, (shipped / "coordinator.md").read_text(encoding="utf8"), "both copies of the coordinator are the same")
+            skill = (folder.parent / "skills/coordinator/SKILL.md").read_text(encoding="utf8")
+            self.assertNotIn("Delegation envelopes", skill)
+            self.assertEqual(skill, (shipped.parent / "skills/coordinator/SKILL.md").read_text(encoding="utf8"))
+
+    def test_no_agent_is_asked_to_hand_the_user_a_command(self):
+        # The user never runs the CLI: every next step is a button. An agent that ends with "run craftctl build" gives them
+        # a line they cannot use; what it may ask is a question or a decision, in plain words.
+        from mod_orchestra.provider import HANDOFF_INSTRUCTIONS
+        self.assertNotIn("exact craftctl command", HANDOFF_INSTRUCTIONS); self.assertNotIn("next craftctl steps", HANDOFF_INSTRUCTIONS)
+        self.assertIn("Never a\ncommand", HANDOFF_INSTRUCTIONS); self.assertIn("as a button", HANDOFF_INSTRUCTIONS)
+        shipped = ROOT / "src/mod_orchestra/resources/claude"
+        for base in (ROOT / ".claude", shipped):
+            for path in sorted((base / "agents").glob("*.md")) + sorted((base / "skills").glob("*/SKILL.md")):
+                text = path.read_text(encoding="utf8")
+                for phrase in ("exact command for the user", "(exact commands)", "propose the exact commands", "give the user the exact"):
+                    self.assertNotIn(phrase, text, f"{path}: still tells the agent to hand the user a command")
+                self.assertEqual(text, (shipped / path.relative_to(base)).read_text(encoding="utf8"), f"{path}: the two copies differ")
+            for path in (base / "agents").glob("*.md"):
+                self.assertRegex(path.read_text(encoding="utf8"), r"never write a command for the user|never as a command to run", path)
+
     def test_only_coder_class_roles_can_edit(self):
         editors = {p.stem for p in AGENTS.glob("*.md") if re.search(r"\b(Edit|Write)\b", frontmatter(p)["tools"])}
         self.assertEqual(editors, {"coder", "designer", "world-builder", "debugger", "researcher"})
@@ -114,9 +148,31 @@ class Guard(unittest.TestCase):
 
     def test_blocks_user_only_craftctl_in_both_spellings(self):
         for cmd in USER_ONLY:
-            for prefix in ("craftctl", "python -m mod_orchestra.cli"):
+            for prefix in ("craftctl", "python -m mod_orchestra.cli", "python -m blockminion", "py  -m   blockminion"):
                 code, err = self.run_guard({"tool_name": "Bash", "tool_input": {"command": f"{prefix} {cmd} x"}})
                 self.assertEqual(code, 2, f"{prefix} {cmd}"); self.assertIn("USER-ONLY", err)
+
+    def test_an_id_the_tool_makes_is_never_read_as_an_option(self):
+        from unittest.mock import patch
+        from mod_orchestra import state
+        from mod_orchestra.cli import parser
+        with patch.object(state.secrets, "token_urlsafe", side_effect=["-abc", "_abc", "x-y_z"]):
+            self.assertEqual(state._token(18), "x-y_z")
+        self.assertTrue(all(state._token(9)[0] not in "-_" for _ in range(300)))
+        args = parser().parse_args(["decide", state._token(18), "grant"]); self.assertEqual(args.decision, "grant")
+
+    def test_the_tools_own_name_is_a_command(self):
+        # `python -m blockminion ui` is the same CLI as `python -m mod_orchestra.cli ui` and `craftctl ui`, and the guard knows it by that name too.
+        import subprocess, sys
+        main = (ROOT / "src/blockminion/__main__.py").read_text(encoding="utf8")
+        self.assertIn("from mod_orchestra.cli import main", main); self.assertIn("raise SystemExit(main())", main)
+        env = dict(__import__("os").environ, PYTHONPATH=str(ROOT / "src"))
+        new = subprocess.run([sys.executable, "-m", "blockminion", "--help"], capture_output=True, text=True, env=env, timeout=60)
+        old = subprocess.run([sys.executable, "-m", "mod_orchestra.cli", "--help"], capture_output=True, text=True, env=env, timeout=60)
+        self.assertEqual(new.returncode, 0, new.stderr); self.assertIn("ui", new.stdout)
+        self.assertEqual(new.stdout.split("\n", 1)[1], old.stdout.split("\n", 1)[1], "the same commands under either name")
+        self.assertEqual(self.run_guard({"tool_name": "Bash", "tool_input": {"command": "python -m blockminion ui"}})[0], 0, "what is not USER-ONLY stays allowed")
+        self.assertEqual(self.run_guard({"tool_name": "Bash", "tool_input": {"command": "ls src/blockminion build"}})[0], 0, "the folder's name next to a word is not the command")
 
     def test_the_requests_that_start_work_are_the_users_too(self):
         marked = cli_user_only()

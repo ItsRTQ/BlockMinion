@@ -1,0 +1,191 @@
+"""Backups: a point a project can be brought back to.
+
+Before a change the user is not sure about, they make a backup; if the change goes wrong, they restore it and the
+project is what it was: the same files and the same record (spec, cards, tasks, chat, evidence, what coders made).
+A backup is one zip under `<home>/backups/<project>/`, outside the workspace, holding
+
+- `workspace/…`: the project's files, without what is rebuilt or is not the mod's (`.gradle`, `build`, `run`), and
+- `state.json`: every row of the Footprint that belongs to the project, table by table.
+
+Restoring first makes a backup of the present state (so a restore can itself be undone), then puts the files and the rows
+back. The folders a backup leaves out are left as they are on disk: the Gradle caches stay, and so do the worlds in `run`.
+Evidence comes back with the files it was recorded for, so what it says is still true of them; the build output itself is
+not in a backup, and the next build makes it again.
+
+USER-ONLY, both ways. Nothing here runs while a worker of the project is running: its files would be half written.
+"""
+from __future__ import annotations
+
+import json
+import shutil
+import time
+import zipfile
+from pathlib import Path
+
+from .config import HOME
+from .state import Store, StateError, _token
+from .validation import InputError
+
+BACKUPS = HOME / "backups"
+LEFT_OUT = (".gradle", "build", "run")          # top-level folders of a workspace that a backup neither takes nor replaces
+FORMAT = 1
+MAX_NOTE = 200
+BY_PROJECT = ("events", "tasks", "approvals", "evidence", "runs", "project_settings", "feature_cards", "chat")
+BY_TASK = {"task_instructions": ("task_id",), "task_edges": ("predecessor", "successor")}
+
+
+def _folder(pid: str) -> Path:
+    return BACKUPS / pid
+
+
+def _busy(store: Store, pid: str) -> None:
+    running = [t["id"] for t in store.tasks(pid) if t["state"] in ("LEASED", "RUNNING")]
+    if running:
+        raise StateError(f"A worker is running ({running[0]}): wait for it to finish, its files are being written")
+
+
+def _rows(store: Store, pid: str) -> dict:
+    """Every row of the project, by table. Columns are kept by name, so a later version of the tool can tell what it is given."""
+    out: dict[str, list[dict]] = {}
+    with store.tx() as con:
+        out["projects"] = [dict(r) for r in con.execute("SELECT * FROM projects WHERE id=?", (pid,))]
+        for table in BY_PROJECT:
+            out[table] = [dict(r) for r in con.execute(f"SELECT * FROM {table} WHERE project_id=? ORDER BY rowid", (pid,))]
+        for table, cols in BY_TASK.items():
+            where = " OR ".join(f"{c} IN (SELECT id FROM tasks WHERE project_id=?)" for c in cols)
+            out[table] = [dict(r) for r in con.execute(f"SELECT * FROM {table} WHERE {where} ORDER BY rowid", (pid,) * len(cols))]
+    return out
+
+
+def _files(root: Path):
+    if not root.is_dir():
+        return
+    for path in sorted(root.rglob("*")):
+        rel = path.relative_to(root)
+        if rel.parts[0] in LEFT_OUT or not path.is_file() or path.is_symlink():
+            continue
+        yield path, rel.as_posix()
+
+
+def create(store: Store, pid: str, note: str = "", *, automatic: bool = False) -> dict:
+    """USER-ONLY: make a backup of the project as it is now."""
+    project = store.project(pid)
+    note = " ".join((note or "").split())[:MAX_NOTE]
+    _busy(store, pid)
+    root = Path(project["root"])
+    bid = time.strftime("%Y%m%d-%H%M%S") + "-" + _token(3).lower().replace("-", "x").replace("_", "x")
+    folder = _folder(pid); folder.mkdir(parents=True, exist_ok=True)
+    target, partial = folder / f"{bid}.zip", folder / f"{bid}.zip.part"
+    count = size = 0
+    manifest = {"format": FORMAT, "id": bid, "project": pid, "name": project["name"], "status": project["status"], "note": note,
+                "automatic": automatic, "created_at": time.time(), "left_out": list(LEFT_OUT)}
+    try:
+        with zipfile.ZipFile(partial, "w", zipfile.ZIP_DEFLATED) as z:
+            for path, rel in _files(root):
+                z.write(path, "workspace/" + rel); count += 1; size += path.stat().st_size
+            z.writestr("state.json", json.dumps(_rows(store, pid), sort_keys=True))
+            z.writestr("manifest.json", json.dumps(manifest | {"files": count, "bytes": size}, sort_keys=True))
+        partial.replace(target)
+    finally:
+        partial.unlink(missing_ok=True)
+    store.add_event(pid, "user", "BACKUP_MADE", {"backup": bid, "files": count, "note": note, "automatic": automatic})
+    return manifest | {"files": count, "bytes": size, "zip_bytes": target.stat().st_size}
+
+
+def _path(pid: str, bid: str) -> Path:
+    if not bid or any(c not in "abcdefghijklmnopqrstuvwxyz0123456789-" for c in bid):
+        raise InputError("That is not a backup id")
+    path = _folder(pid) / f"{bid}.zip"
+    if not path.is_file():
+        raise StateError(f"No backup {bid!r} of {pid}")
+    return path
+
+
+def listing(store: Store, pid: str) -> list[dict]:
+    """The project's backups, newest first."""
+    store.project(pid)
+    out = []
+    for path in sorted(_folder(pid).glob("*.zip"), reverse=True) if _folder(pid).is_dir() else []:
+        try:
+            with zipfile.ZipFile(path) as z:
+                m = json.loads(z.read("manifest.json"))
+        except (zipfile.BadZipFile, KeyError, ValueError, OSError):
+            continue   # not one of ours, or damaged: never offered
+        if m.get("project") == pid and m.get("id") == path.stem:
+            out.append({k: m.get(k) for k in ("id", "name", "status", "note", "automatic", "created_at", "files", "bytes")} | {"zip_bytes": path.stat().st_size})
+    return out
+
+
+def remove(store: Store, pid: str, bid: str) -> dict:
+    """USER-ONLY: delete one backup."""
+    store.project(pid)
+    _path(pid, bid).unlink()
+    store.add_event(pid, "user", "BACKUP_DELETED", {"backup": bid})
+    return {"deleted": bid}
+
+
+def _put_back(con, pid: str, rows: dict) -> None:
+    """Replace the project's rows with the backup's, inside one transaction (all of it or none of it)."""
+    known = {t: [(r["name"], r["type"].upper(), r["pk"]) for r in con.execute(f"PRAGMA table_info({t})")] for t in ("projects", *BY_PROJECT, *BY_TASK)}
+    for table, items in rows.items():
+        if table not in known:
+            raise StateError(f"This backup holds a table this version does not have ({table}): it was made by another version of the tool")
+        names = {n for n, _, _ in known[table]}
+        strange = sorted({k for item in items for k in item} - names)
+        if strange:
+            raise StateError(f"This backup holds columns this version does not have ({table}: {', '.join(strange)}): it was made by another version of the tool")
+    if len(rows.get("projects") or []) != 1 or rows["projects"][0].get("id") != pid:
+        raise StateError("This backup is not of this project")
+    for table, cols in BY_TASK.items():
+        con.execute(f"DELETE FROM {table} WHERE " + " OR ".join(f"{c} IN (SELECT id FROM tasks WHERE project_id=?)" for c in cols), (pid,) * len(cols))
+    for table in ("project_settings", "chat", "feature_cards", "runs", "evidence", "approvals", "events", "tasks"):
+        con.execute(f"DELETE FROM {table} WHERE project_id=?", (pid,))
+    con.execute("DELETE FROM projects WHERE id=?", (pid,))
+    for table in ("projects", "tasks", "task_edges", "task_instructions", "events", "approvals", "evidence", "runs", "project_settings", "feature_cards", "chat"):
+        counters = {n for n, kind, pk in known[table] if pk and kind == "INTEGER"}   # ids the database hands out
+        for item in rows.get(table) or []:
+            cols = list(item)
+            taken = counters and any(con.execute(f"SELECT 1 FROM {table} WHERE {c}=?", (item[c],)).fetchone() for c in counters if c in item)
+            if taken:   # another project was given this number since (it can happen after an earlier restore): this row gets a new one
+                cols = [c for c in cols if c not in counters]
+            con.execute(f"INSERT INTO {table}({','.join(cols)}) VALUES({','.join('?' * len(cols))})", [item[c] for c in cols])
+
+
+def restore(store: Store, pid: str, bid: str) -> dict:
+    """USER-ONLY: bring the project back to a backup. The present state is backed up first, so this can be undone."""
+    project = store.project(pid)
+    source = _path(pid, bid)
+    _busy(store, pid)
+    root = Path(project["root"]).resolve()
+    with zipfile.ZipFile(source) as z:
+        manifest = json.loads(z.read("manifest.json")); rows = json.loads(z.read("state.json"))
+        if manifest.get("project") != pid or manifest.get("format") != FORMAT:
+            raise StateError("This backup is not of this project, or was made by another version of the tool")
+        names = [n for n in z.namelist() if n.startswith("workspace/") and not n.endswith("/")]
+        for n in names:   # nothing leaves the workspace, and nothing lands in a folder a backup does not own
+            rel = Path(n[len("workspace/"):])
+            if rel.is_absolute() or ".." in rel.parts or not rel.parts or rel.parts[0] in LEFT_OUT:
+                raise StateError(f"This backup holds a path it should not ({n})")
+        safety = create(store, pid, f"before restoring {bid}", automatic=True)
+        staging = _folder(pid) / f".restoring-{bid}"
+        if staging.exists():
+            shutil.rmtree(staging)
+        try:
+            for n in names:
+                dest = staging / n[len("workspace/"):]
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                with z.open(n) as src, open(dest, "wb") as out:
+                    shutil.copyfileobj(src, out)
+            with store.tx() as con:
+                _put_back(con, pid, rows)
+            root.mkdir(parents=True, exist_ok=True)
+            for entry in list(root.iterdir()):
+                if entry.name in LEFT_OUT:
+                    continue
+                shutil.rmtree(entry) if entry.is_dir() and not entry.is_symlink() else entry.unlink()
+            for entry in (list(staging.iterdir()) if staging.is_dir() else []):
+                shutil.move(str(entry), str(root / entry.name))
+        finally:
+            shutil.rmtree(staging, ignore_errors=True)
+    store.add_event(pid, "user", "BACKUP_RESTORED", {"backup": bid, "files": len(names), "undo": safety["id"]})
+    return {"restored": bid, "files": len(names), "status": store.project(pid)["status"], "undo": safety["id"], "note": manifest.get("note", "")}

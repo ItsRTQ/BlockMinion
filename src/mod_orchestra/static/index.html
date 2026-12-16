@@ -45,9 +45,14 @@
     <section id="view-env" class="view hidden">
       <header class="page-head"><h1>Environment</h1><p>What this machine can do. Nothing here changes your system.</p></header>
       <div class="card" id="runtime-card">
-        <div class="card-head"><h3>Agent runtime</h3><p>Which installed CLI runs every agent (interpreter, coder, designer, debugger). Saved on this machine; <code>--provider</code> on the command line overrides it for one call.</p></div>
+        <div class="card-head"><h3>Agent runtime</h3><p>Which installed CLI runs every agent (coordinator, interpreter, coder, designer, debugger, researcher), and on which model. Saved on this machine; <code>--provider</code> on the command line overrides it for one call.</p></div>
         <div class="form inline"><select id="env-provider"></select><span id="env-provider-note" class="muted"></span></div>
         <div class="form inline hidden" id="env-model-row"><input id="env-model" type="text" maxlength="80" spellcheck="false" placeholder="Model (optional) — leave empty to let the CLI choose; list yours with: agy models"><button id="env-model-save" class="mini">Save model</button></div>
+        <details id="env-roles"><summary>A model per role (optional)</summary>
+          <p class="muted">Each role can run on its own model: a lighter one where the work is talking and planning, a stronger one where it is building. An empty box uses the model above. Write the name the way this runtime's CLI accepts it.</p>
+          <div id="env-role-rows" class="role-models"></div>
+          <div class="form inline"><button id="env-roles-save" class="mini">Save role models</button><span id="env-roles-note" class="muted"></span></div>
+        </details>
       </div>
       <div id="env-grid" class="grid"></div>
     </section>
@@ -55,7 +60,7 @@
     <section id="view-project" class="view hidden">
       <header class="page-head project-head">
         <div><div class="eyebrow" id="p-id"></div><h1 id="p-name"></h1></div>
-        <div class="head-meta"><span class="pill" id="p-status"></span><span class="muted" id="p-cost"></span><button id="p-delete" class="secondary mini danger" type="button">Delete project</button></div>
+        <div class="head-meta"><span class="pill" id="p-status"></span><span class="muted" id="p-cost"></span></div>
       </header>
 
       <div class="tabs" id="tabs">
@@ -447,6 +452,12 @@
   <label class="check"><input type="checkbox" id="del-workspace" checked><span>Also delete the workspace folder on disk</span><small id="del-path" class="mono"></small></label>
   <label>Type <code>DELETE</code> to confirm <input id="del-confirm" placeholder="DELETE" autocomplete="off"></label>
   <div class="actions"><button type="button" id="del-go" class="danger">Delete</button></div>
+</div></div>
+<div id="modal-backups" class="lightbox hidden"><div class="modal">
+  <div class="modal-head"><h3>Backups of <span id="bk-name"></span></h3><button type="button" class="secondary mini modal-close">✕</button></div>
+  <p class="muted">A backup keeps the project as it is now: its files and its record (spec, cards, tasks, chat, evidence). Make one before a change you are not sure about, and restore it if the change goes wrong. Build caches and the worlds you played in are not part of a backup and are never touched.</p>
+  <div class="form inline"><input id="bk-note" maxlength="200" placeholder="What this backup is (optional)" autocomplete="off"><button type="button" id="bk-make">Make a backup</button></div>
+  <div id="bk-list" class="bk-list"></div>
 </div></div>
 <div id="picker" class="lightbox hidden"><div class="picker-inner">
   <div class="picker-head"><h3 id="picker-title">Drops on death</h3><input id="picker-search" placeholder="Search items and blocks…"></div>

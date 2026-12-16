@@ -10,6 +10,20 @@ const btn = (label, onClick, cls) => { const b = el("button", label, cls); b.onc
 const fmtMoney = (v) => v == null ? "" : "$" + Number(v).toFixed(2);
 const fmtDur = (s) => s == null ? "" : (s >= 60 ? Math.floor(s / 60) + "m " + Math.round(s % 60) + "s" : Math.round(s) + "s");
 const ago = (t) => { const d = Date.now() / 1000 - t; return d < 60 ? "just now" : d < 3600 ? Math.floor(d / 60) + " min ago" : d < 86400 ? Math.floor(d / 3600) + " h ago" : Math.floor(d / 86400) + " d ago"; };
+const canAnswer = (task) => ["WAITING_USER", "BLOCKED"].includes(task.state) && ["coder", "designer", "debugger", "researcher"].includes(task.role);
+function answerForm(p, task) {   // a worker stopped to ask: the answer goes into its task and the task is ready to run again
+  const form = el("div", null, "answer-form"), input = el("textarea"), note = el("small", "", "muted");
+  input.rows = 2; input.maxLength = 2000; input.placeholder = "Your answer, in your own words"; input.setAttribute("aria-label", "Your answer to the worker");
+  const send = btn("Send answer", async () => {
+    const text = input.value.trim();
+    if (!text) { note.textContent = "Write your answer first"; note.className = "bad"; return; }
+    try { await api(`/api/task/${encodeURIComponent(task.id)}/answer`, { text }); toast("Answer sent: the task is ready to run again", "ok"); await openProject(p.id); }
+    catch (e) { note.textContent = e.message; note.className = "bad"; }
+  }, "mini primary");
+  input.oninput = () => { note.textContent = ""; };
+  form.append(input, send, note); return form;
+}
+const isToolCommand = (text) => /^\s*(?:\$\s*)?(?:craftctl|python3?\s+-m\s+(?:mod_orchestra(?:\.cli)?|blockminion))(?:\s|$)/i.test(text);   // a CLI line: the tool offers those as buttons, the user is never handed one
 function codeLine(text) { const w = el("div", null, "codeline"); const c = el("code", text); const b = el("button", "copy", "mini secondary"); b.onclick = async (e) => { e.preventDefault(); try { await navigator.clipboard.writeText(text); b.textContent = "copied"; setTimeout(() => (b.textContent = "copy"), 1500); } catch { toast("Clipboard blocked; select and copy manually", "bad"); } }; w.append(c, b); return w; }
 const fileUrl = (pid, rel) => `/api/project/${encodeURIComponent(pid)}/file?path=${encodeURIComponent(rel)}&token=${encodeURIComponent(token)}&v=${Date.now()}`;
 
@@ -39,13 +53,20 @@ for (const x of document.querySelectorAll(".modal-close")) x.onclick = () => x.c
 for (const m of document.querySelectorAll(".lightbox")) m.addEventListener("click", (e) => { if (e.target === m && m.id !== "picker") m.classList.add("hidden"); });
 document.addEventListener("keydown", (e) => { if (e.key === "Escape") for (const m of document.querySelectorAll(".lightbox:not(.hidden)")) if (m.id !== "picker") m.classList.add("hidden"); });
 const closeModal = (id) => qs(id).classList.add("hidden");
-qs("p-delete").onclick = () => { if (!lastProject) return; qs("del-confirm").value = ""; qs("del-name").textContent = lastProject.name; qs("del-id").textContent = lastProject.id; qs("del-path").textContent = lastProject.root || ""; qs("modal-delete").classList.remove("hidden"); qs("del-confirm").focus(); };
+let deleteTarget = null;   // the project the Delete dialog is about: the one whose menu was used, open or not
+function askDelete(project) {
+  deleteTarget = { id: project.id, name: project.name, root: project.root || "" };
+  qs("del-confirm").value = ""; qs("del-name").textContent = deleteTarget.name; qs("del-id").textContent = deleteTarget.id; qs("del-path").textContent = deleteTarget.root;
+  qs("modal-delete").classList.remove("hidden"); qs("del-confirm").focus();
+}
 qs("del-go").onclick = async () => {
-  if (!lastProject) return;
+  if (!deleteTarget) return;
   if (qs("del-confirm").value.trim().toUpperCase() !== "DELETE") return toast("Type DELETE to confirm", "bad");
   try {
-    const out = await api(`/api/project/${lastProject.id}/delete`, { confirm: lastProject.id, workspace: qs("del-workspace").checked });
-    closeModal("modal-delete"); toast(`Deleted ${lastProject.id}${out.workspace_removed ? " and its workspace" : ""}.`, "ok");
+    const gone = deleteTarget.id, wasOpen = gone === selected;
+    const out = await api(`/api/project/${gone}/delete`, { confirm: gone, workspace: qs("del-workspace").checked });
+    closeModal("modal-delete"); toast(`Deleted ${gone}${out.workspace_removed ? " and its workspace" : ""}.`, "ok"); deleteTarget = null;
+    if (!wasOpen) return void await renderProjectList();   // another project was deleted: the open one stays open
     selected = null; lastProject = null; await renderProjectList();
     const projects = await api("/api/projects").catch(() => []);
     if (projects.length) await openProject(projects[0].id); else show("new");
@@ -56,6 +77,77 @@ function openLightbox(src, caption) { qs("lightbox-img").src = src; qs("lightbox
 
 // ---------- projects list ----------
 const STAGE_CLASS = { verified: "ok", client: "info", server: "info", build: "warn", model: "purple", source: "warn", spec: "warn", idea: "" };
+// The "more options" menu of a project in the sidebar (the three dots to the right of its status light).
+const PROJECT_ACTIONS = [
+  { key: "backup", label: "Make a backup", run: (p) => makeBackup(p, "") },
+  { key: "backups", label: "Backups…", run: (p) => openBackups(p) },
+  { key: "delete", label: "Delete project…", danger: true, run: (p) => askDelete(p) },
+];
+// Backups: a point the project can be brought back to (its files and its record).
+let backupsOf = null;
+const bytes = (n) => n >= 1048576 ? (n / 1048576).toFixed(1) + " MB" : Math.max(1, Math.round((n || 0) / 1024)) + " KB";
+async function makeBackup(p, note) {
+  try { const b = await api(`/api/project/${p.id}/backup`, { note }); toast(`Backup made of ${p.name} (${b.files} files)`, "ok"); return b; }
+  catch (e) { toast(e.message, "bad"); return null; }
+}
+async function openBackups(p) {
+  backupsOf = { id: p.id, name: p.name }; qs("bk-name").textContent = p.name; qs("bk-note").value = "";
+  qs("modal-backups").classList.remove("hidden"); await drawBackups();
+}
+async function drawBackups() {
+  const list = qs("bk-list"), p = backupsOf; list.replaceChildren();
+  let items = []; try { items = await api(`/api/project/${p.id}/backups`); } catch (e) { list.append(el("div", e.message, "bad")); return; }
+  if (!items.length) { list.append(el("div", "No backups yet.", "muted")); return; }
+  for (const b of items) {
+    const row = el("div", null, "bk-row"); row.dataset.backup = b.id;
+    const when = new Date((b.created_at || 0) * 1000).toLocaleString();
+    const text = el("div", null, "bk-text"); text.append(el("div", b.note || (b.automatic ? "Automatic backup" : "Backup"), "bk-note"),
+      el("div", `${when} · ${b.files} files · ${bytes(b.zip_bytes)} · ${(b.status || "").toLowerCase().replace(/_/g, " ")}${b.automatic ? " · made automatically" : ""}`, "muted bk-meta"));
+    const acts = el("div", null, "bk-acts");
+    const ask = (question, label, run) => {   // asked in place, no popup: the row turns into the question
+      acts.replaceChildren(el("span", question, "bk-ask"), btn(label, run, "mini danger"), btn("Cancel", () => drawBackups(), "mini secondary"));
+    };
+    acts.append(
+      btn("Restore", () => ask("Replace the project with this backup? A backup of now is made first.", "Yes, restore", async () => {
+        try { const out = await api(`/api/project/${p.id}/restore`, { backup: b.id }); toast(`${p.name} is back to this backup. To undo, restore the automatic backup made just now.`, "ok");
+          await drawBackups(); await renderProjectList(); if (selected === p.id) await openProject(p.id); return out; }
+        catch (e) { toast(e.message, "bad"); await drawBackups(); }
+      }), "mini"),
+      btn("Delete", () => ask("Delete this backup?", "Yes, delete", async () => {
+        try { await api(`/api/project/${p.id}/delete-backup`, { backup: b.id }); } catch (e) { toast(e.message, "bad"); }
+        await drawBackups();
+      }), "mini secondary"));
+    row.append(text, acts); list.append(row);
+  }
+}
+qs("bk-make").onclick = async () => { if (!backupsOf) return; if (await makeBackup(backupsOf, qs("bk-note").value.trim())) { qs("bk-note").value = ""; await drawBackups(); } };
+function closeProjectMenus(except) {
+  for (const w of document.querySelectorAll(".proj-wrap.menu-open")) if (w !== except) { w.classList.remove("menu-open"); w.querySelector(".proj-more").setAttribute("aria-expanded", "false"); w.querySelector(".proj-menu").hidden = true; }
+}
+function projectMenu(p) {
+  const frag = document.createDocumentFragment();
+  const more = el("button", "\u22EE", "proj-more"); more.type = "button"; more.title = "More options"; more.setAttribute("aria-label", `More options for ${p.name}`); more.setAttribute("aria-haspopup", "menu"); more.setAttribute("aria-expanded", "false");
+  const menu = el("div", null, "proj-menu"); menu.setAttribute("role", "menu"); menu.hidden = true;
+  for (const a of PROJECT_ACTIONS) {
+    const item = el("button", a.label, "proj-menu-item" + (a.danger ? " is-risky" : "")); item.type = "button"; item.setAttribute("role", "menuitem"); item.dataset.action = a.key;
+    item.onclick = (e) => { e.stopPropagation(); closeProjectMenus(); a.run(p); };
+    menu.append(item);
+  }
+  more.onclick = (e) => {
+    e.stopPropagation(); const wrap = more.parentElement, open = !wrap.classList.contains("menu-open");
+    closeProjectMenus(wrap); wrap.classList.toggle("menu-open", open); more.setAttribute("aria-expanded", String(open)); menu.hidden = !open;
+    if (open) menu.querySelector("button")?.focus();
+  };
+  menu.onkeydown = (e) => {
+    const items = [...menu.querySelectorAll("button")], i = items.indexOf(document.activeElement);
+    if (e.key === "Escape") { e.stopPropagation(); closeProjectMenus(); more.focus(); }
+    else if (e.key === "ArrowDown") { e.preventDefault(); items[(i + 1) % items.length].focus(); }
+    else if (e.key === "ArrowUp") { e.preventDefault(); items[(i - 1 + items.length) % items.length].focus(); }
+  };
+  frag.append(more, menu); return frag;
+}
+document.addEventListener("click", () => closeProjectMenus());
+document.addEventListener("keydown", (e) => { if (e.key === "Escape") closeProjectMenus(); });
 async function renderProjectList() {
   const list = qs("project-list"); list.replaceChildren();
   let projects = []; try { projects = await api("/api/projects"); } catch (e) { toast(e.message, "bad"); return; }
@@ -66,7 +158,8 @@ async function renderProjectList() {
     const work = el("div", null, "pwork"); work.hidden = true;
     const left = el("div"); left.append(el("div", p.name, "pname"), el("div", p.status.toLowerCase().replace(/_/g, " "), "pstage"), work);
     const dot = el("span", null, "dot"); dot.style.background = p.status === "GAME_VERIFIED" ? "var(--ok)" : p.status.startsWith("BUILD_PASSED") ? "var(--info)" : p.status === "BUILD_FAILED" ? "var(--bad)" : "var(--dim)";
-    b.append(left, dot); b.onclick = () => openProject(p.id); list.append(b);
+    b.append(left, dot); b.onclick = () => openProject(p.id);
+    const wrap = el("div", null, "proj-wrap"); wrap.append(b, projectMenu(p)); list.append(wrap);
   }
   Activity.render();   // the markers of what is running or just finished
 }
@@ -114,14 +207,26 @@ async function renderRuntime() {
   describe();
   const modelRow = qs("env-model-row"), modelInput = qs("env-model"), modelSave = qs("env-model-save");
   const syncModel = () => {
-    modelRow.classList.toggle("hidden", s.provider === "claude-code");   // Claude Code uses your account's own default
+    modelRow.classList.remove("hidden");
     modelInput.value = s.model || "";
-    modelInput.placeholder = s.model_env ? `Model (optional) — ${s.model_env} is set in this terminal; save one here to override it` : "Model (optional) — leave empty to let the CLI choose; list yours with: agy models";
+    const own = s.provider === "claude-code" ? "leave empty to use your account's own default" : "leave empty to let the CLI choose; list yours with: agy models";
+    modelInput.placeholder = s.model_env ? `Model (optional) — ${s.model_env} is set in this terminal; save one here to override it` : `Model for every role (optional) — ${own}`;
+    const rows = qs("env-role-rows"); rows.replaceChildren();
+    for (const role of s.roles || []) {
+      const input = el("input"); input.type = "text"; input.maxLength = 80; input.spellcheck = false; input.dataset.role = role; input.value = (s.role_models || {})[role] || ""; input.placeholder = "same as above";
+      const row = el("label", null, "role-model"); row.append(el("span", role), input); rows.append(row);
+    }
+    const set = Object.keys(s.role_models || {}).length; qs("env-roles-note").textContent = set ? `${set} role${set === 1 ? "" : "s"} on a model of ${set === 1 ? "its" : "their"} own` : "every role uses the model above";
   };
   syncModel();
   sel.onchange = async () => {
     try { s = { ...s, ...(await api("/api/settings", { provider: sel.value })) }; runtimeId = s.provider || runtimeId; toast("Agent runtime: " + (labels[s.provider] || s.provider), "ok"); describe(); s = { ...s, ...(await api("/api/settings")) }; syncModel(); }
     catch (e) { toast(e.message, "bad"); sel.value = s.provider; }
+  };
+  qs("env-roles-save").onclick = async () => {
+    const role_models = {}; for (const input of qs("env-role-rows").querySelectorAll("input")) role_models[input.dataset.role] = input.value.trim();
+    try { s = { ...s, ...(await api("/api/settings", { role_models })) }; toast("Role models saved", "ok"); syncModel(); }
+    catch (e) { toast(e.message, "bad"); }
   };
   modelSave.onclick = async () => {
     try { s = { ...s, ...(await api("/api/settings", { model: modelInput.value })) }; toast(s.model ? "Model saved: " + s.model : "Model cleared (the CLI picks its own)", "ok"); syncModel(); }
@@ -727,12 +832,13 @@ async function renderChat(p) {
     const prog = plan.progress, runs = new Map(((prog && prog.steps) || []).map((r) => [r.step, r]));
     for (const s of plan.steps) { const li = el("li"), run = runs.get(s.step); if (run) li.className = "step-" + run.status; li.append(el("b", `${s.action}`), el("span", ` · ${s.target || s.card || (s.cards || []).join(", ") || s.title || ""}`), el("div", s.text || (s.anims || []).map((a) => `${a.name}: ${a.what} — ${a.when}`).join("; ") || "", "muted"));
       if (s.attachments?.length) li.append(el("div", `The worker is given your file${s.attachments.length === 1 ? "" : "s"}: ${s.attachments.join(", ")}`, "muted plan-files"));
+      if (s.references?.length) li.append(el("div", `The worker is given the reference sheet${s.references.length === 1 ? "" : "s"} of step ${s.references.join(", ")}`, "muted plan-files"));
       if (run) li.append(planStepRun(p, run, prog.busy));
       ol.append(li); }
     planBox.append(ol);
     if (plan.problems?.length) planBox.append(el("div", "Cannot run as written: " + plan.problems.join("; ") + " — tell the coordinator.", "plan-problems"));
-    const est = v.designer_cost || {}; const coders = plan.steps.filter((s) => ["change", "feature", "art_pass"].includes(s.action)).length, designers = plan.steps.filter((s) => ["make_3d", "animate", "modify_model"].includes(s.action)).length;
-    planBox.append(el("div", `${plan.steps.length} step(s): ${coders} coder, ${designers} designer run(s)` + (est.runs ? ` · your designer runs averaged $${est.avg_usd}` : ""), "muted"));
+    const est = v.designer_cost || {}; const coders = plan.steps.filter((s) => ["change", "feature", "art_pass"].includes(s.action)).length, designers = plan.steps.filter((s) => ["make_3d", "animate", "modify_model"].includes(s.action)).length, researchers = plan.steps.filter((s) => s.action === "research").length;
+    planBox.append(el("div", `${plan.steps.length} step(s): ${coders} coder, ${designers} designer` + (researchers ? `, ${researchers} researcher` : "") + ` run(s)` + (est.runs ? ` · your designer runs averaged $${est.avg_usd}` : ""), "muted"));
     const acts = el("div", null, "actions");
     if (plan.launched && prog) planBox.append(planFooter(p, prog));
     else if (plan.launched) acts.append(el("div", "Launched. Follow the tasks in Now.", "ok-note"));
@@ -1299,10 +1405,14 @@ function renderRuns(p) {
       if (h.scope) card.append(el("div", h.scope, "muted"));
       if (h.changed_files?.length) card.append(el("div", "changed: " + h.changed_files.join(", "), "risk"));
       if (h.evidence) card.append(el("div", "evidence claimed: " + h.evidence.level + (h.evidence.pointer ? " — " + h.evidence.pointer : ""), "risk"));
-      if (h.needs_user?.length) {
+      const asked = (h.needs_user || []).filter((c) => typeof c === "string" && c.trim() && !isToolCommand(c));   // questions in the worker's words; commands are never shown (older runs listed them)
+      if (asked.length) {
         const superseded = (r.finished_at || r.created_at) < lastEvidenceAt || r.task_id.endsWith(":SPEC") && p.spec_state === "APPROVED";
-        const n = el("div", null, "needs" + (superseded ? " past" : "")); n.append(el("b", superseded ? "The worker asked you for (already handled since):" : "The worker asked you for — see Now for the button:"));
-        for (const c of h.needs_user) n.append(codeLine(c)); card.append(n);
+        const n = el("div", null, "needs" + (superseded ? " past" : "")); n.append(el("b", superseded ? "The worker asked you (already handled since):" : "The worker asked you:"));
+        for (const c of asked) n.append(el("div", c, "asked"));
+        const task = (p.tasks || []).find((t) => t.id === r.task_id), latest = !runs.some((o) => o.task_id === r.task_id && (o.created_at || 0) > (r.created_at || 0));
+        if (task && latest && canAnswer(task)) n.append(answerForm(p, task));   // the place to answer is where the question is
+        card.append(n);
       }
       if (h.risks?.length) card.append(el("div", "risks: " + h.risks.join(" · "), "risk"));
       if (h.sprites) { const sp = h.sprites; const d = el("div", null, "needs"); d.append(el("b", `Sprites installed: ${sp.installed.length}` + (Object.keys(sp.rejected || {}).length ? ` · rejected: ${Object.keys(sp.rejected).length}` : ""))); for (const rel of sp.installed) d.append(el("code", rel.split("/").pop())); for (const [k, why] of Object.entries(sp.rejected || {})) d.append(el("code", `✗ ${k}: ${why}`)); card.append(d); }
@@ -1354,6 +1464,7 @@ function renderTasks(p) {
     if (["FAILED", "WAITING_USER", "BLOCKED"].includes(task.state)) right.append(btn("Requeue", async () => { await api(`/api/task/${encodeURIComponent(task.id)}/requeue`, {}); await openProject(p.id); }, "mini"));
     if (task.state === "READY" && !p.dispatching) right.append(btn("Run agent", async () => { if (!await confirmBox("Start ONE worker on " + task.id + "?")) return; await api(`/api/project/${p.id}/dispatch`, { task: task.id }); await openProject(p.id); }, "mini primary"));
     row.append(right); t.append(row);
+    if (canAnswer(task) && task.state === "WAITING_USER") { const wrap = el("div", null, "task-answer"); wrap.append(answerForm(p, task)); t.append(wrap); }
   }
   const a = qs("approvals-list"); a.replaceChildren();
   if (!p.approvals.length) a.append(el("p", "No approvals yet.", "muted"));

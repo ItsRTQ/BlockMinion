@@ -1,5 +1,65 @@
 # Changelog
 
+## v0.16.0-prealpha — 2026-12-15
+
+Everything below landed on `dev` since `v0.15.0-prealpha`.
+
+- **Fix: the project menu**: the three dots open wherever you click inside their button (a press moved the button from under the
+  pointer, so only its very middle worked), the button is larger, and **Delete project…** is red text like the rest of the menu instead of a
+  filled red block with unreadable text.
+- **Backups**: before a change you are not sure about, make a backup from the project's menu in the sidebar (**Make a backup**, or
+  **Backups…** to name it and see the list). Restoring one brings the project back as it was: its files and its record (spec, cards, tasks,
+  chat, evidence). A restore first makes a backup of the present, so it can be undone. Build caches and the worlds you played in are not
+  part of a backup and are never touched. Backups live in `<home>/backups/<project>/`, outside the project's folder.
+- **A menu on each project**: three dots to the right of a project's status light in the sidebar open its options. **Delete project** moved
+  there from the project's header, so a project can be deleted without opening it; deleting one that is not open leaves the open one open.
+- **Fix: an approval id could not be used from the command line about once in 64 times**: ids are random and one that began with "-"
+  was read as an option (`craftctl decide: error: the following arguments are required`). Ids the tool makes no longer start with "-" or "_".
+- **`python -m blockminion ui`**: the tool answers to its own name. A small `blockminion` package forwards to the same CLI, so
+  `python -m blockminion <command>`, `python -m mod_orchestra.cli <command>` and `craftctl <command>` are one thing. Reinstall once
+  (`python -m pip install -e .`) to get it. The guard blocks the user's own commands under the new name as well.
+- **A worker that asks can be answered**: when a worker stopped with a question, the only choices were to run it again (it asked again)
+  or to take it to the chat. An answer box now sits under the question in Activity and under the waiting task in Tasks: your answer goes
+  into that task's instructions, next to what it asked, and the task is ready to run again.
+- **Nothing is CLI-only by accident**: a test lists every command only the user may run and requires a place in the UI for each, or a
+  stated reason. The gaps it found are written down (recipes, block drops, the creative tab, a mob's body plan after it is added, sounds,
+  block variants after the block is added, accepting outside changes, making a release).
+- **The coder's skills by task, for the tasks the tool writes too**: wiring a model in, registering content and playing animations loaded all
+  fifteen coder skills. Their briefs say exactly what to do, so the same choice is now made from them (the core plus what the brief names;
+  the rest one tool call away).
+- **A projectile without art says what to do first**: asking for a 3D model of a projectile that has no sprite of its own was refused with
+  "is not a projectile with its own art". The coordinator now sees which projectiles have art and which made things do not (and the feature
+  that makes each), and is told to plan the art pass alone and offer the 3D model as the next plan; if a plan still names one, the problem
+  says which feature needs the art pass, or that the thing must be adopted first.
+- **No more commands for you to run**: workers ended their runs with lines like `craftctl build <project>` and Activity showed them in a box
+  with copy buttons, although every one of those steps is a button in Now. Agents are no longer asked for commands (the handoff contract and
+  every role file say so): what a worker may ask you is a question or a decision, in plain words, and Activity shows only that. Commands that
+  older runs listed are no longer displayed. The interpreter's proposal lists its questions themselves instead of `craftctl answer …` lines.
+- **A plan step is not done until all of its work is**: asking the chat for a 3D model of a projectile (or an item or a block) ran the
+  designer, marked the step done, and left the game drawing the old sprite, because the coder task that switches the renderer is created when
+  the model is accepted and the plan did not know it. The same happened to art a coder asked for (painted by the designer, then placed by the
+  coder). Work that a step's own work calls for now joins that step: the plan shows "1 of 2 parts finished", Start runs the next part, and the
+  step after it keeps waiting. A plan launched before this change does not pick up tasks it already missed: run those from the task list.
+- **The coordinator only talks and plans**: its role no longer has the tool that starts other agents, and its role file now describes the chat
+  (agree on the goal, propose the plan) instead of delegating tasks. A chat turn can no longer start a worker before Launch, so every step still
+  waits for your click. No role may start another agent; the tool dispatches tasks.
+- **A researcher finds out how things look and move**: the coordinator can put a **research** step ahead of an art step when how a thing
+  looks or moves decides whether the result is right and your words do not settle it. The researcher searches the web and reports; the tool
+  writes a short reference sheet in the project (`references/ref-N.md`: how it looks, how it moves in order, where each fact comes from, what
+  was not confirmed) and the worker of the step that named it reads it before it starts. You see the step in the plan and can skip it.
+  A sheet is material to look at, never an order, and it is text and links only: nothing is downloaded.
+- **A model per role**: Environment → Agent runtime now takes a model for every role (Claude Code too; `CRAFTCTL_CLAUDE_MODEL` in a
+  terminal) and, under "A model per role", one for each role that runs tasks: a lighter one where the work is talking and planning, a
+  stronger one where it is building. Empty boxes change nothing: with none set, a run is started exactly as before.
+- **A run is given its own role alone**: the eleven other roles are no longer described to every agent.
+- **The coder loads the skills its task touches**: a feature or a change used to carry all fifteen of the coder's skills, most of its prompt.
+  Now it carries the core (how the coder works, GameTests, events) plus the ones the request talks about, and lists the others by name: the
+  coder reads any of them in full with one tool call (`orchestra_skill`) before writing that part. On 25 written-out requests the coder's
+  role text went from about 14.7k to about 4.9k tokens on average (characters ÷ 4, not telemetry) with no needed skill missed. Tasks the tool
+  writes itself (wiring a model, registering content) and every other role are unchanged. Requests in Spanish find the same skills.
+- **A designer that only paints is not given the Blockbench skill**: painted art for a mechanic and item sprites are made with a script, so
+  those runs no longer carry the designer's largest skill (about 4.8k tokens, characters ÷ 4). Every task that works on a model keeps it.
+
 ## v0.15.0-prealpha — 2026-11-15
 
 Everything below landed on `dev` since `v0.14.0-prealpha`.

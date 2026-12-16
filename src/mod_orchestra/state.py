@@ -93,6 +93,15 @@ SCHEMA_VERSION = MIGRATIONS[-1][0]
 class StateError(RuntimeError):
     pass
 
+def _token(nbytes: int) -> str:
+    """A random id that is safe as a command-line argument: one in 64 url-safe tokens starts with "-", and a shell then
+    reads `decide -x3f… grant` as an option (the CLI refused its own approval id about once in every 64)."""
+    while True:
+        token = secrets.token_urlsafe(nbytes)
+        if token[0] not in "-_":
+            return token
+
+
 class Store:
     def __init__(self, path: Path | None = None):
         if path is None:
@@ -410,7 +419,7 @@ class Store:
         return {"task": task_id, "role": role, "state": current}
 
     def create_run(self, pid: str, task_id: str, role: str, provider: str) -> dict:
-        run = {"id": secrets.token_urlsafe(9), "project_id": pid, "task_id": task_id, "role": role,
+        run = {"id": _token(9), "project_id": pid, "task_id": task_id, "role": role,
                "provider": provider, "state": "RUNNING", "created_at": time.time()}
         with self.tx() as con:
             con.execute("INSERT INTO runs(id,project_id,task_id,role,provider,state,created_at) VALUES(?,?,?,?,?,?,?)",
@@ -465,7 +474,7 @@ class Store:
     def request_approval(self, pid: str, kind: str, args: dict, description: str, *, ttl: int = 3600) -> dict:
         if not (60 <= ttl <= 86400):
             raise StateError("Approval must expire within 1 minute to 24 hours")
-        approval = secrets.token_urlsafe(18)
+        approval = _token(18)
         with self.tx() as con:
             con.execute("INSERT INTO approvals(id,project_id,kind,digest,description,created_at,expires_at) VALUES(?,?,?,?,?,?,?)",
                         (approval, pid, kind, self.digest(kind, args), description, time.time(), time.time() + ttl))

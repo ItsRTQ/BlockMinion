@@ -218,6 +218,14 @@ def parser() -> argparse.ArgumentParser:
     a = sub.add_parser("delete", help="USER-ONLY: remove a project from the Footprint (and its workspace with --workspace)")
     a.add_argument("project"); a.add_argument("--yes", action="store_true", help="Required; confirms the deletion")
     a.add_argument("--workspace", action="store_true", help="Also delete the generated directory (only inside the projects root)")
+    a = sub.add_parser("backup", help="USER-ONLY: make a backup of a project (its files and its record) to come back to")
+    a.add_argument("project"); a.add_argument("--note", default="", help="What this backup is, in your words")
+    a = sub.add_parser("backups", help="List the backups of a project, newest first")
+    a.add_argument("project")
+    a = sub.add_parser("restore", help="USER-ONLY: bring a project back to a backup (the present state is backed up first)")
+    a.add_argument("project"); a.add_argument("backup"); a.add_argument("--yes", action="store_true", help="Required; confirms the restore")
+    a = sub.add_parser("delete-backup", help="USER-ONLY: delete one backup of a project")
+    a.add_argument("project"); a.add_argument("backup"); a.add_argument("--yes", action="store_true", help="Required; confirms the deletion")
     a = sub.add_parser("release", help="USER-ONLY: break a stuck task lease and return the task to READY")
     a.add_argument("task_id"); a.add_argument("--reason", default="released by user")
     a = sub.add_parser("evidence", help="USER-ONLY: record what you observed (BUILD_PASS, CLIENT_BOOT_PASS, SERVER_BOOT_PASS, CONTENT_VERIFIED)")
@@ -555,6 +563,15 @@ def dispatch(args: argparse.Namespace) -> object:
         if not args.yes:
             raise StateError("Refusing to delete without --yes")
         return delete_project(store, args.project, remove_workspace=args.workspace)
+    if args.command in ("backup", "backups", "restore", "delete-backup"):
+        from . import backups
+        if args.command == "backup":
+            return backups.create(store, args.project, args.note)
+        if args.command == "backups":
+            return backups.listing(store, args.project)
+        if not args.yes:
+            raise StateError(f"Refusing to {'restore' if args.command == 'restore' else 'delete a backup'} without --yes")
+        return backups.restore(store, args.project, args.backup) if args.command == "restore" else backups.remove(store, args.project, args.backup)
     if args.command == "release":
         return store.force_release(args.task_id, args.reason)
     if args.command == "evidence":
