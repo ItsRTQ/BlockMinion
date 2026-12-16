@@ -1,6 +1,8 @@
 # Changelog
 
-## Unreleased (on `dev` after merge)
+## v0.16.0-prealpha — 2026-12-15
+
+Everything below landed on `dev` since `v0.15.0-prealpha`.
 
 - **Fix: the project menu**: the three dots open wherever you click inside their button (a press moved the button from under the
   pointer, so only its very middle worked), the button is larger, and **Delete project…** is red text like the rest of the menu instead of a
