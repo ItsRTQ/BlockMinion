@@ -309,9 +309,10 @@ def apply_outcome(store: Store, pid: str, task: dict, lease: dict, run: dict, re
     if ":SPRITES:" in task["id"] and status == "DONE":
         from .models import install_sprites
         from .validation import InputError
-        ev = next((e for e in store.events(pid, 500) if e["kind"] == "SPRITES_REQUESTED" and e["payload"].get("task") == task["id"]), None)
-        ids = (ev or {}).get("payload", {}).get("items", [])
-        armor = (ev or {}).get("payload", {}).get("armor", [])
+        from .spritepaint import sprite_request
+        request = sprite_request(store, pid, task["id"])
+        ids = request.get("items", [])
+        armor = request.get("armor", [])
         try:
             sp = install_sprites(store, pid, task["id"], ids, run_id=run["id"], actor=f"agent:{task['role']}", armor_materials=armor)
         except (InputError, StateError, OSError) as exc:
@@ -464,6 +465,8 @@ def dispatch(store: Store, pid: str, *, task_id: str | None = None, provider: Ag
     log_path = Path(proj["root"]) / ".mod-orchestra" / "runs" / f"{run['id']}.log"
     try:
         envelope = build_envelope(store, pid, task)
+        if task["role"] == "designer" and ":SPRITES:" in task["id"]:
+            envelope.sprite_run = (run["id"], lease["version"], store.path.resolve())
         result = provider.run(envelope, log_path)
     except Exception as exc:  # provider crash: release the task, record the run, re-raise
         store.release(task["id"], worker, lease["version"], f"provider error: {exc}")

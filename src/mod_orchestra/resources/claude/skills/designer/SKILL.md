@@ -9,6 +9,8 @@ description: An item/block/entity needs geometry, textures, bones, or animations
 An item/block/entity needs geometry, textures, bones, or animations.
 
 ## Procedure
+For SPRITES icons, send your own palette and grids to `orchestra_paint_sprites`. Inspect the returned contact sheet and correct rejected grids. Use `orchestra_check_sprites` for cross-batch or legacy checks only. Base redesigns on current PNGs and feedback. Never generate or run an icon script. Worn-armor layers follow their separate 64×32 instructions.
+
 Define static or GeckoLib target; concept art, UV, rig hierarchy, keyframes, source .bbmodel, export, screenshots, in-game validation. Do not pretend generated PNG is a full 3D model.
 
 ## Critical safeguards

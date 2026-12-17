@@ -462,14 +462,19 @@ def set_mob_scale(store: Store, pid: str, mob_id: str, scale: float) -> dict:
 
 
 # ---------------------------------------------------------------------------------------------
-# SPRITES task: the designer paints 16x16 item/block sprites by script (path A). The controller
+# SPRITES task: the designer authors original grids for item/block sprites. The controller
 # validates (size, transparency, not flat) and installs them over the tinted placeholders.
 # ---------------------------------------------------------------------------------------------
 SPRITES_INSTRUCTIONS = """
 ## Your job on this task (designer — sprites)
-Paint 16x16 pixel-art sprites for the items listed under "Sprites to paint" and write each one to
-`models/sprites/<identifier>.png` (exact names). Use a small Python script with the stdlib only (zlib/struct,
-no PIL) that writes RGBA PNGs; keep the script at `models/sprites/paint.py` so it can be rerun.
+For the 16x16 icons listed under "Sprites to paint", call the minecraft-orchestra MCP tool orchestra_paint_sprites
+(Claude: mcp__minecraft-orchestra__orchestra_paint_sprites). Supply {palette, sprites}: palette maps one letter or digit
+per colour to #RRGGBB. Each entry of sprites is {id, rows}, with the requested id and 16 strings of 16 characters,
+top to bottom. Use . for transparency. Submit the whole set together when possible (up to 64 icons per call).
+Invent the grids yourself. Never write or rerun an icon script, even if older task notes say to edit a script.
+The tool stages models/sprites/<id>.png and an 8x contact_sheet.png for all icons submitted in this run (up to 256) in first-submission order. Inspect the preview.
+If rejected, fix the reported pixels or silhouettes and resubmit the batch. If unavailable, report BLOCKED.
+Only separately requested 64x32 worn-armor layers use the existing layer procedure, outside this icon tool.
 Rules: transparent background (blocks are the exception: fully opaque 16x16 tile); 4–8 colours per sprite; a
 1px darker outline around the shape; a lighter highlight on the top-left; readable silhouette at 1x (a sword
 is a diagonal blade with a guard; a gem is a faceted lozenge; food is a round shape with a stem/leaf).
@@ -478,11 +483,9 @@ Art direction: every item comes with a concept, visual cues and sometimes a silh
 the cues (an item that is described as unusual must not come out as the stock icon of its kind), use the palette hues, and
 put at least two of the cues where they can be seen at 1x. Pieces of one set share palette and motifs but each has its own silhouette.
 The controller REJECTS a sprite whose silhouette is 85% or more the stock template of its kind, one that is a copy of another sprite of the batch
-(85% identical pixels), and one with fewer than 4 colours. Before you finish, call `mcp__minecraft-orchestra__orchestra_check_sprites {project}`
-and repaint everything it lists as rejected until it lists none. Then write a contact sheet
-`models/sprites/contact_sheet.png` scaled x8 with every sprite side by side so the user can judge them in the
-UI. Re-read your own PNGs' pixel grids before finishing: a sprite whose silhouette is not readable at 1x
-(blob, no outline, wrong proportions) must be repainted, not reported.
+(85% identical pixels), and one with fewer than 4 colours. One successful batch already checks these gates. For multiple batches or legacy files use
+`mcp__minecraft-orchestra__orchestra_check_sprites {project}` to check across batches. Correct rejected requested icons.
+Leave unrelated files alone. Inspect the preview for readability at 1x. Repaint unclear silhouettes before handoff.
 Report every PNG path in `changed_files`. Do not touch `src/` or `assets/`; the controller installs them.
 """
 
@@ -551,10 +554,11 @@ def request_sprites(store: Store, pid: str, identifiers: list[str], notes: str =
     if armor_materials:
         lines += ["", "Worn-armor layers to paint for material(s): " + ", ".join(f"{a} (pieces: {', '.join(mats[a].armor)})" for a in armor_materials), ARMOR_LAYER_GUIDE]
     if painted and not initial:
-        earlier = [e["payload"]["notes"] for e in store.events(pid, 500) if e["kind"] == "SPRITES_REQUESTED" and e["payload"].get("notes")
+        earlier = [e["payload"]["notes"] for e in store.events_of(pid, "SPRITES_REQUESTED") if e["payload"].get("notes")
                    and (set(e["payload"].get("items") or []) & set(identifiers) or set(e["payload"].get("armor") or []) & set(armor_materials))]
-        lines += ["", f"REDESIGN: {len(painted)} of these were already painted by you. Their previous versions are in `models/sprites/` and the script is `models/sprites/paint.py`:",
-                  "edit that script and repaint only what the feedback asks for; keep every sprite and detail it does not mention, and keep the art direction above.",
+        lines += ["", f"REDESIGN: {len(painted)} of these were already painted by you. Their previous versions are in `models/sprites/` and are authoritative.",
+                  "Ignore legacy models/sprites/paint.py, which may be absent or stale. Repaint only what the feedback asks for with the icon tool or the separate worn-layer procedure.",
+                  "Keep the art direction above and keep every sprite and detail it does not mention.",
                   "", "User feedback (newest first):", f"- {notes.strip()[:800]}"] + [f"- {t}" for t in reversed(earlier[-6:])]
     elif notes.strip():
         lines += ["", "Style notes from the user:", notes.strip()[:800]]

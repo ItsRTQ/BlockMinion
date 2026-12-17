@@ -21,7 +21,7 @@ SUPPORTED_PROTOCOLS = ("2025-06-18", "2025-03-26")
 # Shown to the connecting client (Claude Code reads this). Tells a cold agent what it can
 # and cannot do here so it does not go looking for approval/build tools that do not exist.
 INSTRUCTIONS = (
-    "minecraft-mod-orchestra: local Fabric mod project controller. Tools are read-only except "
+    "minecraft-mod-orchestra: local Fabric mod project controller. Use scoped tools for staging art. Project creation steps include "
     "orchestra_project_plan (once per project) and orchestra_generate_source (only after the user "
     "approved the spec from the craftctl CLI or UI). There is deliberately NO tool to create projects, "
     "approve specs, grant approvals or run Gradle: ask the user to run `craftctl approve-spec <id>`, "
@@ -175,7 +175,11 @@ def invoke(store: Store, name: str, a: dict) -> object:
         return validate_generated(root)
     raise ValueError("Unknown or forbidden MCP tool")
 
-def handle(store: Store, message: dict) -> dict | None:
+def handle(store: Store, message: dict, *, sprite_scope=None) -> dict | None:
+    tools = TOOLS
+    if sprite_scope:
+        from .spritepaint import TOOL, paint
+        tools = [*TOOLS, TOOL]
     mid = message.get("id")
     method = message.get("method")
     if mid is None:  # notifications
@@ -186,16 +190,16 @@ def handle(store: Store, message: dict) -> dict | None:
             version = requested if requested in SUPPORTED_PROTOCOLS else SUPPORTED_PROTOCOLS[0]
             result = {"protocolVersion": version, "capabilities": {"tools": {"listChanged": False}},
                       "serverInfo": {"name": "minecraft-mod-orchestra", "version": "0.1.0"},
-                      "instructions": INSTRUCTIONS}
+                      "instructions": INSTRUCTIONS + (" The Designer may stage icon PNGs with orchestra_paint_sprites." if sprite_scope else "")}
         elif method == "ping":
             result = {}
         elif method == "tools/list":
-            result = {"tools": TOOLS}
+            result = {"tools": tools}
         elif method == "tools/call":
             params = message.get("params", {})
             name = params.get("name")
             args = params.get("arguments", {})
-            allowed = next((x for x in TOOLS if x["name"] == name), None)
+            allowed = next((x for x in tools if x["name"] == name), None)
             if allowed is None or not isinstance(args, dict):
                 raise ValueError("Unknown tool or invalid arguments")
             props = allowed["inputSchema"]["properties"]
@@ -204,7 +208,10 @@ def handle(store: Store, message: dict) -> dict | None:
             for key, value in args.items():
                 if props[key].get("type") == "string" and not isinstance(value, str):
                     raise ValueError(f"Argument {key!r} must be a string")
-            value = invoke(store, name, args)
+            if sprite_scope and name == TOOL["name"]:
+                value = paint(store, sprite_scope, **args)
+            else:
+                value = invoke(store, name, args)
             result = {"content": [{"type": "text", "text": json.dumps(value, ensure_ascii=False) if not isinstance(value, str) else value}]}
         else:
             return {"jsonrpc": "2.0", "id": mid, "error": {"code": -32601, "message": "Method not found"}}
@@ -214,7 +221,7 @@ def handle(store: Store, message: dict) -> dict | None:
             return {"jsonrpc": "2.0", "id": mid, "result": {"content": [{"type": "text", "text": f"{type(exc).__name__}: {exc}"}], "isError": True}}
         return {"jsonrpc": "2.0", "id": mid, "error": {"code": -32603, "message": str(exc)}}
 
-def run(store: Store | None = None) -> None:
+def run(store: Store | None = None, *, sprite_scope=None) -> None:
     store = store or Store()
     for line in sys.stdin:
         if not line.strip():
@@ -223,7 +230,7 @@ def run(store: Store | None = None) -> None:
             payload = json.loads(line)
             if not isinstance(payload, dict):
                 raise ValueError("JSON-RPC request must be object")
-            result = handle(store, payload)
+            result = handle(store, payload, sprite_scope=sprite_scope)
         except Exception as exc:
             result = {"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": str(exc)}}
         if result is not None:

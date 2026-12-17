@@ -91,7 +91,7 @@ def choose(text: str) -> list[str]:
     return [name for name, pattern in _COMPILED.items() if pattern.search(text or "")]
 
 
-# Designer tasks that paint flat textures with a script (`artreq.ART_INSTRUCTIONS`, `models.SPRITES_INSTRUCTIONS`): no model
+# Designer tasks that paint flat textures using scripts or pixel grids (`artreq.ART_INSTRUCTIONS`, `models.SPRITES_INSTRUCTIONS`): no model
 # is opened, so the Blockbench skill (the designer's largest) is text they never use.
 PAINTED = re.compile(r":(?:ART|SPRITES)(?::|$)")
 

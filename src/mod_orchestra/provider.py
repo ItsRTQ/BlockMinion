@@ -15,6 +15,7 @@ import json
 import os
 import re
 import shutil
+import sys
 import tempfile
 import time
 from dataclasses import dataclass, field
@@ -44,6 +45,21 @@ class TaskEnvelope:
     packet: str                 # bounded handoff packet from capabilities.handoff (already redacted)
     extra_instructions: str = ""
     skills: list | None = None  # the skills this run loads (skillset.for_task); None: the role's own list
+    sprite_run: tuple[str, int, Path] | None = None
+
+
+def _orchestra_server(envelope: TaskEnvelope | None) -> dict:
+    env = {"CRAFTCTL_HOME": str(HOME)}
+    if not (envelope and envelope.sprite_run and envelope.role == "designer" and ":SPRITES:" in envelope.task_id):
+        return {"command": "python", "args": ["-m", "mod_orchestra.cli", "mcp"], "env": env}
+    # Start the controller's MCP implementation even inside a foreign workspace or another editable checkout.
+    run_id, version, database = envelope.sprite_run
+    bootstrap = ("import sys; sys.path.insert(0, sys.argv[1]); "
+                 "from mod_orchestra.mcp import run, Store; "
+                 "run(Store(sys.argv[2]), sprite_scope=(*sys.argv[3:6], int(sys.argv[6])))")
+    return {"command": sys.executable, "env": env,
+            "args": ["-I", "-c", bootstrap, str(Path(__file__).resolve().parents[1]), str(database),
+                     envelope.project_id, envelope.task_id, run_id, str(version)]}
 
 
 @dataclass
@@ -384,10 +400,12 @@ class ClaudeCodeProvider(AgentProvider):
         defs = _load_agent_definitions(only, envelope.skills if envelope is not None else None)
         if only is not None and only not in defs:
             raise StateError(f"unknown role {only!r}; known: {', '.join(sorted(_load_agent_definitions()))}")
+        if envelope and envelope.sprite_run and only == "designer" and ":SPRITES:" in envelope.task_id:
+            defs[only]["tools"].append("mcp__minecraft-orchestra__orchestra_paint_sprites")
         agents = tmp / "agents.json"; agents.write_text(json.dumps(defs), encoding="utf8")
         guard = RESOURCES / "hooks" / "guard.py"
         settings = tmp / "settings.json"; settings.write_text(json.dumps(_settings_for_run(guard), indent=1), encoding="utf8")
-        servers = {"minecraft-orchestra": {"command": "python", "args": ["-m", "mod_orchestra.cli", "mcp"], "env": {"CRAFTCTL_HOME": str(HOME)}}}
+        servers = {"minecraft-orchestra": _orchestra_server(envelope)}
         if envelope is not None and envelope.role == "designer":
             from .models import blockbench_server_config
             servers["blockbench"] = blockbench_server_config(envelope.workspace)  # vendored, zero-dependency, Node only
@@ -470,8 +488,7 @@ class GeminiCliProvider(AgentProvider):
         return bool(self.binary) and (Path(self.binary).exists() if os.sep in str(self.binary) else bool(shutil.which(str(self.binary))))
 
     def _servers(self, envelope: TaskEnvelope) -> dict:
-        servers = {"minecraft-orchestra": {"command": "python", "args": ["-m", "mod_orchestra.cli", "mcp"],
-                                           "env": {"CRAFTCTL_HOME": str(HOME)}, "trust": True, "timeout": 120000}}
+        servers = {"minecraft-orchestra": {**_orchestra_server(envelope), "trust": True, "timeout": 120000}}
         if envelope.role == "designer":
             from .models import blockbench_server_config
             servers["blockbench"] = {**blockbench_server_config(envelope.workspace), "trust": True}

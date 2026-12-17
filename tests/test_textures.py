@@ -91,6 +91,164 @@ if __name__ == "__main__":
 
 
 class Sprites(Generated):
+    def test_designer_redesign_uses_scoped_aliased_interpreter_over_stdio(self):
+        import json
+        import os
+        import subprocess
+        import sys
+        from mod_orchestra.dispatch import dispatch
+        from mod_orchestra.models import request_sprites
+        from mod_orchestra.provider import AntigravityCliProvider, FakeProvider
+        from mod_orchestra.skin import decode_png
+
+        root = Path(self.store.project("t_mod")["root"])
+        folder = root / "models/sprites"
+        folder.mkdir(parents=True)
+        (folder / "gem.png").write_bytes(original_sprite(1))
+        task = request_sprites(self.store, "t_mod", ["gem", "ore"], notes="brighter")["task"]
+        # Both staging and the final installation must still find this request.
+        with self.store.tx() as con:
+            for _ in range(501):
+                self.store.event(con, "t_mod", "controller", "OTHER_ACTIVITY", {})
+        (root / "mod_orchestra.py").write_text("raise AssertionError('workspace import')")
+        asset = self.assets / "textures/item/gem.png"
+        original = asset.read_bytes()
+        values = {"palette": dict(a="#102030", b="#305070", c="#809090", d="#c0d0ff"),
+                  "sprites": [{"id": "gem", "rows": [".abcd..........."] * 16},
+                              {"id": "ore", "rows": ["dcba" * 4] * 16}]}
+        messages = [{"id": 1, "method": "tools/list"}, {"id": 2, "method": "tools/call",
+                     "params": {"name": "orchestra_paint_sprites", "arguments": values}}]
+        fake = FakeProvider("")
+        original_run = fake.run
+
+        def run(envelope, log_path):
+            self.assertIn("REDESIGN", envelope.extra_instructions)
+            self.assertIn("orchestra_paint_sprites", envelope.extra_instructions)
+            cfg = AntigravityCliProvider()._settings(envelope, None)["mcpServers"]["minecraft-orchestra"]
+            self.assertEqual(cfg["command"], sys.executable)
+            proc = subprocess.run([cfg["command"], *cfg["args"]], cwd=root, timeout=30, capture_output=True,
+                                  text=True, env={**os.environ, **cfg["env"], "CRAFTCTL_HOME": self.tmp.name},
+                                  input="".join(json.dumps(m) + "\n" for m in messages))
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            listing, response = [json.loads(line)["result"] for line in proc.stdout.splitlines()]
+            self.assertIn("orchestra_paint_sprites", {t["name"] for t in listing["tools"]})
+            self.assertFalse(response.get("isError"), response)
+            out = json.loads(response["content"][0]["text"])
+            self.assertEqual(out["checked"], ["gem", "ore"])
+            self.assertEqual(decode_png((root / out["preview"]).read_bytes())[:2], (256, 128))
+            w, h, rgba = decode_png((folder / "gem.png").read_bytes())
+            self.assertEqual((w, h, rgba[:8]), (16, 16, bytes.fromhex("00000000102030ff")))
+            self.assertEqual(asset.read_bytes(), original)
+            self.assertFalse((folder / "paint.py").exists())
+            handoff = {"task": task, "status": "DONE", "scope": "icons", "changed_files": out["changed_files"],
+                       "checks_run": [{"command": "orchestra_paint_sprites", "exit_code": 0}], "evidence": {"level": "STATIC", "pointer": out["preview"]},
+                       "risks": [], "unknowns": [], "needs_user": [], "next_agent": "none"}
+            fake.reply = "```handoff\n" + json.dumps(handoff) + "\n```"
+            return original_run(envelope, log_path)
+
+        fake.run = run
+        result = dispatch(self.store, "t_mod", task_id=task, provider=fake)
+        self.assertEqual(result["task_state"], "DONE", result)
+        self.assertEqual(asset.read_bytes(), (folder / "gem.png").read_bytes())
+
+    def test_sprite_corrections_keep_run_preview_and_roll_back_failed_publication(self):
+        import os
+        from mod_orchestra.models import request_sprites
+        from mod_orchestra.skin import decode_png
+        from mod_orchestra.spritepaint import paint
+
+        task = request_sprites(self.store, "t_mod", ["gem", "gem_pie", "ore"])["task"]
+        lease = self.store.claim(task, "agent:designer")
+        run = self.store.create_run("t_mod", task, "designer", "fake")
+        scope = ("t_mod", task, run["id"], lease["version"])
+        palette = dict(a="#ffff00", b="#123456", c="#766666", d="#111111")
+        gem = {"id": "gem", "rows": [".abcd..........."] * 16}
+        ore = {"id": "ore", "rows": ["abcd" * 4] * 16}
+        folder = Path(self.store.project("t_mod")["root"]) / "models/sprites"
+        paint(self.store, scope, palette, [gem])
+        with self.assertRaisesRegex(InputError, "same pixels"):
+            paint(self.store, scope, palette, [gem | {"id": "gem_pie"}])
+        paint(self.store, scope, palette, [ore])
+        correction = gem | {"rows": ["...abcd........."] * 16}
+        with patch("mod_orchestra.spritepaint.os.link", side_effect=OSError("no hard links")):
+            result = paint(self.store, scope, palette, [correction])
+        self.assertEqual(result["checked"], ["gem", "ore"])
+        sheet = folder / "contact_sheet.png"
+        w, h, rgba = decode_png(sheet.read_bytes())
+        self.assertEqual((w, h), (256, 128))
+        self.assertEqual(rgba[8*4:8*4+4], bytes(4))
+        self.assertEqual(rgba[24*4:24*4+4], bytes.fromhex("ffff00ff"))
+        self.assertEqual(rgba[128*4:128*4+4], bytes.fromhex("ffff00ff"))
+        saved = {p.name: p.read_bytes() for p in folder.iterdir()}
+        replace = os.replace
+
+        def locked(source, target):
+            if target == folder / "ore.png":
+                raise PermissionError("locked by viewer")
+            replace(source, target)
+
+        with patch("mod_orchestra.spritepaint.os.replace", side_effect=locked):
+            for first in (gem, gem | {"id": "gem_pie"}):
+                with self.assertRaisesRegex(PermissionError, "locked"):
+                    paint(self.store, scope, palette, [first, ore])
+                self.assertEqual({p.name: p.read_bytes() for p in folder.iterdir()}, saved)
+        self.assertEqual(len(self.store.events_of("t_mod", "SPRITES_STAGED")), 3)
+        oversized = bytes(64 * 1024 + 1)
+        (folder / "ore.png").write_bytes(oversized)
+        with self.assertRaisesRegex(InputError, "backup limit"):
+            paint(self.store, scope, palette, [gem, ore])
+        self.assertEqual((folder / "ore.png").read_bytes(), oversized)
+        self.assertEqual((folder / "gem.png").read_bytes(), saved["gem.png"])
+        (folder / "ore.png").write_bytes(b"untrusted replacement")
+        with self.assertRaisesRegex(InputError, "ore changed"):
+            paint(self.store, scope, palette, [gem])
+        self.assertEqual(sheet.read_bytes(), saved[sheet.name])
+
+    def test_paint_rejects_invalid_batches_and_stale_leases_without_touching_previous_files(self):
+        import os
+        from mod_orchestra.mcp import handle
+        from mod_orchestra.models import request_sprites
+        from mod_orchestra.spritepaint import paint
+        folder = Path(self.store.project("t_mod")["root"]) / "models/sprites"
+        folder.mkdir(parents=True)
+        icon = folder / "gem.png"
+        icon.write_bytes(original_sprite(1))
+        (folder / "paint.py").write_text("raise AssertionError('stale script')")
+        task = request_sprites(self.store, "t_mod", ["gem", "gem_pie", "ore"], notes="new")["task"]
+        lease = self.store.claim(task, "agent:designer")
+        run = self.store.create_run("t_mod", task, "designer", "fake")
+        scope = ("t_mod", task, run["id"], lease["version"])
+        palette = dict(a="#ffff00", b="#123456", c="#766666", d="#111111")
+        good = {"id": "gem", "rows": [".abcd..........."] * 16}
+        msg = {"id": 1, "method": "tools/call", "params": {"name": "orchestra_paint_sprites",
+                                                           "arguments": {"palette": palette, "sprites": [good]}}}
+        self.assertTrue(handle(self.store, msg)["result"]["isError"])
+        for change, why in [({"id": "../gem"}, "requested"), ({"id": "gemsteel_sword"}, "requested"),
+                            ({"id": "ore"}, "opaque"), ({"rows": ["abcd" * 4] * 16}, "transparent"),
+                            ({"rows": ["x" * 16] * 16}, "row 1 column 1"), ({"rows": ["..."] * 16}, "row 1"),
+                            ({"rows": [".a" * 8] * 16}, "colours"), ({"rows": []}, "16 rows")]:
+            with self.assertRaisesRegex(InputError, why):
+                paint(self.store, scope, palette, [good | change])
+        for batch, why in [([good, good], "once"), ([good, good | {"id": "gem_pie"}], "same pixels"),
+                           ([good] * 65, "64")]:
+            with self.assertRaisesRegex(InputError, why):
+                paint(self.store, scope, palette, batch)
+        with self.assertRaisesRegex(InputError, "RRGGBB"):
+            paint(self.store, scope, palette | {"a": "#xyz"}, [good])
+        with self.assertRaises(StateError):
+            paint(self.store, (*scope[:2], "wrong", scope[3]), palette, [good])
+        sheet = folder / "contact_sheet.png"
+        os.link(icon, sheet)
+        with self.assertRaisesRegex(InputError, "Unsafe"):
+            paint(self.store, scope, palette, [good])
+        sheet.unlink()
+        self.store.force_release(task, "cancel")
+        self.store.claim(task, "agent:designer")
+        with self.assertRaises(StateError):
+            paint(self.store, scope, palette, [good])
+        self.assertEqual(icon.read_bytes(), original_sprite(1))
+        self.assertFalse(sheet.exists())
+
     def test_request_validate_install(self):
         from mod_orchestra.models import request_sprites, install_sprites
         from mod_orchestra.dispatch import dispatch

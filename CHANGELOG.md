@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Designer sprite tasks now stage original 16×16 pixel grids, check them and preview them at 8× in one local operation. Redesigns use the current PNGs even when an old painting script is absent or stale.
+
 - Pushes to `dev` run two Ubuntu Python checks. Full CI runs manually on the `dev` release candidate before promotion to `prod`. Feature pushes and pull requests no longer trigger CI.
 
 ## v0.16.0-prealpha — 2026-12-15
