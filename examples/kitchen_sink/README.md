@@ -1,7 +1,7 @@
 # kitchen_sink — compiled reference for the knowledge skills
 
 Generated with `craftctl` (items, an ore with tool tags, a sound event, a naturally spawning mob) and then extended by hand
-with one class per pattern the coder's knowledge skills teach. CI builds this project on every push: if a skill's code
+with one class per pattern the coder's knowledge skills teach. Manual release CI builds this project. If a skill's code
 stops compiling against the pinned Fabric/Minecraft versions, the build fails and the skill is wrong.
 
 | Skill | Class |

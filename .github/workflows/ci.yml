@@ -1,21 +1,31 @@
 name: CI
 
 on:
-  push:
-    branches: [dev, prod, "claude-feature/**"]
-  pull_request:
-    branches: [dev, prod]
   workflow_dispatch:
 
 concurrency:
-  group: ci-${{ github.ref }}
+  group: ci-${{ github.sha }}
   cancel-in-progress: true
 
 permissions:
   contents: read
 
 jobs:
+  preflight:
+    name: Verify release candidate
+    runs-on: ubuntu-latest
+    steps:
+      - name: Require a manual run on dev
+        shell: bash
+        run: |
+          if [[ "$GITHUB_EVENT_NAME" != workflow_dispatch || "$GITHUB_REF" != refs/heads/dev ]]; then
+            echo "::error::Run release CI manually on dev."
+            exit 1
+          fi
+          echo "Release candidate: ${{ github.sha }}"
+
   python:
+    needs: preflight
     name: Python ${{ matrix.python }} on ${{ matrix.os }}
     runs-on: ${{ matrix.os }}
     strategy:
@@ -41,6 +51,7 @@ jobs:
           craftctl doctor | python -c "import sys,json; w=json.load(sys.stdin)['wrapper']; print(json.dumps(w['files'], indent=1)); sys.exit(0 if w['ok'] else 1)"
 
   ui:
+    needs: preflight
     name: The UI in a simulated browser, against the real server
     runs-on: ubuntu-latest
     steps:
@@ -78,6 +89,7 @@ jobs:
           PY
 
   fabric-build:
+    needs: preflight
     name: Build examples/crystal_example (JDK 25, clean runner)
     runs-on: ubuntu-latest
     steps:
@@ -113,6 +125,7 @@ jobs:
           if-no-files-found: error
 
   generated-build:
+    needs: preflight
     name: Generate a fresh project with craftctl and build it
     runs-on: ubuntu-latest
     steps:
@@ -175,6 +188,7 @@ jobs:
           cat build_tail_*.txt 2>/dev/null || true
 
   kitchen-sink:
+    needs: preflight
     name: Build examples/kitchen_sink (every knowledge skill's code, compiled)
     runs-on: ubuntu-latest
     steps:
@@ -225,6 +239,7 @@ jobs:
           true
 
   blockbench-oracle:
+    needs: preflight
     name: blockbench-mcp-safe vs upstream oracle (Linux only)
     runs-on: ubuntu-latest
     steps:

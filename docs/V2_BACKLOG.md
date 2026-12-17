@@ -4,7 +4,7 @@ Ideas that do not advance a v1 criterion (`docs/V1_DEFINITION.md`). Nothing here
 
 - R7 World Builder: biomes, features, structures, dimensions, seed testing.
 - R9 First-run setup wizard, desktop packaging.
-- R10 Distribution, auto-update, telemetry opt-in, beta program.
+- R10 Distribution, auto-update, telemetry opt-in, beta program. [Manual release validation](../CONTRIBUTING.md#release-checks) leaves distribution and tagging separate.
 - R11 NeoForge / newer Minecraft profiles.
 - Mobs beyond "simple": bosses, phases, custom AI, custom sounds, variants, natural spawning.
 - MCP Resources/Prompts (M6), official MCP SDK migration (M7).
