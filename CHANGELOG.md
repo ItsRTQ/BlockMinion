@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Pushes to `dev` run two Ubuntu Python checks. Full CI runs manually on the `dev` release candidate before promotion to `prod`. Feature pushes and pull requests no longer trigger CI.
+
 ## v0.16.0-prealpha — 2026-12-15
 
 Everything below landed on `dev` since `v0.15.0-prealpha`.

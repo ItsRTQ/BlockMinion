@@ -4,7 +4,7 @@ This is the document v1 criterion 8 is tested against: a person who is not the a
 page on a clean Windows 11 machine (or a fresh user account) and reaches a built, verified mod. Every step
 says what to type and what you should see. If something here is wrong, that is a bug: note the step and tell us.
 
-Linux and macOS work the same way (the CI runs the Linux path on every push); commands differ only where marked.
+Linux and macOS work the same way (pushes to `dev` test Python on Ubuntu); commands differ only where marked.
 
 ## 0. What you need and why
 

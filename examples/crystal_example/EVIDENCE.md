@@ -11,7 +11,7 @@ Material `crystal` (diamond-like numbers, from sky_crystal): sword, pickaxe, axe
 
 | Level | Evidence |
 |---|---|
-| BUILD_PASS | CI: `fabric-build` job compiles this directory on a clean JDK 25 runner on every push. |
+| BUILD_PASS | CI: `fabric-build` job compiles this directory on a clean JDK 25 runner during manual release validation. |
 | CLIENT_BOOT_PASS | pending (owner) |
 | SERVER_BOOT_PASS | pending (`craftctl server-smoke` on a controller project with the same spec) |
 | CONTENT_VERIFIED | pending: tab visible with 5 entries (incl. spawn egg); critter spawns from the egg, wanders, legs animate while walking, dies and drops sky crystal; recipes appear in the recipe book after picking up a sky crystal; crafting works; mining crystal_ore drops sky crystal(s); Silk Touch drops the ore. |

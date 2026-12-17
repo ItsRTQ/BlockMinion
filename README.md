@@ -6,7 +6,7 @@
 
 **A local-first orchestration foundation for turning Minecraft Java ideas into managed Fabric mod projects.**
 
-[![CI](https://img.shields.io/badge/CI-Python%20unit%20tests-informational)](#testing) ![Version](https://img.shields.io/badge/version-0.16.0--prealpha-yellow) ![Loader](https://img.shields.io/badge/loader-Fabric-blue) ![License](https://img.shields.io/badge/license-source--available%20%7C%20no%20resale-blue)
+[![CI](https://img.shields.io/badge/CI-Dev%20Python-informational)](#testing) ![Version](https://img.shields.io/badge/version-0.16.0--prealpha-yellow) ![Loader](https://img.shields.io/badge/loader-Fabric-blue) ![License](https://img.shields.io/badge/license-source--available%20%7C%20no%20resale-blue)
 
 > **Status: Pre-alpha, working foundation—not a finished AI mod factory.** The current executable app can collect requirements, track tasks and approvals, produce simple Fabric **item/block source**, generate deterministic 16×16 placeholder textures, validate the output, inspect the environment, and request an explicitly approved local Gradle build. It **cannot yet turn an arbitrary creative prompt into an automatically implemented, game-tested mod**. Minecraft itself was not available to run build/runtime tests in the development environment.
 
@@ -119,19 +119,25 @@ knowledge/               Pin-aware source notes and recipes
 profiles/                Version profile and policy metadata
 tests/                   Unittest suite, CLI workflow and security negative cases
 examples/                Small generated showcase project source
-.github/workflows/       Python CI
+.github/workflows/       Dev Python and manual release CI
 CLAUDE.md                Agent operating policy
 docs/                    Architecture, decisions, setup, security and roadmap
 ```
 
 ## Testing
 
+See [developer setup](docs/SETUP.md) before running the suites. The UI suite requires jsdom and the other dependencies pinned in [the UI lockfile](tests/ui/package-lock.json) to be installed first. If missing, obtain authorization before running `npm ci` in `tests/ui`. Never install dependencies automatically.
+
+On Windows, isolate browser access before testing. Calls to `webbrowser.open` can open real tabs in the default browser even when the UI tests use jsdom.
+
 ```bash
 python -m pip install -e .
-python -m unittest discover -s tests -v
+python scripts/run_tests_ci.py
+cd tests/ui
+npm run test:ci
 ```
 
-Tests check intake, generated JSON/PNG/file integrity, safe workspace paths, task leases, approvals, MCP tool restrictions and CLI end-to-end creation. CI does **not** run Gradle or Minecraft; that remains an explicit milestone.
+Tests check intake, generated JSON/PNG/file integrity, safe workspace paths, task leases, approvals, MCP tool restrictions and CLI end-to-end creation. Run both suites locally before a feature push. Only pushes to `dev` trigger automatic CI, with Python 3.11 and 3.12 on Ubuntu. Before promoting `dev` to `prod`, [run full CI manually](CONTRIBUTING.md#release-checks) on `dev` for the exact candidate. It also covers Windows, the UI, Gradle builds, headless GameTests and the Blockbench oracle.
 
 ## License: free to use, free to fork, never for sale
 
