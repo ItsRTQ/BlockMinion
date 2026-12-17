@@ -65,9 +65,14 @@ def running_now(store: Store, inflight: dict[str, dict], now: float | None = Non
     now = now or time.time()
     out = {}
     for pid, entry in list(inflight.items()):
-        if not entry["thread"].is_alive():
+        if entry.get("queued"):
+            step = _step(store, pid, entry["job"], None)
+            step.update(label=entry["reason"], target={"tab": "activity"})
+            out[pid] = {"id": entry["id"], "running": False, "queued": True, "job": entry["job"], "job_label": entry["job"], "step": step}
             continue
-        out[pid] = {"running": True, "job": entry["job"], "job_label": JOB_LABELS.get(entry["job"], entry["job"]), "elapsed_s": round(now - entry["started"], 1),
+        if not (entry["running"] if "running" in entry else entry["thread"].is_alive()):
+            continue
+        out[pid] = {"id": entry.get("id"), "running": True, "job": entry["job"], "job_label": JOB_LABELS.get(entry["job"], entry["job"]), "elapsed_s": round(now - entry["started"], 1),
                     "step": _step(store, pid, entry["job"], _running_run(store, pid))}
     return out
 
@@ -80,7 +85,7 @@ def finished_entry(store: Store, pid: str, entry: dict) -> dict:
     task_state = result.get("task_state")
     failed = bool(entry.get("error")) or task_state == "FAILED" or (run is not None and run.get("state") == "FAILED")
     waiting = task_state == "WAITING_USER"
-    return {"project": pid, "job": entry["job"], "job_label": JOB_LABELS.get(entry["job"], entry["job"]), "state": "failed" if failed else "waiting" if waiting else "done",
+    return {"id": entry.get("id"), "project": pid, "job": entry["job"], "job_label": JOB_LABELS.get(entry["job"], entry["job"]), "state": "failed" if failed else "waiting" if waiting else "done",
             "finished_at": entry.get("finished") or time.time(), "elapsed_s": round((entry.get("finished") or time.time()) - entry["started"], 1), "step": step,
             "error": (entry.get("error") or result.get("error") or "")[:300] or None}
 

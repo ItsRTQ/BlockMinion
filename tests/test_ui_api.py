@@ -26,6 +26,9 @@ class UiApi(unittest.TestCase):
         cls.p1 = patch.object(workflow, "PROJECTS", base / "projects"); cls.p1.start(); (base / "projects").mkdir()
         cls.p2 = patch.object(dmod, "provider_from_env", lambda: FakeProvider(REPLY)); cls.p2.start()
         cls.p3 = patch.object(ui.webbrowser, "open", lambda *a, **k: None); cls.p3.start()
+        memory = patch("mod_orchestra.job_queue.available_memory", return_value=16 * 1024**3)
+        cls.memory = memory.start()
+        cls.addClassCleanup(memory.stop)
         import socket
         with socket.socket() as sock:
             sock.bind(("127.0.0.1", 0)); cls.port = sock.getsockname()[1]
@@ -67,6 +70,62 @@ class UiApi(unittest.TestCase):
                 return r.status, json.loads(r.read())
         except urllib.error.HTTPError as e:
             return e.code, json.loads(e.read())
+
+    def test_queued_agents_require_unchanged_runtime(self):
+        path = "/api/project/u_mod/"
+        for command in ("dispatch", "orchestrate"):
+            with self.subTest(command=command), patch.object(ui, "dispatch_with_retry") as dispatch, patch.object(ui, "orchestrate") as autopilot:
+                self.memory.return_value = 0
+                try:
+                    self.assertTrue(self.call(path + command, {})[1]["queued"])
+                    self.call("/api/settings", {"provider": "gemini-cli"})
+                    self.memory.return_value = 16 * 1024**3
+                    self.call("/api/settings", {"minion_limit": 1})
+                    for _ in range(50):
+                        job = self.call(path + "job")[1]
+                        if job.get("error"):
+                            break
+                        time.sleep(.05)
+                    self.assertIn("runtime or model changed", job["error"])
+                    dispatch.assert_not_called()
+                    autopilot.assert_not_called()
+                finally:
+                    self.memory.return_value = 16 * 1024**3
+                    self.call("/api/settings", {"provider": None})
+
+    def test_queue_api(self):
+        from mod_orchestra.job_queue import JobQueue
+        self.assertEqual(self.call("/api/settings")[1]["minion_limit"], 1)
+        for invalid in [True, "2", 0, 4, 2.0, None]:
+            self.assertEqual(self.call("/api/settings", {"minion_limit": invalid})[0], 400)
+        self.call("/api/settings", {"minion_limit": 2})
+        self.assertEqual(JobQueue(self.store).limit, 2)
+        self.call("/api/settings", {"minion_limit": 1})
+        path = "/api/project/u_mod/"
+        with patch.object(ui, "build_project", side_effect=StateError("Approval expired")) as build:
+            self.memory.return_value = 0
+            try:
+                approval = {"approval_id": "test"}
+                queued = self.call(path + "build-bg", approval)[1]
+                self.assertTrue(queued["queued"])
+                self.assertFalse(queued["started"])
+                self.assertIn("memory", self.call("/api/activity")[1]["projects"]["u_mod"]["step"]["label"])
+                for op in ("dispatch", "backup", "build", "chat-launch"):
+                    self.assertEqual(self.call(path + op, approval)[0], 400)
+                self.assertEqual(self.call(path + "cancel-job", {"id": queued["id"]})[0], 200)
+                self.assertTrue(self.call(path + "build-bg", approval)[1]["queued"])
+                self.assertEqual(self.call(path + "cancel-job", {"id": queued["id"]})[0], 400)
+                build.assert_not_called()
+            finally:
+                self.memory.return_value = 16 * 1024**3
+                self.call("/api/settings", {"minion_limit": 1})
+            for _ in range(50):
+                job = self.call(path + "job")[1]
+                if job.get("error"):
+                    break
+                time.sleep(.05)
+            self.assertEqual(job["error"], "Approval expired")
+            build.assert_called_once_with(self.store, "u_mod", "test")
 
     def test_1_verification_endpoints_before_source(self):
         self.assertEqual(self.call("/api/project/u_mod/validate")[1]["status"], "NO_SOURCE")

@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Environment now saves **Minions in action** for all projects. Choose one (default), two or three simultaneous projects. Activity explains when jobs are waiting for a slot or memory and lets you cancel queued work. Each project still runs one job at a time and plan steps still need a click.
+
 - Pushes to `dev` run two Ubuntu Python checks. Full CI runs manually on the `dev` release candidate before promotion to `prod`. Feature pushes and pull requests no longer trigger CI.
 
 ## v0.16.0-prealpha — 2026-12-15

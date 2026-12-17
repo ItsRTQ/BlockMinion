@@ -2,6 +2,7 @@
 
 Ideas that do not advance a v1 criterion (`docs/V1_DEFINITION.md`). Nothing here is built before `v1.0.0`.
 
+- Concurrent jobs within one mod remain deferred. First isolate shared agent configuration and task files, define write-conflict and approval boundaries, and verify recovery. The UI queue currently allows parallel work across separate projects only.
 - R7 World Builder: biomes, features, structures, dimensions, seed testing.
 - R9 First-run setup wizard, desktop packaging.
 - R10 Distribution, auto-update, telemetry opt-in, beta program. [Manual release validation](../CONTRIBUTING.md#release-checks) leaves distribution and tagging separate.

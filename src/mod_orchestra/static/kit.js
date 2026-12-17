@@ -139,7 +139,7 @@ const Activity = (() => {
       const tag = b.querySelector(".pwork");
       if (tag) {
         tag.className = "pwork" + (a ? " running" : done ? " " + done.state : ""); tag.hidden = !a && !done;
-        tag.textContent = a ? "● " + (a.step.role && a.step.role !== "controller" ? a.step.role : a.job_label.toLowerCase()) + " working" : done ? (done.state === "failed" ? "✕ failed" : done.state === "waiting" ? "● needs you" : "✓ finished") : "";
+        tag.textContent = a?.queued ? "● queued" : a ? "● " + (a.step.role && a.step.role !== "controller" ? a.step.role : a.job_label.toLowerCase()) + " working" : done ? (done.state === "failed" ? "✕ failed" : done.state === "waiting" ? "● needs you" : "✓ finished") : "";
         tag.title = a ? a.step.label : done ? done.step.label : "";
       }
     }
@@ -147,10 +147,10 @@ const Activity = (() => {
   function row(a, kind) {
     const r = kitEl("div", null, "act-row " + kind);
     const head = kitEl("div", null, "act-head");
-    head.append(kitEl("span", kind === "running" ? "RUNNING" : kind === "failed" ? "FAILED" : kind === "waiting" ? "NEEDS YOU" : "FINISHED", "act-badge " + kind), kitEl("b", a.name || a.project));
+    head.append(kitEl("span", a.queued ? "QUEUED" : kind === "running" ? "RUNNING" : kind === "failed" ? "FAILED" : kind === "waiting" ? "NEEDS YOU" : "FINISHED", "act-badge " + kind), kitEl("b", a.name || a.project));
     const step = a.step || {};
     r.append(head, kitEl("div", step.label || a.job_label, "act-step"));
-    const meta = [step.runtime ? runtimeLabel(step.runtime) : null, (kind === "running" ? dur(live(a)) : dur(a.elapsed_s) + (a.finished_at ? " · " + ago(a.finished_at) : ""))].filter(Boolean).join(" · ");
+    const meta = a.queued ? a.job_label : [step.runtime ? runtimeLabel(step.runtime) : null, (kind === "running" ? dur(live(a)) : dur(a.elapsed_s) + (a.finished_at ? " · " + ago(a.finished_at) : ""))].filter(Boolean).join(" · ");
     r.append(kitEl("div", meta, "act-meta"));
     if (a.error) r.append(kitEl("div", a.error, "act-error"));
     const acts = kitEl("div", null, "act-actions");
@@ -168,13 +168,13 @@ const Activity = (() => {
     const first = runningList[0], lastDone = fresh[0], kind = first ? "running" : lastDone.state;
     pill.className = "activity-pill " + kind;
     pill.replaceChildren(kitEl("span", null, "act-dot"));
-    if (first) pill.append(kitEl("span", `${first.name} · ${first.step.label} · ${dur(live(first))}`, "act-text"), ...(runningList.length > 1 ? [kitEl("span", `+${runningList.length - 1}`, "act-more")] : []));
+    if (first) pill.append(kitEl("span", `${first.name} · ${first.step.label} · ${first.queued ? "queued" : dur(live(first))}`, "act-text"), ...(runningList.length > 1 ? [kitEl("span", `+${runningList.length - 1}`, "act-more")] : []));
     else pill.append(kitEl("span", `${lastDone.name} · ${lastDone.step.label} · ${lastDone.state === "failed" ? "failed" : lastDone.state === "waiting" ? "needs you" : "finished"}`, "act-text"), ...(fresh.length > 1 ? [kitEl("span", `+${fresh.length - 1}`, "act-more")] : []));
     pill.setAttribute("aria-expanded", String(expanded)); panel.classList.toggle("hidden", !expanded);
-    document.title = (first ? "● working · " : fresh.length ? "✓ done · " : "") + baseTitle;
+    document.title = (first?.queued ? "● queued · " : first ? "● working · " : fresh.length ? "✓ done · " : "") + baseTitle;
     if (expanded) {
       panel.replaceChildren();
-      if (runningList.length) { panel.append(kitEl("div", "Working now", "act-sec")); runningList.forEach((a) => panel.append(row(a, "running"))); }
+      if (runningList.length) { panel.append(kitEl("div", runningList.some((a) => a.queued) ? "Running and queued" : "Working now", "act-sec")); runningList.forEach((a) => panel.append(row(a, "running"))); }
       if (fresh.length) { panel.append(kitEl("div", "Finished", "act-sec")); fresh.forEach((r) => panel.append(row(r, r.state))); }
     }
   }
@@ -184,9 +184,10 @@ const Activity = (() => {
   async function poll() {
     clearTimeout(timer);
     try {
+      const previous = data.projects;
       data = await api("/api/activity"); receivedAt = performance.now();
       const now = new Set(Object.keys(data.projects));
-      for (const pid of running) if (!now.has(pid) && cfg.onFinished) cfg.onFinished(pid, data.recent.find((r) => r.project === pid) || null);
+      for (const pid of running) if (!now.has(pid) && cfg.onFinished) cfg.onFinished(pid, data.recent.find((r) => r.project === pid && (!previous[pid]?.id || r.id === previous[pid].id)) || null);
       running = now; render();
       if (cfg.onTick) cfg.onTick(now);
     } catch (e) { /* the banner is a convenience: a failed poll is retried */ }

@@ -1,8 +1,6 @@
 """Local-only browser GUI with per-process bearer token; no silent shell or network install."""
 from __future__ import annotations
 import sqlite3
-import threading
-import time
 import json
 import os
 import re
@@ -18,7 +16,8 @@ from .doctor import inspect
 from .workflow import new_project, plan_project, approve_spec, generate_project, summary
 from .build import request_build, build_project, tail_log
 from .diagnostics import project_diagnose
-from .dispatch import dispatch, dispatch_with_retry, orchestrate
+from .job_queue import JobQueue
+from .dispatch import dispatch_with_retry, orchestrate, provider_for
 from .guidance import guidance
 from .feedback import model_gallery, file_for_ui, give_model_feedback
 from .interpreter import answer
@@ -35,47 +34,25 @@ def serve(store: Store, port: int = 8765) -> None:
     token = secrets.token_urlsafe(32)
     origin = f"http://127.0.0.1:{port}"
 
-    inflight: dict[str, dict] = {}   # pid -> {"thread", "job", "started", "result", "error"}
-    inflight_lock = threading.Lock()
-    finished_jobs: list[dict] = []   # the last jobs that ended, newest last: the banner shows what finished and where to look
+    jobs = JobQueue(store)
+    start_job = jobs.submit
+    job_status = jobs.status
 
-    def start_job(pid: str, job: str, fn) -> dict:
-        """The UI is the user: long operations (agent runs, builds, smokes, the game client) run in a
-        background thread; the page polls /api/project/<id> whose `job` field shows progress and outcome."""
-        with inflight_lock:
-            cur = inflight.get(pid)
-            if cur and cur["thread"].is_alive():
-                raise StateError(f"'{cur['job']}' is still running for this project; wait for it to finish")
-            entry = {"job": job, "started": time.time(), "result": None, "error": None}
-            def worker():
-                try:
-                    entry["result"] = fn()
-                except Exception as exc:
-                    entry["error"] = str(exc)[:500]
-                    store.add_event(pid, "controller", "JOB_ERROR", {"job": job, "error": str(exc)[:400]})
-                finally:
-                    entry["finished"] = time.time()
-                    try:
-                        from .activity import finished_entry
-                        with inflight_lock:
-                            finished_jobs.append(finished_entry(store, pid, entry)); del finished_jobs[:-30]
-                    except Exception:
-                        pass   # the banner is a convenience: it must never break a job
-            th = threading.Thread(target=worker, name=f"{job}-{pid}", daemon=True)
-            entry["thread"] = th
-            inflight[pid] = entry
-            th.start()
-        return {"started": True, "project": pid, "job": job}
+    def start_agent_job(pid, job, operation, **kwargs):
+        # Pin the clicked runtime across retries and every step of Autopilot.
+        provider = provider_for(store)
 
-    def job_status(pid: str) -> dict | None:
-        e = inflight.get(pid)
-        if not e:
-            return None
-        return {"job": e["job"], "running": e["thread"].is_alive(), "elapsed_s": round(time.time() - e["started"], 1),
-                "result": e.get("result") if not e["thread"].is_alive() else None, "error": e.get("error")}
+        def run():
+            current = provider_for(store)
+            if (current.name, current.model, current.role_models) != (provider.name, provider.model, provider.role_models):
+                raise StateError("Agent runtime or model changed. Review Environment and start the job again.")
+            return operation(store, pid, provider=provider, **kwargs)
 
-    def start_dispatch(pid: str, task_id: str | None) -> dict:
-        return start_job(pid, "dispatch", lambda: dispatch_with_retry(store, pid, task_id=task_id))
+        return start_job(pid, job, run)
+
+    def start_autopilot(pid, payload):
+        return start_agent_job(pid, "orchestrate", orchestrate, max_runs=int(payload.get("max_runs", 5)),
+                               max_cost_usd=float(payload.get("max_cost_usd", 5.0)))
 
     def run_detail(run_id: str) -> dict:
         for p in store.projects():
@@ -121,7 +98,7 @@ def serve(store: Store, port: int = 8765) -> None:
                     from .provider import ClaudeCodeProvider, GeminiCliProvider, AntigravityCliProvider
                     current = provider_name_for(store)
                     from .provider import ROLES_WITH_TASKS
-                    return {"provider": current, "saved": store.get_global("provider"), "env": os.environ.get("CRAFTCTL_PROVIDER"),
+                    return {"minion_limit": jobs.limit, "provider": current, "saved": store.get_global("provider"), "env": os.environ.get("CRAFTCTL_PROVIDER"),
                             "model": store.get_global("model:" + current),
                             "model_env": os.environ.get({"antigravity-cli": "CRAFTCTL_AGY_MODEL", "claude-code": "CRAFTCTL_CLAUDE_MODEL"}.get(current, "CRAFTCTL_GEMINI_MODEL")),
                             "roles": list(ROLES_WITH_TASKS), "role_models": store.get_global("role_models:" + current) or {},
@@ -130,9 +107,7 @@ def serve(store: Store, port: int = 8765) -> None:
                                           "antigravity-cli": AntigravityCliProvider().available()}}
                 if path == "/api/activity":
                     from .activity import snapshot
-                    with inflight_lock:
-                        done = list(finished_jobs)
-                    return snapshot(store, inflight, done)
+                    return snapshot(store, *jobs.activity())
                 if path == "/api/projects": return store.projects()
                 if path.startswith("/api/run/"):
                     run_id = path.removeprefix("/api/run/")
@@ -143,7 +118,7 @@ def serve(store: Store, port: int = 8765) -> None:
                     if len(parts) == 3:
                         pid = parts[2]
                         js = job_status(pid)
-                        return summary(store, pid) | {"dispatching": bool(js and js["running"]), "job": js,
+                        return summary(store, pid) | {"dispatching": bool(js and (js["running"] or js["queued"])), "job": js,
                                                       "guidance": guidance(store, pid), "gallery": model_gallery(store, pid)}
                     if len(parts) != 4: raise InputError("Unexpected subpath")
                     pid, op = parts[2], parts[3]
@@ -196,6 +171,8 @@ def serve(store: Store, port: int = 8765) -> None:
                     raise InputError("Unknown project query")
             else:
                 if path == "/api/settings":
+                    if "minion_limit" in payload:
+                        return jobs.configure(payload["minion_limit"])
                     from .dispatch import PROVIDER_NAMES, provider_name_for
                     if "provider" in payload:
                         name = payload.get("provider")
@@ -236,18 +213,19 @@ def serve(store: Store, port: int = 8765) -> None:
                     pid, op = parts[2], parts[3]
                     if op == "plan": return plan_project(store, pid)
                     if op == "approve":
-                        approve_spec(store, pid)
-                        if payload.get("autopilot"):
-                            start_job(pid, "orchestrate", lambda: orchestrate(store, pid, max_runs=int(payload.get("max_runs", 5)), max_cost_usd=float(payload.get("max_cost_usd", 5.0))))
-                            return {"status": "SPEC_APPROVED", "autopilot": True}
-                        return {"status": "SPEC_APPROVED"}
+                        with jobs.idle(pid):
+                            approve_spec(store, pid)
+                            if payload.get("autopilot"):
+                                admission = start_autopilot(pid, payload)
+                                return {"status": "SPEC_APPROVED", "autopilot": True, **admission}
+                            return {"status": "SPEC_APPROVED"}
                     if op == "generate": return generate_project(store, pid)
                     if op == "request-build": return request_build(store, pid)
-                    if op == "build": return build_project(store, pid, payload["approval_id"])
-                    if op == "dispatch": return start_dispatch(pid, payload.get("task") or None)
+                    if op == "cancel-job": return jobs.cancel(pid, payload["id"])
+                    if op == "build": return start_job(pid, "build", lambda: build_project(store, pid, payload["approval_id"]), synchronous=True)
+                    if op == "dispatch": return start_agent_job(pid, "dispatch", dispatch_with_retry, task_id=payload.get("task") or None)
                     if op == "orchestrate":
-                        return start_job(pid, "orchestrate", lambda: orchestrate(store, pid, max_runs=int(payload.get("max_runs", 5)),
-                                                                                    max_cost_usd=float(payload.get("max_cost_usd", 5.0))))
+                        return start_autopilot(pid, payload)
                     if op == "build-bg": return start_job(pid, "build", lambda: build_project(store, pid, payload["approval_id"]))
                     if op == "request-smoke": return request_smoke(store, pid)
                     if op == "request-gametest":
@@ -277,24 +255,18 @@ def serve(store: Store, port: int = 8765) -> None:
                         return policy
                     if op in ("backup", "restore", "delete-backup"):
                         from . import backups
-                        with inflight_lock:
-                            cur = inflight.get(pid)
-                            if cur and cur["thread"].is_alive():
-                                raise StateError("A job is still running for this project")
-                        if op == "backup":
-                            return backups.create(store, pid, str(payload.get("note") or ""))
-                        if op == "restore":
-                            return backups.restore(store, pid, str(payload.get("backup") or ""))
-                        return backups.remove(store, pid, str(payload.get("backup") or ""))
+                        with jobs.idle(pid):
+                            if op == "backup":
+                                return backups.create(store, pid, str(payload.get("note") or ""))
+                            if op == "restore":
+                                return backups.restore(store, pid, str(payload.get("backup") or ""))
+                            return backups.remove(store, pid, str(payload.get("backup") or ""))
                     if op == "delete":
                         from .workflow import delete_project
                         if payload.get("confirm") != pid:
                             raise InputError("Type the project id to confirm deletion")
-                        with inflight_lock:
-                            cur = inflight.get(pid)
-                            if cur and cur["thread"].is_alive():
-                                raise StateError("A job is still running for this project")
-                        return delete_project(store, pid, remove_workspace=bool(payload.get("workspace")))
+                        with jobs.idle(pid):
+                            return delete_project(store, pid, remove_workspace=bool(payload.get("workspace")))
                     if op == "add-feature":
                         from .content import add_feature
                         return add_feature(store, pid, kind=str(payload.get("kind", "item")), label=str(payload.get("label", "")), identifier=payload.get("identifier") or None,
@@ -347,7 +319,8 @@ def serve(store: Store, port: int = 8765) -> None:
                                                acceptance=[str(a) for a in (payload.get("acceptance") or [])], derived_from=[str(d) for d in (payload.get("derived_from") or [])])
                     if op == "chat":
                         from .chat import send
-                        return send(store, pid, str(payload.get("text", "")), [str(a) for a in (payload.get("attachments") or [])][:50], [str(t) for t in (payload.get("tasks") or [])][:50])
+                        with jobs.idle(pid):
+                            return send(store, pid, str(payload.get("text", "")), [str(a) for a in (payload.get("attachments") or [])][:50], [str(t) for t in (payload.get("tasks") or [])][:50])
                     if op == "chat-attach":   # one file per request (base64): what it is is decided by its bytes
                         from .attachments import add_base64
                         return add_base64(store, pid, str(payload.get("name", "")), str(payload.get("data_base64", "")))
@@ -356,7 +329,8 @@ def serve(store: Store, port: int = 8765) -> None:
                         return remove(store, pid, str(payload.get("id", "")))
                     if op == "chat-launch":
                         from .chat import launch
-                        return launch(store, pid)
+                        with jobs.idle(pid):
+                            return launch(store, pid)
                     if op == "made-adopt":   # something found in the code becomes tracked content (a card)
                         from .made import adopt
                         return adopt(store, pid, str(payload.get("id", "")), kind=payload.get("kind") or None, card=payload.get("card") or None, what=str(payload.get("what") or ""))
@@ -368,10 +342,12 @@ def serve(store: Store, port: int = 8765) -> None:
                         return scan(store, pid)
                     if op == "chat-skip":
                         from .chat import skip_step
-                        return skip_step(store, pid, int(payload.get("step") or 0))
+                        with jobs.idle(pid):
+                            return skip_step(store, pid, int(payload.get("step") or 0))
                     if op == "chat-discard":
                         from .chat import discard
-                        return discard(store, pid)
+                        with jobs.idle(pid):
+                            return discard(store, pid)
                     if op == "ask":
                         from .ask import request_ask
                         return request_ask(store, pid, str(payload.get("text", "")))
@@ -495,7 +471,8 @@ def serve(store: Store, port: int = 8765) -> None:
                         from .dispatch import answer_task
                         return answer_task(store, parts[2], str(payload.get("text") or ""))
                     if len(parts) != 4 or parts[3] != "requeue": raise InputError("Unknown task command")
-                    return store.requeue(parts[2], str(payload.get("reason") or "requeued from UI"))
+                    with jobs.idle(parts[2].split(":", 1)[0]):
+                        return store.requeue(parts[2], str(payload.get("reason") or "requeued from UI"))
                 if path.startswith("/api/approval/"):
                     approval_id = path.removeprefix("/api/approval/")
                     if "/" in approval_id: raise InputError("Unexpected approval path")

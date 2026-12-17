@@ -44,6 +44,13 @@
 
     <section id="view-env" class="view hidden">
       <header class="page-head"><h1>Environment</h1><p>What this machine can do. Nothing here changes your system.</p></header>
+      <div class="card">
+        <div class="card-head"><h3><label for="env-minions">Minions in action</label></h3>
+          <p id="minion-help">Choose how many projects can work at once on this computer. Each project runs one job at a time. Jobs wait when memory is low. Lowering the limit lets current jobs finish.</p></div>
+        <div class="form inline"><select id="env-minions" aria-describedby="minion-help" disabled>
+          <option value="1">1 project (default)</option><option value="2">2 projects</option><option value="3">3 projects</option>
+        </select><span id="minion-note" role="status" class="muted"></span></div>
+      </div>
       <div class="card" id="runtime-card">
         <div class="card-head"><h3>Agent runtime</h3><p>Which installed CLI runs every agent (coordinator, interpreter, coder, designer, debugger, researcher), and on which model. Saved on this machine; <code>--provider</code> on the command line overrides it for one call.</p></div>
         <div class="form inline"><select id="env-provider"></select><span id="env-provider-note" class="muted"></span></div>
