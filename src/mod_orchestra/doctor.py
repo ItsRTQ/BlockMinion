@@ -55,6 +55,12 @@ def _wrapper_status() -> dict:
 
 
 def inspect() -> dict:
+    from .provider import GeminiCliProvider, AntigravityCliProvider
+    gemini, agy = GeminiCliProvider(), AntigravityCliProvider()
+    # Match the adapters' configured-path precedence. A stale override must
+    # not make diagnostics report the unrelated executable next on PATH.
+    gemini_bin = gemini.binary if gemini.available() else None
+    agy_bin = agy.binary if agy.available() else None
     java = shutil.which("java")
     java_version = _version([java, "-version"]) if java else None
     major = None
@@ -82,11 +88,11 @@ def inspect() -> dict:
                        "note": "Optional: opens the designer's .bbmodel files for inspection/editing (GeckoLib Animation Utils plugin recommended)"},
         "claude_code": {"executable": shutil.which("claude") or os.environ.get("CRAFTCTL_CLAUDE_BIN"),
                         "note": "Default agent runtime (craftctl dispatch / orchestrate); uses your own Claude login"},
-        "gemini_cli": {"executable": shutil.which("gemini") or os.environ.get("CRAFTCTL_GEMINI_BIN"),
-                       "note": "Alternative agent runtime: CRAFTCTL_PROVIDER=gemini-cli or --provider gemini-cli; uses your own Google login"},
-        "antigravity_cli": {"executable": shutil.which("agy") or os.environ.get("CRAFTCTL_AGY_BIN"),
-                            "version": _version([shutil.which("agy") or os.environ.get("CRAFTCTL_AGY_BIN"), "--version"]) if (shutil.which("agy") or os.environ.get("CRAFTCTL_AGY_BIN")) else None,
-                            "note": "Alternative agent runtime (Google's successor to Gemini CLI for personal accounts); headless needs agy 1.1.8+; uses your own Google login"},
+        "gemini_cli": {"executable": gemini_bin,
+                       "note": "Checks CRAFTCTL_GEMINI_BIN first, otherwise gemini on PATH. Requires restricted plan mode and your Google login."},
+        "antigravity_cli": {"executable": agy_bin,
+                            "version": _version([agy_bin, "--version"]) if agy_bin else None,
+                            "note": "Checks CRAFTCTL_AGY_BIN first, otherwise agy on PATH. Requires --no-server, restricted settings and your Google login."},
         "provider": os.environ.get("CRAFTCTL_PROVIDER", "claude-code"),
         "schema": _schema_status(),
         "stagings": _staging_status(),

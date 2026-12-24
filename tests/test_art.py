@@ -299,7 +299,7 @@ class TestRedesign(Project):
         first = request_sprites(self.store, "g_mod", ["groko_sword", "groko_axe"], notes="the blade is too thin")
         second = request_sprites(self.store, "g_mod", ["groko_sword"], notes="add a red wrap on the grip")
         t1, t2 = self.store.task_instructions(first["task"]), self.store.task_instructions(second["task"])
-        for needle in ("REDESIGN: 2 of these were already painted", "models/sprites/paint.py", "keep every sprite and detail it does not mention", "- the blade is too thin"):
+        for needle in ("REDESIGN: 2 of these were already painted", "models/sprites/", "Keep every sprite and detail it does not mention", "- the blade is too thin"):
             self.assertIn(needle, t1)
         self.assertLess(t2.index("- add a red wrap on the grip"), t2.index("- the blade is too thin"))      # newest first, earlier notes kept
         self.assertNotIn("the blade is too thin", t1.replace("- the blade is too thin", ""))

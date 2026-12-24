@@ -32,7 +32,7 @@ export async function startServer() {
 
 // Loads the page. `overrides` maps an API path to a JSON body (or a function returning one) and is read on every request, so a test can change it later;
 // every other request goes to the real server. `calls` records what the page asked for. Native popups are recorded and must stay at zero.
-export async function loadPage(server, {overrides = {}, settle = true} = {}) {
+export async function loadPage(server, {overrides = {}, settle = true, beforeApp} = {}) {
   const calls = [], popups = []; let pending = 0;
   let html = readFileSync(path.join(STATIC, 'index.html'), 'utf8').replace(/<link[^>]*style\.css[^>]*>/, '').replace(/<script src="[^"]*"><\/script>/g, '');
   const dom = new JSDOM(html, {
@@ -60,6 +60,7 @@ export async function loadPage(server, {overrides = {}, settle = true} = {}) {
     },
   });
   const w = dom.window, doc = w.document;
+  beforeApp?.(w);
   for (const file of ['kit.js', 'mapcore.js', 'mapview.js', 'app.js']) { const s = doc.createElement('script'); s.textContent = readFileSync(path.join(STATIC, file), 'utf8'); doc.body.append(s); }
   const page = {
     dom, w, doc, calls, popups, overrides,

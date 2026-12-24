@@ -1,0 +1,370 @@
+"""No game, network, or Gradle. Exercise the reviewed client recovery using recording doubles."""
+import hashlib
+import io
+import json
+import os
+import tempfile
+import threading
+import unittest
+import zipfile
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from unittest.mock import patch
+
+from mod_orchestra import activity, build, game_assets, smoke, workflow
+from mod_orchestra.state import StateError, Store
+from release_fixture import fake_jdk, synthetic_build
+
+
+MISSING = "> Task :downloadAssets FAILED\nExecution failed for task ':downloadAssets'.\n"
+RUNTIME = """> Task :downloadAssets
+> Task :configureClientLaunch
+> Task :runClient FAILED
+
+FAILURE: Build failed with an exception.
+
+* What went wrong:
+Execution failed for task ':runClient' (registered by plugin 'fabric-loom').
+> Could not resolve all files for configuration ':runtimeClasspath'.
+   > Could not resolve net.fabricmc:dev-launch-injector:0.2.1+build.8.
+      > No cached version of net.fabricmc:dev-launch-injector:0.2.1+build.8 available for offline mode.
+   > Could not resolve net.fabricmc:fabric-log4j-util:1.0.2.
+      > No cached version of net.fabricmc:fabric-log4j-util:1.0.2 available for offline mode.
+"""
+LIBRARIES = {"dev-launch-injector": "0.2.1+build.8", "fabric-log4j-util": "1.0.2"}
+LOADED = "Loading 2 mods\n - pearl 1.0.0\n"
+READY = LOADED + "[Render thread/INFO] (Minecraft) Sound engine started\n"
+
+
+def synthetic_jar(name):
+    content = io.BytesIO()
+    with zipfile.ZipFile(content, "w") as archive:
+        archive.writestr(zipfile.ZipInfo("net/fabricmc/Example.class"), name.encode())
+    return content.getvalue()
+
+
+JARS = {name: synthetic_jar(name) for name in LIBRARIES}
+KEYS = {name: hashlib.sha1(data, usedforsecurity=False).hexdigest().lstrip("0") or "0" for name, data in JARS.items()}
+MARKERS = "".join(f"BLOCKMINION_RUNTIME {name} {KEYS[name]}\n" for name in LIBRARIES)
+PREPARED = "> Task :downloadAssets\n" + MARKERS + "BUILD SUCCESSFUL in 1s\n"
+
+
+def library_path(root, name):
+    version = LIBRARIES[name]
+    base = root / ".gradle/blockminion-home/caches/modules-2/files-2.1/net.fabricmc"
+    return base / name / version / KEYS[name] / f"{name}-{version}.jar"
+
+
+def fake_run(text, code=0, *, killed=False):
+    def run(cmd, *, log, **kwargs):
+        if text == PREPARED:
+            assets = kwargs["cwd"] / ".gradle/blockminion-home/caches/fabric-loom/assets"
+            (assets / "indexes").mkdir(parents=True, exist_ok=True)
+            (assets / "objects/aa").mkdir(parents=True, exist_ok=True)
+            (assets / "indexes/1.21.1-17.json").write_text(json.dumps({"objects": {"dummy": {"hash": "a"*40, "size": 1}}}))
+            (assets / "objects/aa" / ("a"*40)).write_bytes(b"a")
+            for name in LIBRARIES:
+                jar = library_path(kwargs["cwd"], name)
+                jar.parent.mkdir(parents=True, exist_ok=True)
+                jar.write_bytes(JARS[name])
+        log.write_text(text, encoding="utf8")
+        return {"exit_code": code, "duration_s": 3, "killed": killed}
+    return run
+
+
+class GameAssets(unittest.TestCase):
+    pid = "pearl"
+
+    def setUp(self):
+        self.java = self.enterContext(fake_jdk())
+        base = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.store = Store(base / "test.sqlite")
+        self.enterContext(patch.object(workflow, "PROJECTS", base / "projects"))
+        self.enterContext(patch("mod_orchestra.redact.PROJECTS", base / "projects"))
+        project = workflow.new_project(self.store, name="Pearl", mod_id=self.pid, package="local.pearl", idea="items: gem")
+        self.root = Path(project["root"])
+        workflow.approve_spec(self.store, self.pid)
+        workflow.generate_project(self.store, self.pid)
+        synthetic_build(self.store, self.pid)
+        self.release = build.release_state(self.store, self.pid)
+        self.selection = {k: self.release[k] for k in ("version", "revision")}
+        self.no_build = self.enterContext(patch.object(build, "run_logged", side_effect=AssertionError("unexpected build")))
+        self.client = self.enterContext(patch.object(smoke, "run_logged", side_effect=fake_run(MISSING, 1)))
+        self.prepare = self.enterContext(patch.object(game_assets, "run_logged", side_effect=fake_run(PREPARED)))
+
+    def phase(self):
+        return build.release_state(self.store, self.pid)["client"]["phase"]
+
+    def play(self):
+        request = smoke.request_client(self.store, self.pid, **self.selection)
+        self.store.decide_approval(request["id"], True)
+        return smoke.run_client(self.store, self.pid, request["id"])
+
+    def request(self):
+        return game_assets.request_assets(self.store, self.pid, **self.selection)["id"]
+
+    def grant(self):
+        request = self.request()
+        self.store.decide_approval(request, True, network=True)
+        return request
+
+    def run_assets(self, grant):
+        return game_assets.prepare_assets(self.store, self.pid, grant)
+
+    def legacy_failure(self):
+        result = self.play()
+        self.assertEqual(result["status"], "CLIENT_FAILED")
+        self.assertEqual(result["reason"], "DOWNLOAD_ASSETS")
+        event = self.store.events_of(self.pid, "CLIENT_RUN")[-1]
+        payload = event["payload"]
+        self.assertIn("<projects>", payload["log"])
+        payload.pop("reason")
+        with self.store.tx() as con:
+            con.execute("UPDATE events SET payload_json=? WHERE id=?", (json.dumps(payload), event["id"]))
+        self.assertEqual(self.phase(), "assets_required")
+        return result
+
+    def test_legacy_matching_launch_recovers_once_without_rebuild_or_game(self):
+        self.assertEqual(self.phase(), "idle")
+        with self.assertRaises(StateError):
+            self.request()
+        self.legacy_failure()
+        request = self.request()
+        self.assertEqual(self.request(), request)
+        self.assertEqual(self.phase(), "assets_required")
+        self.prepare.assert_not_called()
+        with self.assertRaises(StateError):
+            self.store.decide_approval(request, True)
+        with self.assertRaises(StateError):
+            self.run_assets(request)
+        self.store.decide_approval(request, True, network=True)
+        with self.assertRaises(StateError):
+            smoke.run_client(self.store, self.pid, request)
+        self.assertEqual(self.run_assets(request)["status"], "ASSETS_READY")
+        self.assertEqual(self.phase(), "idle")
+        self.prepare.assert_called_once()
+        args, kwargs = self.prepare.call_args
+        cmd = args[0]
+        self.assertEqual(kwargs["cwd"], self.root)
+        self.assertEqual(kwargs["env"]["GRADLE_USER_HOME"], str(self.root / ".gradle/blockminion-home"))
+        self.assertEqual(cmd[0], str(self.root / ("gradlew.bat" if os.name == "nt" else "gradlew")))
+        self.assertEqual(cmd[-1], ":downloadAssets")
+        self.assertFalse({"runClient", "--offline", "build", "runServer"}.intersection(cmd))
+        self.assertEqual(Path(cmd[cmd.index("--init-script") + 1]).read_text(), game_assets._GUARD)
+        self.assertIn("graph.allTasks.size() != 1", game_assets._GUARD)
+        self.assertIn("https://resources.download.minecraft.net/", game_assets._GUARD)
+        self.assertEqual(build.release_state(self.store, self.pid)["revision"], self.selection["revision"])
+        self.no_build.assert_not_called()
+        self.client.assert_called_once()
+        with self.assertRaises(StateError):
+            self.run_assets(request)
+        with self.assertRaises(StateError):
+            self.request()
+        self.client.side_effect = fake_run(READY)
+        self.assertEqual(self.play()["status"], "CLIENT_CLOSED")
+        self.assertIn("--offline", self.client.call_args.args[0])
+        self.assertEqual([e["level"] for e in self.store.evidence(self.pid)].count("BUILD_PASS"), 1)
+
+    def test_missing_fabric_runtime_recovers_historical_generic_failure_with_fresh_review(self):
+        self.client.side_effect = fake_run(RUNTIME, 1)
+        result = self.play()
+        self.assertEqual(result["reason"], "DOWNLOAD_RUNTIME")
+        event = self.store.events_of(self.pid, "CLIENT_RUN")[-1]
+        for old in ({"reason": "CLIENT_FAILED"}, {}):
+            payload = dict(event["payload"])
+            payload.pop("reason")
+            payload.update(old)
+            with self.store.tx() as con:
+                con.execute("UPDATE events SET payload_json=? WHERE id=?", (json.dumps(payload), event["id"]))
+            state = build.release_state(self.store, self.pid)["client"]
+            self.assertEqual((state["phase"], state["reason"]), ("assets_required", "DOWNLOAD_RUNTIME"))
+        with patch.object(game_assets, "_GUARD", "previous asset-only guard"):
+            stale = self.grant()
+        with self.assertRaises(StateError):
+            self.run_assets(stale)
+        self.prepare.assert_not_called()
+        request = game_assets.request_assets(self.store, self.pid, **self.selection)
+        for name, version in LIBRARIES.items():
+            self.assertIn(name, request["description"])
+            self.assertIn(version, request["description"])
+        self.assertIn("runtimeClasspath", game_assets._GUARD)
+        self.assertIn("componentFilter", game_assets._GUARD)
+        self.assertEqual(self.run_assets(self.grant())["status"], "ASSETS_READY")
+        self.assertEqual(self.phase(), "idle")
+        self.prepare.assert_called_once()
+        self.client.assert_called_once()
+        self.no_build.assert_not_called()
+
+    def test_runtime_recovery_excludes_unrelated_errors_and_loaded_clients(self):
+        for text in (LOADED + RUNTIME, RUNTIME.replace("runtimeClasspath", "compileClasspath"),
+                     RUNTIME.replace("net.fabricmc:", "unreviewed:"), RUNTIME.replace("runClient", "runServer"),
+                     RUNTIME.replace("available for offline mode", "in cache")):
+            self.client.side_effect = fake_run(text, 1)
+            self.assertEqual(self.play()["reason"], "CLIENT_FAILED")
+            self.assertEqual(self.phase(), "failed")
+            with self.assertRaises(StateError):
+                self.request()
+        self.prepare.assert_not_called()
+
+    def test_preparation_requires_both_resolved_runtime_jars_in_cache(self):
+        self.play()
+        def incomplete(*args, **kwargs):
+            result = fake_run(PREPARED)(*args, **kwargs)
+            jar = library_path(self.root, "fabric-log4j-util")
+            if problem == "missing":
+                jar.unlink()
+            elif problem == "corrupt":
+                jar.write_bytes(b"not a jar")
+            elif problem == "replaced":
+                # Valid ZIP structure, nonempty class, different bytes under the original cache key.
+                jar.write_bytes(synthetic_jar("replaced"))
+            elif problem == "wrong file":
+                kwargs["log"].write_text(PREPARED.replace(KEYS["fabric-log4j-util"], "e"*40))
+            else:
+                kwargs["log"].write_text(PREPARED.replace(MARKERS, ""))
+            return result
+        self.prepare.side_effect = incomplete
+        for problem in ("missing", "corrupt", "wrong file", "no markers", "replaced"):
+            with self.subTest(problem=problem):
+                result = self.run_assets(self.grant())
+                self.assertEqual(result["reason"], "RUNTIME_FAILED")
+                self.assertEqual(self.phase(), "assets_required")
+        self.client.assert_called_once()
+
+    def test_runtime_alias_blocked_before_consuming_grant(self):
+        self.play()
+        grant = self.grant()
+        jar = library_path(self.root, "dev-launch-injector")
+        jar.parent.mkdir(parents=True)
+        os.link(self.java, jar)
+        with self.assertRaises(StateError):
+            self.run_assets(grant)
+        self.prepare.assert_not_called()
+
+    def test_inconclusive_or_mismatched_historical_evidence_never_suggests_online_approval(self):
+        result = self.legacy_failure()
+        log = Path(result["log"])
+        log.write_text("unrelated crash\n")
+        self.assertEqual(self.phase(), "failed")
+        log.write_text(MISSING)
+        self.assertEqual(self.phase(), "assets_required")
+        with self.store.tx() as con:
+            con.execute("UPDATE approvals SET digest='wrong' WHERE kind='run_minecraft_client'")
+        self.assertEqual(self.phase(), "failed")
+        with self.assertRaises(StateError):
+            self.request()
+        self.prepare.assert_not_called()
+
+    def test_no_false_success_for_other_crashes_timeouts_and_early_exit(self):
+        for text, code, killed, expected in [("offline", 1, False, "CLIENT_FAILED"),
+                                             (READY + MISSING, 1, False, "CLIENT_FAILED"),
+                                             (READY, 0, True, "CLIENT_TIMEOUT"),
+                                             (LOADED, 0, False, "CLIENT_EARLY_EXIT")]:
+            self.client.side_effect = fake_run(text, code, killed=killed)
+            result = self.play()
+            self.assertEqual(result["reason"], expected)
+            self.assertEqual(self.phase(), "failed")
+            with self.assertRaises(StateError):
+                self.request()
+            finished = activity.finished_entry(self.store, self.pid, {"job": "run-client", "started": 0, "result": result})
+            self.assertEqual((finished["state"], finished["reason"]), ("failed", expected))
+        self.prepare.assert_not_called()
+
+    def test_failed_preparation_requires_fresh_grant_and_does_not_launch(self):
+        self.play()
+        for runner in (fake_run("", 0), fake_run(PREPARED + "\n", 0), fake_run("error", 1), fake_run("", 1, killed=True)):
+            grant = self.grant()
+            self.prepare.side_effect = runner
+            result = self.run_assets(grant)
+            self.assertEqual(result["status"], "ASSETS_FAILED")
+            self.assertEqual(self.phase(), "assets_required")
+            entry = activity.finished_entry(self.store, self.pid, {"job": "prepare-assets", "started": 0, "result": result})
+            self.assertEqual(entry["state"], "failed")
+            with self.assertRaises(StateError):
+                self.run_assets(grant)
+        self.client.assert_called_once()
+
+    def test_concurrent_grants_denial_expiry_and_artifact_change(self):
+        self.play()
+        denied = self.request()
+        self.store.decide_approval(denied, False)
+        with self.assertRaises(StateError):
+            self.run_assets(denied)
+        expired = self.grant()
+        with self.store.tx() as con:
+            con.execute("UPDATE approvals SET expires_at=0 WHERE id=?", (expired,))
+        with self.assertRaises(StateError):
+            self.run_assets(expired)
+        with self.assertRaises(StateError):
+            game_assets.request_assets(self.store, self.pid, version="1.0.0", revision="stale")
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            first, second = list(pool.map(lambda _: self.request(), range(2)))
+        self.assertEqual(first, second)
+        self.store.decide_approval(first, True, network=True)
+        (self.root / "build/libs/pearl-1.0.0.jar").write_bytes(b"changed")
+        with self.assertRaises(StateError):
+            self.run_assets(first)
+        self.prepare.assert_not_called()
+
+    def test_cache_alias_rejected_without_execution(self):
+        self.play()
+        grant = self.grant()
+        link = self.root / ".gradle/blockminion-home/caches/fabric-loom/assets/indexes/unsafe.json"
+        link.parent.mkdir(parents=True)
+        os.link(self.java, link)
+        with self.assertRaises(StateError):
+            self.run_assets(grant)
+        self.prepare.assert_not_called()
+
+    def test_proxy_settings_never_reach_online_preparation(self):
+        proxies = {"HTTP_PROXY": "http://proxy.invalid:1", "https_proxy": "http://proxy.invalid:2",
+                   "NO_PROXY": "example.invalid", "ORG_GRADLE_PROJECT_loom_resources_base": "https://invalid.invalid/",
+                   "GRADLE_OPTS": "-Dorg.gradle.daemon.registry.base=elsewhere"}
+        # Install the synthetic environment before review. A later change to
+        # reviewed Gradle inputs would already invalidate this release.
+        with patch.dict(os.environ, proxies), patch.object(build, "run_logged"):
+            synthetic_build(self.store, self.pid)
+            self.selection["revision"] = build.release_state(self.store, self.pid)["revision"]
+            self.play()
+            self.assertEqual(self.run_assets(self.grant())["status"], "ASSETS_READY")
+            env = self.prepare.call_args.kwargs["env"]
+            self.assertFalse(any(k.lower().endswith("_proxy") for k in env))
+            self.assertFalse(set(proxies).intersection(env))
+            self.assertEqual(env["GRADLE_USER_HOME"], str(self.root / ".gradle/blockminion-home"))
+
+    def test_aliased_daemon_registry_revokes_preflight_without_spending_grant(self):
+        self.play()
+        registry = self.root / ".gradle/blockminion-home/daemon" / build.PROFILE["gradle"] / "registry.bin"
+        registry.parent.mkdir(parents=True)
+        registry.write_bytes(b"existing synthetic registry")
+        grant = self.grant()
+        registry.unlink()
+        other = self.root.parent / "unrelated.bin"
+        other.write_bytes(b"must not change")
+        os.link(other, registry)
+        approval = next(a for a in self.store.approvals(self.pid) if a["id"] == grant)
+        self.assertFalse(build.approval_current(self.store, self.pid, approval))
+        with self.assertRaises(StateError):
+            self.run_assets(grant)
+        self.prepare.assert_not_called()
+        self.assertEqual(other.read_bytes(), b"must not change")
+        self.assertEqual(next(a["state"] for a in self.store.approvals(self.pid) if a["id"] == grant), "GRANTED")
+
+    def test_progress_requires_render_marker_and_isolated_current_log(self):
+        entered, leave = threading.Event(), threading.Event()
+        def running(*args, log, **kwargs):
+            log.write_text(LOADED)
+            entered.set()
+            self.assertTrue(leave.wait(10))
+            return fake_run(READY)(*args, log=log, **kwargs)
+        self.client.side_effect = running
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            job = pool.submit(self.play)
+            try:
+                self.assertTrue(entered.wait(10))
+                self.assertEqual(self.phase(), "starting")
+                self.client.call_args.kwargs["log"].write_text(READY)
+                self.assertEqual(self.phase(), "running")
+            finally:
+                leave.set()
+            self.assertEqual(job.result()["status"], "CLIENT_CLOSED")

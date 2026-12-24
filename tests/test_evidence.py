@@ -1,13 +1,11 @@
 """Evidence levels (DEVELOPMENT_PATH R1): BUILD_PASS, CLIENT_BOOT_PASS, SERVER_BOOT_PASS, CONTENT_VERIFIED."""
 import inspect
-import os
-import stat
 import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from mod_orchestra import build as build_mod, mcp, ui, workflow
+from mod_orchestra import mcp, ui, workflow
 from mod_orchestra.evidence import record_evidence, LEVELS
 from mod_orchestra.state import Store, StateError
 
@@ -63,16 +61,10 @@ class EvidenceFlow(unittest.TestCase):
         with self.assertRaisesRegex(StateError, "Unknown evidence level"):
             record_evidence(self.store, "e_mod", "LGTM", actor="user")
 
-    @unittest.skipIf(os.name == "nt", "fake gradlew is a POSIX shell script")
     def test_approved_build_records_build_pass_automatically(self):
-        # Do not overwrite the shipped (hash-tracked) gradlew; inject a fake launcher instead.
-        fake = Path(self.tmp.name) / "fake-gradlew"
-        fake.write_text("#!/bin/sh\nmkdir -p build/libs; echo jar > build/libs/e_mod-1.0.0.jar; echo BUILD SUCCESSFUL\n")
-        fake.chmod(fake.stat().st_mode | stat.S_IEXEC)
-        approval = build_mod.request_build(self.store, "e_mod")
-        self.store.decide_approval(approval["id"], True)
-        with patch.object(build_mod, "_gradle_launcher", return_value=fake):
-            result = build_mod.build_project(self.store, "e_mod", approval["id"])
+        from release_fixture import synthetic_build, fake_jdk
+        with fake_jdk():
+            result = synthetic_build(self.store, "e_mod")
         self.assertEqual(result["status"], "BUILD_PASS")
         self.assertEqual(len(result["evidence"]["artifact_sha256"]), 64)
         ev = self.store.evidence("e_mod")

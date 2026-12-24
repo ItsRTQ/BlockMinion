@@ -11,8 +11,8 @@ from mod_orchestra.provider import (ClaudeCodeProvider, FakeProvider, TaskEnvelo
                                     _load_agent_definitions, RESOURCES)
 from mod_orchestra.state import Store, StateError
 
-GOOD = {"task": "t", "status": "DONE", "scope": "s", "changed_files": ["a"], "checks_run": [{"command": "./gradlew build", "exit_code": 0}],
-        "evidence": {"level": "BUILD_PASS", "pointer": "build/libs/x.jar"}, "risks": [], "unknowns": [], "needs_user": [], "next_agent": "qa"}
+GOOD = {"task": "t", "status": "DONE", "scope": "s", "changed_files": ["a"], "checks_run": [],
+        "evidence": {"level": "STATIC", "pointer": "source review"}, "risks": [], "unknowns": [], "needs_user": [], "next_agent": "qa"}
 
 
 def reply(obj):
@@ -32,11 +32,11 @@ class HandoffSchema(unittest.TestCase):
             errs = validate_handoff(GOOD | {"evidence": {"level": level}})
             self.assertTrue(any("not something a worker can claim" in e for e in errs), level)
 
-    def test_build_pass_requires_gradle_exit_zero(self):
-        errs = validate_handoff(GOOD | {"checks_run": [{"command": "./gradlew build", "exit_code": 1}]})
-        self.assertTrue(any("BUILD_PASS requires" in e for e in errs))
-        errs = validate_handoff(GOOD | {"checks_run": []})
-        self.assertTrue(any("BUILD_PASS requires" in e for e in errs))
+    def test_workers_cannot_claim_build_evidence_even_with_a_successful_command(self):
+        for level in ("BUILD_PASS", "BUILD_FAILED"):
+            errors = validate_handoff(GOOD | {"checks_run": [{"command": "./gradlew build", "exit_code": 0}],
+                                             "evidence": {"level": level, "pointer": "build.log"}})
+            self.assertTrue(any("not something a worker can claim" in e for e in errors), level)
 
     def test_done_may_list_the_users_next_steps(self):
         # host run bOAtZ3sP-qm9: a coder finishes and names the trusted-build commands for the user. Legitimate.
@@ -67,8 +67,14 @@ class Dispatch(unittest.TestCase):
     def test_requires_approved_spec_except_for_the_spec_task(self):
         with self.assertRaisesRegex(StateError, "user-approved spec"):
             dispatch(self.store, "d_mod", task_id="d_mod:FEATURE", provider=FakeProvider(reply(GOOD)))
-        out = dispatch(self.store, "d_mod", task_id="d_mod:SPEC", provider=FakeProvider(reply(GOOD | {"task": "d_mod:SPEC"})))
+        proposal = GOOD | {"task": "d_mod:SPEC", "changed_files": []}
+        out = dispatch(self.store, "d_mod", task_id="d_mod:SPEC", provider=FakeProvider(reply(proposal)))
         self.assertEqual(out["task_state"], "FAILED"); self.assertIn("no `spec` proposal", out["error"])
+
+    def test_draft_handoff_cannot_claim_file_changes(self):
+        out = dispatch(self.store, "d_mod", task_id="d_mod:SPEC", provider=FakeProvider(reply(GOOD | {"task": "d_mod:SPEC"})))
+        self.assertEqual(out["task_state"], "FAILED")
+        self.assertIn("A draft turn cannot change files or launch a plan", out["error"])
 
     def test_done_handoff_completes_task_and_records_run(self):
         workflow.approve_spec(self.store, "d_mod")
@@ -129,7 +135,7 @@ class ClaudeCodeCommand(unittest.TestCase):
         self.assertEqual(len(agents), 12)
         self.assertIn("# Preloaded skill: coder", agents["coder"]["prompt"])
         self.assertIn("# Preloaded skill: recipes", agents["coder"]["prompt"])
-        self.assertIn("mcp__minecraft-orchestra__orchestra_generate_source", agents["coder"]["tools"])
+        self.assertNotIn("mcp__minecraft-orchestra__orchestra_generate_source", agents["coder"]["tools"])
         self.assertNotIn("Edit", agents["release"].get("tools", []))
 
     def test_packaged_resources_match_dot_claude(self):
@@ -172,7 +178,14 @@ class ClaudeCodeCommand(unittest.TestCase):
         deny = " ".join(captured["settings"]["permissions"]["deny"])
         self.assertIn("craftctl decide", deny); self.assertIn("craftctl dispatch", deny)
         self.assertIn("guard.py", captured["settings"]["hooks"]["PreToolUse"][0]["hooks"][0]["command"])
-        self.assertEqual(captured["mcp"]["mcpServers"]["minecraft-orchestra"]["args"], ["-m", "mod_orchestra.cli", "mcp"])
+        args = captured["mcp"]["mcpServers"]["minecraft-orchestra"]["args"]
+        self.assertEqual(args[:2], ["-I", "-c"])
+        self.assertEqual(args[-1], "mcp")
+        self.assertIn("mod_orchestra.cli", args[2])
+        self.assertEqual(cmd[cmd.index("--setting-sources") + 1], "")
+        self.assertEqual(cmd[cmd.index("--permission-mode") + 1], "dontAsk")
+        self.assertEqual(cmd[cmd.index("--tools") + 1].split(","), captured["agents"]["coder"]["tools"])
+        self.assertTrue({"Bash", "PowerShell", "Agent", "Task"} <= set(captured["settings"]["permissions"]["deny"]))
         self.assertIn("CRAFTCTL_HOME", captured["env"])
         self.assertEqual((res.session_id, res.cost_usd, res.turns, res.errors), ("s1", 0.02, 3, []))
         self.assertEqual(res.handoff["status"], "DONE")
@@ -261,7 +274,7 @@ class Orchestrate(unittest.TestCase):
                 return super().run(envelope, log_path)
         out = orchestrate(self.store, "o_mod", max_runs=10, provider=Echo(""))
         # with no gates pre-authorised, Autopilot stops at the first gate it cannot cross and says which
-        self.assertEqual(out["stopped_because"], "spec approved — generate the source"); self.assertEqual(out["gates"], [])
+        self.assertEqual(out["stopped_because"], "Generate source from the approved draft to continue."); self.assertEqual(out["gates"], [])
         self.assertEqual([r["task"] for r in out["runs"]], ["o_mod:WORK:1", "o_mod:WORK:2"])
         self.assertTrue(all(r["task_state"] == "DONE" for r in out["runs"]))
 

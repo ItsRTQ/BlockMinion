@@ -14,20 +14,67 @@ from importlib.resources import files
 from urllib.parse import urlparse, parse_qs, unquote
 from .state import Store, StateError
 from .validation import InputError
+from .config import PROFILE
 from .doctor import inspect
-from .workflow import new_project, plan_project, approve_spec, generate_project, summary
-from .build import request_build, build_project, tail_log
+from .workflow import new_project, preview_project, start_from_idea, plan_project, approve_spec, generate_project, summary
+from .build import request_build, build_project, tail_log, approval_current, package_jar, reconcile_execution
 from .diagnostics import project_diagnose
-from .dispatch import dispatch, dispatch_with_retry, orchestrate
+from .dispatch import dispatch, dispatch_with_retry, orchestrate, provider_for
+from .provider import DESIGN_MAX_CALLS, TEXT_ONLY_PROVIDERS, design_task
 from .guidance import guidance
 from .feedback import model_gallery, file_for_ui, give_model_feedback
 from .interpreter import answer
-from .smoke import request_smoke, server_smoke, run_client
+from .smoke import request_smoke, server_smoke, request_client, run_client
+from .game_assets import ASSET_KIND, request_assets, prepare_assets
 from .evidence import record_evidence
-from .fabric import validate_generated
+from .fabric import mod_version, validate_generated
 from .redact import redact
 
 MAX_BODY = 7_000_000  # texture (≤2 MB) and sound (≤5 MB) uploads arrive base64-encoded
+STATIC_IMAGES = {
+    "/favicon.ico": "image/x-icon", "/favicon.png": "image/png", "/apple-touch-icon.png": "image/png",
+    "/blockminion.png": "image/png", "/building-192.webp": "image/webp", "/building-still.png": "image/png",
+    "/mascot-planning.png": "image/png", "/mascot-ready.png": "image/png", "/mascot-repair.png": "image/png",
+}
+
+def _save_settings(store, payload):
+    from .dispatch import PROVIDER_NAMES, provider_name_for
+    if "expected_provider" in payload and (payload["expected_provider"] != provider_name_for(store)
+            or ("provider" in payload and payload["provider"] != payload["expected_provider"]
+                and ("model" in payload or "role_models" in payload))):
+        raise StateError("The selected provider changed. Review Settings before saving.")
+    if "provider" in payload:
+        name = payload.get("provider")
+        if name not in PROVIDER_NAMES and name is not None:
+            raise InputError(f"provider must be one of {', '.join(PROVIDER_NAMES)}")
+        store.set_global("provider", name)   # None clears the saved choice (back to env / default)
+    if "model" in payload:   # the model of the runtime now in force; empty clears it (the CLI picks its own default)
+        model = (payload.get("model") or "").strip() or None
+        if model is not None and not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9 ._()\-]{0,79}", model):
+            raise InputError("model may only contain letters, digits, spaces and . _ ( ) -  (as printed by `agy models`)")
+        store.set_global("model:" + provider_name_for(store), model)
+    if "role_models" in payload:   # {role: model} for the runtime now in force; an empty model puts the role back on the runtime's
+        from .provider import MODEL_NAME, ROLES_WITH_TASKS
+        given = payload.get("role_models")
+        if not isinstance(given, dict):
+            raise InputError("role_models must be an object {role: model}")
+        key = "role_models:" + provider_name_for(store)
+        saved = dict(store.get_global(key) or {})
+        for role, model in given.items():
+            if role not in ROLES_WITH_TASKS:
+                raise InputError(f"no role {role!r}; roles that run tasks: {', '.join(ROLES_WITH_TASKS)}")
+            model = (model or "").strip() if isinstance(model, str) or model is None else None
+            if model is None or (model and not MODEL_NAME.fullmatch(model)):
+                raise InputError(f"the model for {role} may only contain letters, digits, spaces and . _ ( ) [ ] : -")
+            saved.pop(role, None)
+            if model:
+                saved[role] = model
+        store.set_global(key, saved or None)
+    current = provider_name_for(store)
+    return {"provider": current, "saved": store.get_global("provider"), "model": store.get_global("model:" + current),
+            "designer_model": provider_for(store).model_for("designer"),
+            "role_models": store.get_global("role_models:" + current) or {}}
+
 
 def serve(store: Store, port: int = 8765) -> None:
     if not 1024 <= port <= 65535:
@@ -37,6 +84,9 @@ def serve(store: Store, port: int = 8765) -> None:
 
     inflight: dict[str, dict] = {}   # pid -> {"thread", "job", "started", "result", "error"}
     inflight_lock = threading.Lock()
+    # Serialize synchronous changes with job admission and downloads, without
+    # holding the global activity lock during a build or allocating locks per URL.
+    commands = [threading.Lock() for _ in range(64)]
     finished_jobs: list[dict] = []   # the last jobs that ended, newest last: the banner shows what finished and where to look
 
     def start_job(pid: str, job: str, fn) -> dict:
@@ -51,7 +101,7 @@ def serve(store: Store, port: int = 8765) -> None:
                 try:
                     entry["result"] = fn()
                 except Exception as exc:
-                    entry["error"] = str(exc)[:500]
+                    entry["error"] = redact(str(exc))[:500] or type(exc).__name__
                     store.add_event(pid, "controller", "JOB_ERROR", {"job": job, "error": str(exc)[:400]})
                 finally:
                     entry["finished"] = time.time()
@@ -65,17 +115,92 @@ def serve(store: Store, port: int = 8765) -> None:
             entry["thread"] = th
             inflight[pid] = entry
             th.start()
-        return {"started": True, "project": pid, "job": job}
+        return {"started": True, "project": pid, "job": job, "started_at": entry["started"]}
 
     def job_status(pid: str) -> dict | None:
         e = inflight.get(pid)
         if not e:
             return None
-        return {"job": e["job"], "running": e["thread"].is_alive(), "elapsed_s": round(time.time() - e["started"], 1),
-                "result": e.get("result") if not e["thread"].is_alive() else None, "error": e.get("error")}
+        running = e["thread"].is_alive()
+        result = None if running else e.get("result")
+        reason = result.get("reason") if isinstance(result, dict) else None
+        if e.get("error"):
+            reason = {"run-client": "CLIENT_FAILED", "prepare-assets": "ASSETS_FAILED"}.get(e["job"])
+        return {"job": e["job"], "started_at": e["started"], "running": running, "elapsed_s": round(time.time() - e["started"], 1),
+                "result": result, "reason": reason, "error": e.get("error")}
 
-    def start_dispatch(pid: str, task_id: str | None) -> dict:
-        return start_job(pid, "dispatch", lambda: dispatch_with_retry(store, pid, task_id=task_id))
+    def selected_provider(payload: dict):
+        provider = provider_for(store)
+        if "provider" in payload and payload["provider"] != provider.name:
+            raise StateError("The selected provider changed. Review the request again.")
+        return provider
+
+    def start_dispatch(pid: str, payload: dict) -> dict:
+        task_id = payload.get("task") or None
+        provider = selected_provider(payload)
+        if provider.name in TEXT_ONLY_PROVIDERS:
+            if not isinstance(task_id, str):
+                raise InputError("Select the specific task you want to run.")
+            if design_task(pid, task_id, "designer"):
+                if (payload.get("provider") != provider.name or "designer_model" not in payload
+                        or payload["designer_model"] != provider.model_for("designer")
+                        or payload.get("design_rounds") != DESIGN_MAX_CALLS):
+                    raise StateError("Review the designer, model and maximum number of calls before starting.")
+                provider.confirmed_design_revision = check_design_revision(pid, task_id, payload)
+        return start_job(pid, "dispatch", lambda: dispatch_with_retry(store, pid, task_id=task_id, provider=provider))
+
+    def send_message(pid, payload):
+        from .conversation import ConversationTransaction, prepare_send
+        with store.tx() as connection:
+            local = ConversationTransaction(store, connection)
+            provider = provider_for(local)
+            task, fresh = prepare_send(local, pid, payload, provider)
+            if not fresh:
+                return {"task": task, "saved": True, "started": False, "already_saved": True,
+                        "error": "This message was already saved. Check Activity before retrying."}
+            provider.text_only_confirmed = payload.get("text_only") is True
+        try:
+            job = start_job(pid, "dispatch", lambda: dispatch(store, pid, task_id=task, provider=provider))
+            return job | {"task": task, "saved": True}
+        except Exception:
+            return {"task": task, "saved": True, "started": False,
+                    "error": "Message saved. Check Activity before retrying."}
+
+    def check_design_revision(pid, task_id, payload):
+        from .dispatch import design_revision
+        current = design_revision(store, pid, task_id)
+        if not current or payload.get("design_revision") != current:
+            raise StateError("The design request changed. Review the current task again.")
+        return current
+
+    def autopilot(pid: str, payload: dict):
+        provider = selected_provider(payload)
+        runs, cost = int(payload.get("max_runs", 5)), float(payload.get("max_cost_usd", 5.0))
+        if not (1 <= runs <= 50 and 0.5 <= cost <= 50):
+            raise InputError("Check the run count and spending limit.")
+        return lambda: orchestrate(store, pid, provider=provider, max_runs=runs, max_cost_usd=cost)
+
+    def decide(approval_id: str, payload: dict, pid: str | None = None) -> dict:
+        grant = payload.get("grant")
+        if type(grant) is not bool:
+            raise InputError("Choose whether to grant or deny this request.")
+        if pid is None:
+            # The original /api/approval/<id> URL contains no project selector.
+            with store.tx() as con:
+                row = con.execute("SELECT project_id FROM approvals WHERE id=?", (approval_id,)).fetchone()
+            if not row:
+                raise StateError("Approval not found")
+            pid = row["project_id"]
+        request = next((a for a in store.approvals(pid) if a["id"] == approval_id), None)
+        if not request or (grant and not approval_current(store, pid, request)):
+            raise StateError("Request no longer matches this project. Review it again.")
+        store.decide_approval(approval_id, grant, eula=payload.get("eula") is True, network=payload.get("network") is True)
+        return {"id": approval_id, "status": "GRANT" if grant else "DENY"}
+
+    def selection(payload: dict) -> dict:
+        if not all(isinstance(payload.get(k), str) and payload[k] for k in ("version", "revision")):
+            raise InputError("Select the current built version and try again.")
+        return {k: payload[k] for k in ("version", "revision")}
 
     def run_detail(run_id: str) -> dict:
         for p in store.projects():
@@ -115,13 +240,20 @@ def serve(store: Store, port: int = 8765) -> None:
             path = unquote(urlparse(self.path).path)  # ids may arrive percent-encoded (task ids contain ':')
             payload = body or {}
             if self.command == "GET":
+                if path == "/api/profile":
+                    return {"minecraft": PROFILE["minecraft"], "loader": PROFILE["loader"],
+                            "loader_version": PROFILE["fabric_loader"]}
                 if path == "/api/doctor": return inspect()
                 if path == "/api/settings":
+                    from .design_bridge import available as design_available
                     from .dispatch import provider_name_for, PROVIDER_NAMES
                     from .provider import ClaudeCodeProvider, GeminiCliProvider, AntigravityCliProvider
                     current = provider_name_for(store)
-                    from .provider import ROLES_WITH_TASKS
-                    return {"provider": current, "saved": store.get_global("provider"), "env": os.environ.get("CRAFTCTL_PROVIDER"),
+                    from .provider import ROLES_WITH_TASKS, PLANNING_ONLY, planning_blocked
+                    return {"provider": current, "dispatch_blocked": planning_blocked(), "planning_only": list(PLANNING_ONLY),
+                            "design_available": design_available(),
+                            "designer_model": provider_for(store).model_for("designer"),
+                            "saved": store.get_global("provider"), "env": os.environ.get("CRAFTCTL_PROVIDER"),
                             "model": store.get_global("model:" + current),
                             "model_env": os.environ.get({"antigravity-cli": "CRAFTCTL_AGY_MODEL", "claude-code": "CRAFTCTL_CLAUDE_MODEL"}.get(current, "CRAFTCTL_GEMINI_MODEL")),
                             "roles": list(ROLES_WITH_TASKS), "role_models": store.get_global("role_models:" + current) or {},
@@ -133,7 +265,8 @@ def serve(store: Store, port: int = 8765) -> None:
                     with inflight_lock:
                         done = list(finished_jobs)
                     return snapshot(store, inflight, done)
-                if path == "/api/projects": return store.projects()
+                if path == "/api/projects":
+                    return [p | {"version": mod_version(p)} for p in store.projects()]
                 if path.startswith("/api/run/"):
                     run_id = path.removeprefix("/api/run/")
                     if "/" in run_id: raise InputError("Unexpected run path")
@@ -143,8 +276,20 @@ def serve(store: Store, port: int = 8765) -> None:
                     if len(parts) == 3:
                         pid = parts[2]
                         js = job_status(pid)
-                        return summary(store, pid) | {"dispatching": bool(js and js["running"]), "job": js,
-                                                      "guidance": guidance(store, pid), "gallery": model_gallery(store, pid)}
+                        busy = bool(js and js["running"])
+                        data = summary(store, pid, busy=busy)
+                        for task in data["tasks"]:
+                            task["design_mediated"] = design_task(pid, task["id"], task["role"])
+                            if task["design_mediated"] and task["state"] in ("READY", "FAILED", "WAITING_USER", "BLOCKED"):
+                                from .dispatch import design_provider, design_revision
+                                try:
+                                    task["design_provider"] = design_provider(store, pid, task["id"])
+                                    task["design_revision"] = design_revision(store, pid, task["id"])
+                                except (StateError, InputError, OSError) as exc:
+                                    task.update(design_mediated=False, design_error=redact(str(exc))[:350])
+                        return data | {"dispatching": busy, "job": js,
+                                       "guidance": guidance(store, pid, release=data["release"], approvals=data["approvals"]),
+                                       "gallery": model_gallery(store, pid)}
                     if len(parts) != 4: raise InputError("Unexpected subpath")
                     pid, op = parts[2], parts[3]
                     if op == "runs": return store.runs(pid)
@@ -196,58 +341,69 @@ def serve(store: Store, port: int = 8765) -> None:
                     raise InputError("Unknown project query")
             else:
                 if path == "/api/settings":
-                    from .dispatch import PROVIDER_NAMES, provider_name_for
-                    if "provider" in payload:
-                        name = payload.get("provider")
-                        if name not in PROVIDER_NAMES and name is not None:
-                            raise InputError(f"provider must be one of {', '.join(PROVIDER_NAMES)}")
-                        store.set_global("provider", name)   # None clears the saved choice (back to env / default)
-                    if "model" in payload:   # the model of the runtime now in force; empty clears it (the CLI picks its own default)
-                        model = (payload.get("model") or "").strip() or None
-                        if model is not None and not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9 ._()\-]{0,79}", model):
-                            raise InputError("model may only contain letters, digits, spaces and . _ ( ) -  (as printed by `agy models`)")
-                        store.set_global("model:" + provider_name_for(store), model)
-                    if "role_models" in payload:   # {role: model} for the runtime now in force; an empty model puts the role back on the runtime's
-                        from .provider import MODEL_NAME, ROLES_WITH_TASKS
-                        given = payload.get("role_models")
-                        if not isinstance(given, dict):
-                            raise InputError("role_models must be an object {role: model}")
-                        key = "role_models:" + provider_name_for(store)
-                        saved = dict(store.get_global(key) or {})
-                        for role, model in given.items():
-                            if role not in ROLES_WITH_TASKS:
-                                raise InputError(f"no role {role!r}; roles that run tasks: {', '.join(ROLES_WITH_TASKS)}")
-                            model = (model or "").strip() if isinstance(model, str) or model is None else None
-                            if model is None or (model and not MODEL_NAME.fullmatch(model)):
-                                raise InputError(f"the model for {role} may only contain letters, digits, spaces and . _ ( ) [ ] : -")
-                            saved.pop(role, None)
-                            if model:
-                                saved[role] = model
-                        store.set_global(key, saved or None)
-                    current = provider_name_for(store)
-                    return {"provider": current, "saved": store.get_global("provider"), "model": store.get_global("model:" + current),
-                            "role_models": store.get_global("role_models:" + current) or {}}
+                    from .conversation import ConversationTransaction
+                    with store.tx() as connection:
+                        return _save_settings(ConversationTransaction(store, connection), payload)
+                if path == "/api/projects/preview":
+                    return preview_project(store, payload.get("name"))
                 if path == "/api/projects":
-                    return new_project(store, name=payload["name"], mod_id=payload["id"], package=payload["package"], idea=payload["idea"])
+                    if set(payload) == {"idea"}:
+                        return start_from_idea(store, payload["idea"])
+                    if "name" in payload and set(payload) <= {"idea", "name", "package", "preview_id"}:
+                        if "preview_id" in payload and not isinstance(payload["preview_id"], str):
+                            raise InputError("Invalid preview ID")
+                        return start_from_idea(store, payload["idea"], name=payload["name"] or "",
+                                               package=payload.get("package", ""), preview_id=payload.get("preview_id"))
+                    if set(payload) != {"idea", "name", "id", "package"}:
+                        raise InputError("Invalid project fields")
+                    return new_project(store, name=payload["name"], mod_id=payload["id"], package=payload["package"],
+                                       idea=payload["idea"], conversation=True)
                 if path.startswith("/api/project/"):
                     parts = path.strip("/").split("/")
                     if len(parts) != 4:
                         raise InputError("Invalid project command")
                     pid, op = parts[2], parts[3]
+                    if op in ("build", "build-bg", "run-client", "prepare-assets", "gametest", "server-smoke"):
+                        kinds = {"build": "execute_gradle_build", "build-bg": "execute_gradle_build",
+                                 "prepare-assets": ASSET_KIND,
+                                 "run-client": "run_minecraft_client", "gametest": "run_gametests",
+                                 "server-smoke": "run_dedicated_server_smoke"}
+                        if not any(a["id"] == payload.get("approval_id") and a["kind"] == kinds[op]
+                                   and a["state"] == "GRANTED" and approval_current(store, pid, a)
+                                   for a in store.approvals(pid)):
+                            raise StateError("Review the current version and grant one run before starting.")
+                    if op == "request-client": return request_client(store, pid, **selection(payload))
+                    if op == "request-assets":
+                        if set(payload) != {"version", "revision"}:
+                            raise InputError("Select the current release only.")
+                        return request_assets(store, pid, **selection(payload))
+                    if op == "prepare-assets":
+                        if set(payload) != {"approval_id"}:
+                            raise InputError("Only a reviewed game file request can run.")
+                        return start_job(pid, op, lambda: prepare_assets(store, pid, payload["approval_id"]))
+                    if op == "package": return package_jar(store, pid, **selection(payload))
+                    if op == "reconcile-execution":
+                        return reconcile_execution(store, pid, confirmed_stopped=payload.get("confirmed_stopped") is True)
                     if op == "plan": return plan_project(store, pid)
                     if op == "approve":
-                        approve_spec(store, pid)
-                        if payload.get("autopilot"):
-                            start_job(pid, "orchestrate", lambda: orchestrate(store, pid, max_runs=int(payload.get("max_runs", 5)), max_cost_usd=float(payload.get("max_cost_usd", 5.0))))
+                        revision = payload.get("spec_revision", "")
+                        if not isinstance(revision, str):
+                            raise InputError("Review the current draft before approving.")
+                        job = autopilot(pid, payload) if payload.get("autopilot") is True else None
+                        approve_spec(store, pid, ui_revision=revision)
+                        if job:
+                            start_job(pid, "orchestrate", job)
                             return {"status": "SPEC_APPROVED", "autopilot": True}
                         return {"status": "SPEC_APPROVED"}
                     if op == "generate": return generate_project(store, pid)
-                    if op == "request-build": return request_build(store, pid)
+                    if op == "request-build":
+                        if "revision" in payload and not isinstance(payload["revision"], str):
+                            raise InputError("Select a build revision before requesting review.")
+                        return request_build(store, pid, revision=payload.get("revision"))
                     if op == "build": return build_project(store, pid, payload["approval_id"])
-                    if op == "dispatch": return start_dispatch(pid, payload.get("task") or None)
+                    if op == "dispatch": return start_dispatch(pid, payload)
                     if op == "orchestrate":
-                        return start_job(pid, "orchestrate", lambda: orchestrate(store, pid, max_runs=int(payload.get("max_runs", 5)),
-                                                                                    max_cost_usd=float(payload.get("max_cost_usd", 5.0))))
+                        return start_job(pid, "orchestrate", autopilot(pid, payload))
                     if op == "build-bg": return start_job(pid, "build", lambda: build_project(store, pid, payload["approval_id"]))
                     if op == "request-smoke": return request_smoke(store, pid)
                     if op == "request-gametest":
@@ -257,8 +413,12 @@ def serve(store: Store, port: int = 8765) -> None:
                         from .gametest import run_gametest
                         return start_job(pid, "gametest", lambda: run_gametest(store, pid, payload["approval_id"]))
                     if op == "server-smoke": return start_job(pid, "server-smoke", lambda: server_smoke(store, pid, payload["approval_id"]))
-                    if op == "run-client": return start_job(pid, "run-client", lambda: run_client(store, pid))
-                    if op == "answer": return answer(store, pid, str(payload.get("text", "")))
+                    if op == "run-client": return start_job(pid, "run-client", lambda: run_client(store, pid, payload["approval_id"]))
+                    if op == "answer":
+                        with inflight_lock:
+                            if (job_status(pid) or {}).get("running"):
+                                raise StateError("Wait for the current task to finish before changing the idea.")
+                            return answer(store, pid, payload.get("text", ""))
                     if op == "add-mob":
                         from .models import add_mob_after_generation
                         from .spec import Mob
@@ -271,10 +431,10 @@ def serve(store: Store, port: int = 8765) -> None:
                             return add_mob_after_generation(store, pid, m)
                         return add_mob_spec(store, pid, identifier=m.identifier, label=m.label, behavior=m.behavior, drops=list(m.drops), spawn=payload.get("spawn"), body_plan=m.body_plan)
                     if op == "autopilot":
-                        from .dispatch import AUTOPILOT_DEFAULT
-                        policy = {k: bool(payload.get(k, False)) for k in AUTOPILOT_DEFAULT}
-                        store.set_setting(pid, "autopilot", policy)
-                        return policy
+                        from .dispatch import autopilot_policy
+                        if any(payload.values()):
+                            raise InputError("Autopilot pauses for your approval at each gate.")
+                        return autopilot_policy(store, pid)
                     if op in ("backup", "restore", "delete-backup"):
                         from . import backups
                         with inflight_lock:
@@ -345,18 +505,32 @@ def serve(store: Store, port: int = 8765) -> None:
                         from .modmap import request_feature
                         return request_feature(store, pid, title=str(payload.get("title", "")), description=str(payload.get("description", "")),
                                                acceptance=[str(a) for a in (payload.get("acceptance") or [])], derived_from=[str(d) for d in (payload.get("derived_from") or [])])
+                    if op == "chat-send":
+                        return send_message(pid, payload)
                     if op == "chat":
                         from .chat import send
+                        if payload.get("attachments") and selected_provider(payload).name in TEXT_ONLY_PROVIDERS:
+                            raise InputError("This provider cannot read attachments.")
                         return send(store, pid, str(payload.get("text", "")), [str(a) for a in (payload.get("attachments") or [])][:50], [str(t) for t in (payload.get("tasks") or [])][:50])
                     if op == "chat-attach":   # one file per request (base64): what it is is decided by its bytes
                         from .attachments import add_base64
+                        from .conversation import is_draft
+                        if is_draft(store, pid) or selected_provider(payload).name in TEXT_ONLY_PROVIDERS:
+                            raise InputError("Attachments require a generated project and a file-capable provider.")
                         return add_base64(store, pid, str(payload.get("name", "")), str(payload.get("data_base64", "")))
                     if op == "chat-detach":
                         from .attachments import remove
                         return remove(store, pid, str(payload.get("id", "")))
                     if op == "chat-launch":
                         from .chat import launch
-                        return launch(store, pid)
+                        if not isinstance(payload.get("turn"), str) or not payload["turn"]:
+                            raise InputError("Review the latest plan before launching it.")
+                        from .conversation import ConversationTransaction
+                        with store.tx() as connection:
+                            local = ConversationTransaction(store, connection)
+                            if payload.get("provider") != provider_for(local).name or not payload.get("plan_revision"):
+                                raise StateError("Review the latest provider and plan before launching.")
+                            return launch(local, pid, expected_turn=payload["turn"], revision=payload["plan_revision"])
                     if op == "made-adopt":   # something found in the code becomes tracked content (a card)
                         from .made import adopt
                         return adopt(store, pid, str(payload.get("id", "")), kind=payload.get("kind") or None, card=payload.get("card") or None, what=str(payload.get("what") or ""))
@@ -377,8 +551,22 @@ def serve(store: Store, port: int = 8765) -> None:
                         return request_ask(store, pid, str(payload.get("text", "")))
                     if op == "animate":
                         from .animate import request_animate
-                        return request_animate(store, pid, str(payload.get("kind", "")), str(payload.get("ident", "")), list(payload.get("anims") or []),
-                                               [str(r) for r in payload.get("remove") or []], str(payload.get("notes", "")))
+                        kind, ident = str(payload.get("kind", "")), str(payload.get("ident", ""))
+                        prior = payload.get("replace_task")
+                        if prior:
+                            from .provider import design_target
+                            failed = any(t["id"] == prior and t["state"] == "FAILED" for t in store.tasks(pid))
+                            if (not failed or not design_task(pid, prior, "designer") or ":ANIMATE:" not in prior
+                                    or design_target(prior) != (kind, ident)):
+                                raise StateError("Only a failed animation request for this asset can be replaced.")
+                            check_design_revision(pid, prior, payload)
+                        out = request_animate(store, pid, kind, ident, list(payload.get("anims") or []),
+                                              [str(r) for r in payload.get("remove") or []], str(payload.get("notes", "")))
+                        if prior:
+                            with store.tx() as con:
+                                con.execute("UPDATE tasks SET state='CANCELLED',version=version+1 WHERE id=? AND state='FAILED'", (prior,))
+                                store.event(con, pid, "user", "ANIMATION_REPLACED", {"previous": prior, "task": out["task"]})
+                        return out
                     if op == "reinstall-3d":
                         from .model3d import reinstall_item3d
                         return reinstall_item3d(store, pid, str(payload.get("item", "")))
@@ -484,30 +672,42 @@ def serve(store: Store, port: int = 8765) -> None:
                     if op == "feedback": return give_model_feedback(store, pid, str(payload.get("mob", "")), str(payload.get("text", "")), scope=str(payload.get("scope") or "all"),
                                                    take=payload.get("take"), mood=payload.get("mood") if isinstance(payload.get("mood"), dict) else None)
                     if op == "decide":
-                        store.decide_approval(payload["approval_id"], bool(payload.get("grant", True)))
-                        return {"id": payload["approval_id"], "status": "GRANT" if payload.get("grant", True) else "DENY"}
+                        return decide(payload["approval_id"], payload, pid)
                     if op == "evidence":
-                        return record_evidence(store, pid, payload["level"], actor="user", note=str(payload.get("note", "")),
-                                               jar=Path(payload["jar"]) if payload.get("jar") else None)
+                        from .build import _verified
+                        from .execution import execution
+                        if payload["level"] not in ("CLIENT_BOOT_PASS", "CONTENT_VERIFIED", "SERVER_BOOT_PASS"):
+                            raise InputError("Only game observations can be recorded here.")
+                        if not payload.get("revision"):
+                            raise StateError("Evidence cannot be attached until you review and build the current project.")
+                        observed = selection(payload)
+                        with execution(store, pid, "observation"):
+                            source, outputs = _verified(store, pid, held=True)
+                            if observed != {"version": source["version"], "revision": outputs["revision"]}:
+                                raise StateError("The build changed. Check the version you observed.")
+                            return record_evidence(store, pid, payload["level"], actor="user",
+                                                   note=str(payload.get("note", "")), payload=observed)
                 if path.startswith("/api/task/"):
                     parts = path.strip("/").split("/")
                     if len(parts) == 4 and parts[3] == "answer":
                         from .dispatch import answer_task
                         return answer_task(store, parts[2], str(payload.get("text") or ""))
                     if len(parts) != 4 or parts[3] != "requeue": raise InputError("Unknown task command")
+                    if "design_revision" in payload:
+                        check_design_revision(parts[2].split(":")[0], parts[2], payload)
                     return store.requeue(parts[2], str(payload.get("reason") or "requeued from UI"))
                 if path.startswith("/api/approval/"):
                     approval_id = path.removeprefix("/api/approval/")
                     if "/" in approval_id: raise InputError("Unexpected approval path")
-                    store.decide_approval(approval_id, payload["grant"] is True)
+                    decide(approval_id, payload)
                     return {"status": "DECIDED"}
             raise InputError("Unknown endpoint")
 
         def do_GET(self):
             path = urlparse(self.path).path
-            if path in ("/favicon.ico", "/favicon.png", "/apple-touch-icon.png", "/blockminion.png"):   # the BlockMinion mark
+            if path in STATIC_IMAGES:
                 raw = files("mod_orchestra").joinpath("static", path[1:]).read_bytes()
-                self.send_response(200); self.send_header("Content-Type", "image/x-icon" if path.endswith(".ico") else "image/png")
+                self.send_response(200); self.send_header("Content-Type", STATIC_IMAGES[path])
                 self.send_header("Cache-Control", "private, max-age=86400"); self.send_header("X-Content-Type-Options", "nosniff")
                 self.send_header("Content-Length", str(len(raw))); self.end_headers(); self.wfile.write(raw); return
             if path in ("/", "/app.js", "/kit.js", "/mapcore.js", "/mapview.js", "/style.css"):
@@ -576,7 +776,31 @@ def serve(store: Store, port: int = 8765) -> None:
                     return self.response({"error": "Request too large"}, 413)
                 payload = json.loads(self.rfile.read(size) or b"{}")
                 if not isinstance(payload, dict): raise InputError("JSON object required")
-                self.response(self.handle_api(payload))
+                parts = unquote(urlparse(self.path).path).strip("/").split("/")
+                if len(parts) == 4 and parts[:2] in (["api", "project"], ["api", "task"]):
+                    pid = parts[2].split(":", 1)[0]
+                    with commands[hash(pid) % len(commands)]:
+                        if (job_status(pid) or {}).get("running") and parts[3] not in ("worldgen", "item3d-estimate"):
+                            raise StateError("A job is still running for this project. Wait for it to finish.")
+                        if parts[3] not in ("worldgen", "item3d-estimate", "reconcile-execution") and store.get_setting(pid, "execution_lock"):
+                            raise StateError("Finish or reconcile the current execution before making changes.")
+                        result = self.handle_api(payload)
+                    if parts[1] == "project" and parts[3] == "package":
+                        name, data = result
+                        if not re.fullmatch(r"[A-Za-z0-9._+-]+\.jar", name):
+                            raise StateError("Invalid artifact name")
+                        self.send_response(200)
+                        self.send_header("Content-Type", "application/java-archive")
+                        self.send_header("Content-Disposition", f'attachment; filename="{name}"')
+                        self.send_header("Cache-Control", "no-store")
+                        self.send_header("X-Content-Type-Options", "nosniff")
+                        self.send_header("Content-Length", str(len(data)))
+                        self.end_headers()
+                        self.wfile.write(data)
+                        return
+                    self.response(result)
+                else:
+                    self.response(self.handle_api(payload))
             except (InputError, StateError, ValueError, KeyError, OSError, sqlite3.Error) as exc:
                 self.response({"error": str(exc)}, 400)
 

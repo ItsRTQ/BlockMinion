@@ -91,7 +91,7 @@ def _pending_view(store: Store, pid: str, mob: str) -> dict | None:
     return None if edit is None else {"edit": edit["edit"], "text": edit["text"], "may_change": edit.get("may_change") or []}
 
 
-def give_model_feedback(store: Store, pid: str, mob: str, text: str = "", *, scope: str = "all", take: int | None = None, mood: dict | None = None) -> dict:
+def give_model_feedback(store: Store, pid: str, mob: str, text: str = "", *, scope: str = "all", take: int | None = None, mood: dict | None = None, skin_revision: str | None = None) -> dict:
     """USER-ONLY redesign request. Everything beyond the text is optional: `scope` (all, only the shape, only the skin), `take` (build another of the
     designer's own explored ideas) and `mood` (new dial values, saved to the mob's art direction). At least one of them must say what should change."""
     from .spec import coerce_mood
@@ -117,7 +117,10 @@ def give_model_feedback(store: Store, pid: str, mob: str, text: str = "", *, sco
     task = next((t for t in store.tasks(pid) if t["id"] == task_id), None)
     if task is None:
         raise StateError(f"No MODEL task for {mob}; plan the project first")
-    store.add_event(pid, "user", "MODEL_FEEDBACK", {"mob": mob, "text": text[:600], "task": task_id, "scope": scope, "take": take, "mood": mood})
+    from .dispatch import provider_for
+    store.add_event(pid, "user", "MODEL_FEEDBACK", {"mob": mob, "text": text if skin_revision else text[:600],
+                    "task": task_id, "scope": scope, "take": take, "mood": mood,
+                    **({"skin_revision": skin_revision, "design_provider": provider_for(store).name} if skin_revision else {})})
     if task["state"] == "DONE":
         with store.tx() as con:
             con.execute("UPDATE tasks SET state='READY',version=version+1,lease_owner=NULL,lease_expiry=NULL,attempt=attempt+1 WHERE id=?", (task_id,))

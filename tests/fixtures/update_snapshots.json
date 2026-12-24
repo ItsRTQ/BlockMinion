@@ -1,0 +1,33 @@
+{
+  "mod_id": "class_quest",
+  "profile": "fabric-1.21.1-candidate",
+  "world": "example-world",
+  "server": "example-server",
+  "schema": 1,
+  "damage": {"class_quest:ruby_sword": 7, "class_quest:ruby_axe": 9},
+  "chest": [{"slot": 1, "item": "class_quest:ruby", "count": 12}],
+  "players": {
+    "00000000-0000-4000-8000-000000000001": {
+      "schema": 1,
+      "inventory": [{"slot": 0, "item": "class_quest:ruby_sword", "count": 1, "wear": 4}],
+      "equipment": {"head": "class_quest:ruby_helmet"},
+      "vanilla": {"xp": 40, "level": 4, "progress": 0.0},
+      "class": "class_quest:warrior",
+      "rank": 3,
+      "xp": 210,
+      "abilities": ["class_quest:guard"],
+      "data": {"quests": ["intro"], "extension": {"marker": 42}}
+    },
+    "00000000-0000-4000-8000-000000000002": {
+      "schema": 1,
+      "inventory": [{"slot": 2, "item": "class_quest:ruby_axe", "count": 1, "wear": 6}],
+      "equipment": {},
+      "vanilla": {"xp": 7, "level": 1, "progress": 0.0},
+      "class": "class_quest:wizard",
+      "rank": 5,
+      "xp": 470,
+      "abilities": ["class_quest:blink"],
+      "data": {"quests": ["intro", "tower"]}
+    }
+  }
+}

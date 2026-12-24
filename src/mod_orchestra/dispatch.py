@@ -6,15 +6,18 @@ The worker never decides its own task state; the handoff's `status` is a claim t
 controller maps onto the task after validation.
 """
 from __future__ import annotations
+from dataclasses import asdict
+import math
 import os
 import re
 import time
 from pathlib import Path
 
-from .capabilities import CAPABILITIES, handoff
+from .capabilities import CAPABILITIES, IDEA_EXCERPT, handoff
 from .fabric import accept_changes
-from .provider import AgentProvider, ClaudeCodeProvider, GeminiCliProvider, AntigravityCliProvider, FakeProvider, TaskEnvelope, RunResult
-from .redact import redact_obj
+from .provider import (TEXT_ONLY_PROVIDERS, PLANNING_TASKS, design_task, design_target, require_provider_task, AgentProvider, ClaudeCodeProvider,
+                       GeminiCliProvider, AntigravityCliProvider, FakeProvider, TaskEnvelope, RunResult)
+from .redact import redact, redact_obj
 from .state import Store, StateError
 from .validation import InputError
 
@@ -30,7 +33,7 @@ def pick_task(store: Store, pid: str, task_id: str | None) -> dict:
         if t is None:
             raise StateError(f"Task not found: {task_id}")
         if not _dispatchable_now(store, pid, t):
-            raise StateError(f"{task_id} is controller/user work (generate, build, game), not an agent task; use craftctl generate/build or Autopilot")
+            raise StateError(f"{task_id} is controller/user work (generate, build, game), not an agent task; request the corresponding action in the project")
         if t["state"] != "READY":
             raise StateError(f"Task {task_id} is {t['state']}, not READY" + (f" (last error: {t['last_error']})" if t.get("last_error") else ""))
         return t
@@ -48,7 +51,9 @@ PLANNER_OWNED = re.compile(r":(SPEC|SCAFFOLD|BUILD|GAME)$|:CONTENT:\d+$")
 def _dispatchable_now(store: Store, pid: str, task: dict) -> bool:
     """Controller/user work is never dispatched to an agent whatever role the row carries (old plans had
     SCAFFOLD/CONTENT/BUILD/GAME as coder/qa). SPEC is the exception: the interpreter is an agent."""
-    if PLANNER_OWNED.search(task["id"]) and not task["id"].endswith(":SPEC"):
+    if task["id"].endswith(":SPEC"):
+        return task["id"] == f"{pid}:SPEC" and task["role"] == "interpreter"
+    if PLANNER_OWNED.search(task["id"]):
         return False
     if task["role"] in ("controller", "user"):
         return False
@@ -61,6 +66,148 @@ def _dispatchable_now(store: Store, pid: str, task: dict) -> bool:
         return False
 
 
+def _check_design_names(pid: str, tid: str, tasks: list[dict]) -> None:
+    def paths(kind: str, ident: str) -> set[tuple[str, str]]:
+        folder = "mob" if kind == "armor" else kind
+        stem = ident + "_armor" if kind == "armor" else ident
+        suffixes = ("", "_render", "_hand_preview", "_firstperson_preview") if kind == "item" else ("", "_render")
+        return {(folder, stem + suffix) for suffix in suffixes}
+
+    target = design_target(tid)
+    owned = paths(*target)
+    for other in tasks:
+        if other["id"] == tid or not design_task(pid, other["id"], other["role"]):
+            continue
+        asset = design_target(other["id"])
+        if asset != target and owned & paths(*asset):
+            raise StateError("These assets share a filename. Resolve the model and preview names before designing.")
+        if asset == target and other["state"] in ("LEASED", "RUNNING", "VERIFYING"):
+            raise StateError("Another designer is working on this asset. Wait for it to finish.")
+
+
+def _latest_model_event(store, pid, ident):
+    return max((e for event in ("MODEL_EDIT_REQUESTED", "MODEL_INSTALLED", "MODEL_FEEDBACK",
+                                 "MODEL_EDIT_CANCELLED", "MODEL_IMPORTED")
+                for e in store.events_of(pid, event) if e["payload"].get("mob") == ident),
+               key=lambda e: e["id"], default=None)
+
+
+def design_provider(store, pid, tid):
+    if tid.startswith(pid + ":MODEL:"):
+        latest = _latest_model_event(store, pid, tid.split(":")[-1])
+        if latest and latest["kind"] == "MODEL_FEEDBACK":
+            return latest["payload"].get("design_provider")
+    return None
+
+
+def design_request(store: Store, pid: str, tid: str) -> dict:
+    """Resolve only the assigned, approved, generated asset. Neither CLI chooses paths or permissions."""
+    from . import animate, blocks3d, model3d, modeledit
+    from .geckolib import held_item_for
+    from .spec import read_spec
+    tasks = store.tasks(pid)
+    task = next((t for t in tasks if t["id"] == tid), None)
+    if not task or not design_task(pid, tid, task["role"]):
+        raise StateError("Select an assigned 3D designer task for this project.")
+    project = store.project(pid)
+    if project["spec_state"] != "APPROVED" or project["status"] not in model3d.GENERATED:
+        raise StateError("Approve and generate this project before designing its assets.")
+    _check_design_names(pid, tid, tasks)
+    spec = read_spec(project["spec"])
+    action = tid.split(":")[1]
+    kind, ident = design_target(tid)
+    if kind == "mob":
+        mob = next((m for m in spec.mobs if m.identifier == ident), None)
+        if not mob:
+            raise StateError("This mob is no longer in the approved project.")
+        attributes = {"mob": asdict(mob), "needs_held_item": bool(held_item_for(spec, mob))}
+    if action == "MODEL":
+        edit = modeledit.pending_edit(store, pid, ident)
+        # An expired or removed snapshot must not turn an edit into a full redesign.
+        latest = _latest_model_event(store, pid, ident)
+        if latest and latest["kind"] == "MODEL_EDIT_REQUESTED" and (not edit or edit.get("task") != tid):
+            raise StateError("The model edit snapshot is missing. Review or cancel the edit before starting.")
+        feedback = latest["payload"] if latest and latest["kind"] == "MODEL_FEEDBACK" else {}
+        return {**(edit or {}), "task": tid, **attributes, "scope": feedback.get("scope", "all"),
+                "feedback": feedback, "revision_event": latest["id"] if latest else None,
+                **({"skin_revision": feedback["skin_revision"]} if feedback.get("skin_revision") else {})}
+
+    request = next((e["payload"] for e in reversed(store.events_of(pid, action + "_REQUESTED"))
+                    if e["actor"] == "user" and e["payload"].get("task") == tid), None)
+    if not request:
+        raise StateError("This design has no matching request. Open the asset and request it again.")
+    if action == "ANIMATE":
+        if (kind, ident) != (request.get("kind"), request.get("ident")) or request != animate.latest_request(store, pid, tid):
+            raise StateError("The animation request is stale. Review the asset and request the animation again.")
+        if any(a.get("player") for a in request["anims"]):
+            raise StateError("Combined player animation needs Claude Code. Select it in Settings or request just this asset.")
+        animate._check_target(store, pid, kind, ident)
+        return request | (attributes if kind == "mob" else {"package": spec.package})
+    if request.get("material" if kind == "armor" else kind) != ident:
+        raise StateError("The design request does not match the assigned asset.")
+    if kind == "armor":
+        material = next((m for m in spec.materials if m.identifier == ident and m.armor and m.armor_style == "3d"), None)
+        if not material:
+            raise StateError("This armor is not set up for 3D in the approved project.")
+        return request | {"pieces": list(material.armor)}
+    if ((kind == "item" and ident not in model3d.candidates(spec))
+            or (kind == "block" and ident not in blocks3d.candidates(spec))
+            or (kind == "projectile" and ident not in model3d.projectile_assets(store, pid))):
+        raise StateError("This asset is no longer in the approved project.")
+    return request | {"package": spec.package}
+
+
+def _design_envelope(store: Store, pid: str, task: dict, request: dict) -> TaskEnvelope:
+    """Visual brief only. The ordinary designer prompt stages a rig and instructs direct tool use."""
+    from .art import brief
+    from .models import theme_block, user_words
+    from .spec import read_spec
+    from .feedback import feedback_context
+    project = store.project(pid)
+    tid = task["id"]
+    kind, ident = design_target(tid)
+    packet = f"{task['title']} ({kind}: {ident})\n" + user_words(store, pid, ident) + theme_block(store, pid)
+    instructions = store.task_instructions(tid)
+    if ":MODEL:" in tid:
+        if request.get("skin_revision"):
+            return TaskEnvelope(pid, tid, "designer", task["title"], Path(project["root"]),
+                                f"Texture edit for {ident}", redact(request["feedback"]["text"]), design_request=request)
+        feedback = feedback_context(store, pid, ident).partition("The previous `models/")[0]
+        extra = brief(read_spec(project["spec"]), "mob", ident) + feedback + "\n" + request.get("text", "")
+    elif ":ARMOR3D:" in tid:
+        extra = instructions
+    elif ":ANIMATE:" in tid:
+        extra = instructions.partition("## The animations the user asked for")[2]
+    else:
+        # The controller-generated art direction and notes follow the tool-specific boilerplate.
+        extra = instructions.partition("## The " + kind + "\n")[2] or request.get("notes", "")
+    if "## The user answered what you asked" in instructions and "## The user answered what you asked" not in extra:
+        extra += "\n" + instructions.partition("## The user answered what you asked")[2]
+    return TaskEnvelope(pid, tid, "designer", task["title"], Path(project["root"]), redact(packet),
+                        redact(extra), design_request=request)
+
+
+def _design_selection(store: Store, pid: str, tid: str, current_run: str | None = None) -> tuple[TaskEnvelope, str]:
+    request = design_request(store, pid, tid)
+    task = next((t for t in store.tasks(pid) if t["id"] == tid), None)
+    if not task or task["role"] != "designer":
+        raise StateError("The assigned task changed. Review it again.")
+    envelope = _design_envelope(store, pid, task, request)
+    # A manual requeue may change the lease version. A new paid attempt always consumes this confirmation.
+    with store.tx() as con:
+        previous = con.execute("SELECT id FROM runs WHERE project_id=? AND task_id=? AND id<>? "
+                               "ORDER BY created_at DESC, rowid DESC LIMIT 1", (pid, tid, current_run or "")).fetchone()
+    revision = Store.digest("design", {"request": request, "spec": store.project(pid)["spec"],
+        "title": task["title"], "instructions": store.task_instructions(tid), "packet": envelope.packet,
+        "brief": envelope.extra_instructions, "previous_run": previous["id"] if previous else None})
+    return envelope, revision
+
+
+def design_revision(store: Store, pid: str, tid: str) -> str:
+    """Opaque confirmation for this brief and task, valid until the next attempt."""
+    return _design_selection(store, pid, tid)[1]
+
+
 def build_envelope(store: Store, pid: str, task: dict) -> TaskEnvelope:
     proj = store.project(pid)
     packet = handoff(store, pid, task["id"])
@@ -71,6 +218,21 @@ def build_envelope(store: Store, pid: str, task: dict) -> TaskEnvelope:
     elif task["id"].endswith(":SPEC"):
         from .interpreter import SPEC_INSTRUCTIONS
         extra = SPEC_INSTRUCTIONS
+        # The generic handoff deliberately contains only a short idea excerpt. SPEC must
+        # see the whole draft and know what a short answer such as "yes" refers to.
+        idea = proj["spec"]["idea"]
+        if len(idea) > IDEA_EXCERPT:
+            extra += "\n\n## Full idea with clarifications (supersedes the excerpt)\n" + idea
+        # Keep questions, offered alternatives and answers interleaved, including a short "yes".
+        from .chat import _transcript
+        from .spec import has_content, read_spec
+        if len(store.chat_messages(pid, 2)) > 1:
+            extra += "\n\n" + _transcript(store, pid)
+        if has_content(read_spec(proj["spec"])):
+            import json
+            draft = {k: v for k, v in proj["spec"].items() if k not in ("idea", "questions")}
+            extra += "\n\n## Previous draft for context only. Apply the latest decisions.\n" + json.dumps(draft, ensure_ascii=False)
+        packet, extra = redact(packet), redact(extra)
     elif ":SPRITES:" in task["id"]:
         from .models import SPRITES_INSTRUCTIONS, theme_block
         extra = SPRITES_INSTRUCTIONS + theme_block(store, pid)
@@ -156,14 +318,14 @@ def apply_outcome(store: Store, pid: str, task: dict, lease: dict, run: dict, re
             store.set_task_state(task["id"], worker, version, "FAILED", error=error[:500])
             store.finish_run(run["id"], state="FAILED", exit_code=result.exit_code, duration_s=result.duration_s, log_path=log,
                              session_id=result.session_id, cost_usd=result.cost_usd, turns=result.turns, handoff=h, error=error)
-            # Format failures are the worker's, not the user's: retry once automatically with the reason in the packet.
+            # Prepare a correction. A manual planning turn still needs a fresh confirmation to run it.
             failures = sum(1 for r in store.runs(pid) if r["task_id"] == task["id"] and r["state"] == "FAILED")  # includes this run
             if failures <= MAX_AUTO_RETRIES:
                 with store.tx() as con:
                     con.execute("INSERT OR REPLACE INTO task_instructions(task_id, text) VALUES(?,?)",
                                 (task["id"], f"PREVIOUS ATTEMPT REJECTED BY THE CONTROLLER: {exc}\nFix exactly that. The `spec` object goes INSIDE the ```handoff JSON block."))
-                store.requeue(task["id"], "auto-retry after rejected proposal")
-                store.add_event(pid, "controller", "AUTO_RETRY", {"task": task["id"], "attempt": failures, "reason": str(exc)[:200]})
+                store.requeue(task["id"], "correction ready after rejected proposal")
+                store.add_event(pid, "controller", "RETRY_READY", {"task": task["id"], "attempt": failures, "reason": str(exc)[:200]})
                 return {"task_state": "FAILED", "error": error, "handoff": h, "auto_retry": {"task": task["id"], "attempt": failures}}
             return {"task_state": "FAILED", "error": error, "handoff": h}
         h = h | {"needs_user": interp["needs_user"], "interpretation": interp}
@@ -227,7 +389,15 @@ def apply_outcome(store: Store, pid: str, task: dict, lease: dict, run: dict, re
             return {"task_state": "FAILED", "error": error, "handoff": h}
         h = h | {"research": ref}
         h["changed_files"] = []   # a reference sheet is not the mod's source: it reopens no build and voids no evidence
-    if ":ASK:" in task["id"] and status == "DONE":
+    if ":ASK:" in task["id"] and run["provider"] in TEXT_ONLY_PROVIDERS and status in ("DONE", "WAITING_USER"):
+        # The legacy Ask route creates tasks immediately. A planning-only provider may
+        # propose the same steps in chat, where Launch is a separate creator decision.
+        from .chat import receive
+        preview = {"result": h["scope"], "steps": h["plan"]} if status == "DONE" and h.get("plan") else None
+        reply = h.get("reply") or " ".join(h["needs_user"]) or h["scope"]
+        h = h | {"chat": receive(store, pid, task["id"], {"reply": reply, "plan": preview})}
+        status = "DONE"
+    elif ":ASK:" in task["id"] and status == "DONE":
         from .ask import apply_plan
         from .validation import InputError
         try:
@@ -297,7 +467,7 @@ def apply_outcome(store: Store, pid: str, task: dict, lease: dict, run: dict, re
         from .artreq import install_art
         from .validation import InputError
         try:
-            ai = install_art(store, pid, task["id"], run_id=run["id"], actor=f"agent:{task['role']}")
+            ai = install_art(store, pid, task["id"], run_id=run["id"], actor=f"agent:{task['role']}", pixels=h.get("pixels"))
         except (InputError, StateError, OSError) as exc:
             error = str(exc)
             store.set_task_state(task["id"], worker, version, "FAILED", error=error[:500])
@@ -313,7 +483,8 @@ def apply_outcome(store: Store, pid: str, task: dict, lease: dict, run: dict, re
         ids = (ev or {}).get("payload", {}).get("items", [])
         armor = (ev or {}).get("payload", {}).get("armor", [])
         try:
-            sp = install_sprites(store, pid, task["id"], ids, run_id=run["id"], actor=f"agent:{task['role']}", armor_materials=armor)
+            sp = install_sprites(store, pid, task["id"], ids, run_id=run["id"], actor=f"agent:{task['role']}",
+                                 armor_materials=armor, pixels=h.get("pixels"))
         except (InputError, StateError, OSError) as exc:
             error = f"sprite deliverables rejected: {exc}"
             store.set_task_state(task["id"], worker, version, "FAILED", error=error[:500])
@@ -333,7 +504,9 @@ def apply_outcome(store: Store, pid: str, task: dict, lease: dict, run: dict, re
                 verdict = check_pending(store, pid, mob_id)
                 if verdict["violations"]:
                     raise InputError("the modification touched what was not asked: " + "; ".join(verdict["violations"][:8]))
-            installed = install_model(store, pid, mob_id, run_id=run["id"], actor=f"agent:{task['role']}")
+            texture_only = run.get("provider") in TEXT_ONLY_PROVIDERS and h.get("texture_only") is True
+            installed = install_model(store, pid, mob_id, run_id=run["id"], actor=f"agent:{task['role']}",
+                                      texture_only=texture_only)
             if edit is not None:
                 store.add_event(pid, "controller", "MODEL_EDIT_APPLIED", {"mob": mob_id, "edit": edit["edit"], "run": run["id"],
                                                                           "added_bones": verdict["added_bones"], "changed_bones": verdict["changed_bones"]})
@@ -353,13 +526,14 @@ def apply_outcome(store: Store, pid: str, task: dict, lease: dict, run: dict, re
             pass   # the notes are a thinking aid for the user: they must never fail a model
         _reopen_build(store, pid)
     accepted = None
-    if status in ("DONE", "WAITING_USER"):
+    if status in ("DONE", "WAITING_USER") and task["role"] in ("coder", "designer", "debugger", "world-builder"):
         # A task's edits are the union of what all its runs reported (an earlier run may have written the
         # files and a later one only verified them). Hashes are taken from the files as they are now.
         reported = set(h.get("changed_files") or [])
-        for prev in store.runs(pid):
-            if prev["task_id"] == task["id"] and prev["handoff"]:
-                reported.update(prev["handoff"].get("changed_files") or [])
+        if run["provider"] not in TEXT_ONLY_PROVIDERS:
+            for prev in store.runs(pid):
+                if prev["task_id"] == task["id"] and prev["handoff"]:
+                    reported.update(prev["handoff"].get("changed_files") or [])
         root = Path(store.project(pid)["root"])
         if reported and (root / ".mod-orchestra/generation-manifest.json").is_file():
             accepted = accept_changes(root, run_id=run["id"], actor=f"agent:{task['role']}", changed=sorted(reported))
@@ -370,7 +544,8 @@ def apply_outcome(store: Store, pid: str, task: dict, lease: dict, run: dict, re
     if status == "DONE":
         evidence = [{"kind": "WORKER_HANDOFF", "value": f"run:{run['id']}"},
                     {"kind": h["evidence"]["level"], "value": str(h["evidence"].get("pointer") or log)}]
-        store.finish(task["id"], worker, version, evidence)
+        if not store.finish(task["id"], worker, version, evidence):
+            raise StateError("This task is no longer assigned to this run. Review its current state.")
         task_state = "DONE"
     elif status == "WAITING_USER":
         store.set_task_state(task["id"], worker, version, "WAITING_USER", error=None)
@@ -390,11 +565,11 @@ def apply_outcome(store: Store, pid: str, task: dict, lease: dict, run: dict, re
     if h.get("escalation", {}).get("waiting"):
         task_state = "BACKLOG"   # parked behind the tasks that make what it needs; released on its own when they are DONE
     outcome = {"task_state": task_state, "handoff": h}
-    # A worker that observed a failing gradle build (its own or the project's) hands the failure to the repair loop.
-    if h.get("evidence", {}).get("level") == "BUILD_FAILED" or (status == "FAILED" and ":REPAIR:" in task["id"]):
+    # Retry an unsuccessful repair, never treat a worker report as a build verdict.
+    if status == "FAILED" and ":REPAIR:" in task["id"]:
         from .repair import open_repair_task
         try:
-            outcome["repair"] = open_repair_task(store, pid, reason=f"worker {run['id']} ({task['role']}) reported build failure",
+            outcome["repair"] = open_repair_task(store, pid, reason=f"worker {run['id']} ({task['role']}) could not complete the repair",
                                                  source=f"run:{run['id']}")
         except StateError as exc:
             outcome["repair"] = {"exhausted": True, "error": str(exc)}
@@ -448,29 +623,91 @@ def dispatch(store: Store, pid: str, *, task_id: str | None = None, provider: Ag
     if not store.tasks(pid):
         from .workflow import plan_project
         plan_project(store, pid)
-    if proj["spec_state"] != "APPROVED" and task_id and not task_id.endswith(":SPEC"):
+    if proj["spec_state"] != "APPROVED" and task_id and task_id != f"{pid}:SPEC":
         raise StateError("Dispatch requires a user-approved spec (craftctl approve-spec); only the SPEC task may run before approval")
     task = pick_task(store, pid, task_id)
-    if proj["spec_state"] != "APPROVED" and not task["id"].endswith(":SPEC"):
+    require_provider_task(provider.name, pid, task["id"], task["role"])
+    bound = design_provider(store, pid, task["id"])
+    if bound and bound != provider.name:
+        raise StateError("This texture edit requires the original provider. Switch back or request a new design.")
+    text_chat = provider.name in TEXT_ONLY_PROVIDERS and task["role"] == "coordinator"
+    if text_chat:
+        from .conversation import turn_state
+        from .attachments import waiting
+        if ((turn_state(store, pid)["pending_attachments"] or waiting(store, pid))
+                and not getattr(provider, "text_only_confirmed", False)):
+            raise StateError("Confirm text only in chat or select a provider that can read attachments.")
+    if proj["spec_state"] != "APPROVED" and task["id"] != f"{pid}:SPEC":
         raise StateError("Dispatch requires a user-approved spec (craftctl approve-spec); only the SPEC task may run before approval")
+    mediated = provider.name in TEXT_ONLY_PROVIDERS and task["role"] == "designer"
+    if mediated:
+        from . import design_assets, design_bridge
+        from .execution import safe_path
+        if task_id != task["id"]:
+            raise StateError("Confirm the specific 3D task and its design session before starting.")
+        envelope, revision = _design_selection(store, pid, task_id)
+        confirmed = getattr(provider, "confirmed_design_revision", None)
+        if confirmed is not None and confirmed != revision:
+            raise StateError("The design request changed. Review it again.")
+        if not design_bridge.available():
+            raise StateError("3D design requires Node and the bundled Blockbench MCP. Check the local setup.")
+        if not provider.available():
+            raise StateError("This designer CLI is unavailable. Check the selection in Settings.")
+        safe_path(Path(proj["root"]), ".mod-orchestra/runs")
     worker = f"agent:{task['role']}"
     lease = store.claim(task["id"], worker, ttl=LEASE_TTL)
     if not lease:
         raise StateError(f"Could not lease {task['id']}")
+    if mediated and lease["version"] != task["version"] + 1:
+        store.release(task["id"], worker, lease["version"], "Design confirmation is stale")
+        raise StateError("Another attempt started. Review the design request again.")
     run = store.create_run(pid, task["id"], task["role"], provider.name)
-    log_path_early = Path(proj["root"]) / ".mod-orchestra" / "runs" / f"{run['id']}.log"
-    with store.tx() as con:
-        con.execute("UPDATE runs SET log_path=? WHERE id=?", (str(log_path_early), run["id"]))
     log_path = Path(proj["root"]) / ".mod-orchestra" / "runs" / f"{run['id']}.log"
+    with store.tx() as con:
+        con.execute("UPDATE runs SET log_path=? WHERE id=?", (str(log_path), run["id"]))
+    rollback = None
+    result = None
     try:
-        envelope = build_envelope(store, pid, task)
+        if mediated:
+            def check_design():
+                current = store.lease_info(task_id)
+                if (not current or current["version"] != lease["version"] or current["holder"] != worker
+                        or not current["seconds_left"] or _design_selection(store, pid, task_id, run["id"])[1] != revision):
+                    raise StateError("The design task changed during this session. Review it before retrying.")
+            envelope.check_design = check_design
+            check_design()
+            rollback = design_assets.snapshot_delivery(envelope, run_id=run["id"])
+        else:
+            envelope = build_envelope(store, pid, task)
+            if text_chat:
+                from .attachments import line
+                for message in store.chat_messages(pid):
+                    for entry in message["meta"].get("attachments", []):
+                        envelope.extra_instructions = envelope.extra_instructions.replace(line(entry), "[attachment withheld]")
         result = provider.run(envelope, log_path)
-    except Exception as exc:  # provider crash: release the task, record the run, re-raise
-        store.release(task["id"], worker, lease["version"], f"provider error: {exc}")
-        store.finish_run(run["id"], state="FAILED", exit_code=None, duration_s=None, log_path=str(log_path), error=str(exc)[:500])
+        if mediated and result.handoff:
+            check_design()
+        existed = {t["id"] for t in store.tasks(pid)}
+        outcome = apply_outcome(store, pid, task, lease, run, result)
+        if rollback and outcome["task_state"] != "DONE":
+            rollback()
+    except Exception as exc:
+        reason = redact(str(exc))[:500]
+        if mediated:
+            if rollback:
+                try:
+                    rollback()
+                except Exception:
+                    reason = "Restoration incomplete. Review the asset before retrying. " + reason
+            store.set_task_state(task["id"], worker, lease["version"], "FAILED", error=reason)
+        else:
+            store.release(task["id"], worker, lease["version"], f"provider error: {reason}")
+        store.finish_run(run["id"], state="FAILED", exit_code=result.exit_code if result else None,
+                         duration_s=result.duration_s if result else None, log_path=str(log_path),
+                         turns=result.turns if result else None, cost_usd=result.cost_usd if result else None, error=reason)
+        if mediated:
+            raise StateError(reason) from None
         raise
-    existed = {t["id"] for t in store.tasks(pid)}
-    outcome = apply_outcome(store, pid, task, lease, run, result)
     store.refresh_ready(pid)
     try:   # work this run called for (wire a model, paint and place art) belongs to the plan step it came from
         from .chat import adopt_follow_ups
@@ -486,7 +723,9 @@ def dispatch(store: Store, pid: str, *, task_id: str | None = None, provider: Ag
         note_progress(store, pid, task["id"], note)
     except Exception as exc:
         store.add_event(pid, "controller", "PLAN_NOTE_FAILED", {"task": task["id"], "error": str(exc)[:200]})
+    known_cost = type(result.cost_usd) in (int, float) and math.isfinite(result.cost_usd) and result.cost_usd >= 0
     return {"run": run["id"], "task": task["id"], "role": task["role"], "provider": provider.name,
+            "cost_unknown": not known_cost,
             "exit_code": result.exit_code, "duration_s": result.duration_s, "cost_usd": result.cost_usd, "turns": result.turns,
             "log": str(log_path), **outcome}
 
@@ -513,12 +752,16 @@ MAX_AUTO_RETRIES = 1
 
 
 def dispatch_with_retry(store: Store, pid: str, *, task_id: str | None = None, provider: AgentProvider | None = None) -> dict:
-    """One dispatch and, when the controller rejected the worker's output for a format reason and reopened the task with the reason in its packet, the
-    retry that Autopilot would also make: the same rule for the UI's Run agent button, so a rejected proposal is fixed by the agent, not by you pressing it again."""
+    """One confirmed planning call. Other workers may retry their own priced format failures once."""
+    provider = provider or provider_for(store)
     out = dispatch(store, pid, task_id=task_id, provider=provider)
     for _ in range(MAX_AUTO_RETRIES):
         retry = out.get("auto_retry")
         if not retry:
+            break
+        if (out["role"] in PLANNING_TASKS or out["cost_unknown"] or retry["task"] != out["task"]
+                or provider.name in TEXT_ONLY_PROVIDERS):
+            out["retry_available"] = out.pop("auto_retry")
             break
         out = dispatch(store, pid, task_id=retry["task"], provider=provider)
     return out
@@ -529,71 +772,31 @@ AUTOPILOT_DEFAULT = {"approve_spec": False, "generate": False, "build": False, "
 
 
 def autopilot_policy(store: Store, pid: str) -> dict:
-    """What the user has pre-authorised Autopilot to do for this project (set only by the user)."""
-    return AUTOPILOT_DEFAULT | (store.get_setting(pid, "autopilot", {}) or {})
+    """Retain the settings shape for older clients. Saved flags cannot authorize a new operation."""
+    return dict(AUTOPILOT_DEFAULT)
 
 
-def _autopilot_gate(store: Store, pid: str, policy: dict, gates: list[dict]) -> tuple[bool, str]:
-    """Perform one controller-side gate the user pre-authorised. Returns (did_something, stop_reason)."""
+def _gate_reason(store: Store, pid: str) -> str:
+    """Explain the next decision without requesting, issuing or consuming permission."""
     from .guidance import guidance
     g = guidance(store, pid)
-    stage, questions = g["stage"], g.get("questions") or []
-    proj = store.project(pid)
-    if stage == "spec" and proj["spec_state"] != "APPROVED":
-        if questions:
-            return False, "the interpreter has questions for you: " + " | ".join(questions)
-        if not policy["approve_spec"]:
-            return False, f"spec drafted — approve it (craftctl approve-spec {pid}) or enable Autopilot's 'approve spec' for this project"
-        from .workflow import approve_spec
-        approve_spec(store, pid); gates.append({"gate": "approve_spec"}); store.add_event(pid, "controller", "AUTOPILOT_GATE", {"gate": "approve_spec"})
-        return True, ""
-    if stage == "source":
-        if not policy["generate"]:
-            return False, "spec approved — generate the source"
-        from .workflow import generate_project
-        generate_project(store, pid); gates.append({"gate": "generate"}); store.add_event(pid, "controller", "AUTOPILOT_GATE", {"gate": "generate"})
-        return True, ""
-    if stage == "build":
-        if not policy["build"]:
-            return False, "ready to build — request/grant/run the trusted build, or enable Autopilot's 'build'"
-        from .build import request_build, build_project
-        a = request_build(store, pid); store.decide_approval(a["id"], True)
-        res = build_project(store, pid, a["id"]); gates.append({"gate": "build", "status": res["status"]})
-        store.add_event(pid, "controller", "AUTOPILOT_GATE", {"gate": "build", "status": res["status"]})
-        if res["status"] != "BUILD_PASS" and (res.get("repair") or {}).get("exhausted"):
-            return False, "build failed and the repair loop is exhausted: " + str(res["repair"].get("error"))
-        return True, ""
-    if stage == "server" and policy.get("gametest") and "GAMETEST_PASS" not in g.get("levels", []):
-        from .gametest import request_gametest, run_gametest
-        a = request_gametest(store, pid); store.decide_approval(a["id"], True)
-        res = run_gametest(store, pid, a["id"]); gates.append({"gate": "gametest", "status": res["status"]})
-        store.add_event(pid, "controller", "AUTOPILOT_GATE", {"gate": "gametest", "status": res["status"]})
-        if res["status"] != "GAMETEST_PASS" and (res.get("repair") or {}).get("exhausted"):
-            return False, "GameTests failed and the repair loop is exhausted"
-        return True, ""
-    if stage == "server":
-        if not policy["server_smoke"]:
-            return False, "built — run the dedicated-server smoke, or enable Autopilot's 'server smoke'"
-        from .smoke import request_smoke, server_smoke
-        a = request_smoke(store, pid); store.decide_approval(a["id"], True)
-        res = server_smoke(store, pid, a["id"]); gates.append({"gate": "server_smoke", "status": res["status"]})
-        store.add_event(pid, "controller", "AUTOPILOT_GATE", {"gate": "server_smoke", "status": res["status"]})
-        if res["status"] != "SERVER_BOOT_PASS" and (res.get("repair") or {}).get("exhausted"):
-            return False, "server smoke failed and the repair loop is exhausted"
-        return True, ""
-    if stage == "client":
-        return False, f"ready for your eyes: launch the client (craftctl run-client {pid}), then record CLIENT_BOOT_PASS / CONTENT_VERIFIED"
-    if stage == "verified":
-        return False, "verified on this exact source — nothing left for Autopilot"
-    return False, "no READY tasks and no gate Autopilot can cross here"
+    if g.get("questions") and g["stage"] in ("idea", "spec"):
+        return "The interpreter has questions for you: " + " | ".join(g["questions"])
+    return {
+        "spec": "Review and approve the current draft to continue.",
+        "source": "Generate source from the approved draft to continue.",
+        "build": "Review the project and toolchain and approve this build once.",
+        "server": "Choose and approve a GameTest or an isolated server check.",
+        "client": "Approve one isolated test launch, then record what you observe.",
+        "verified": "Verified on this source. No further tasks are ready.",
+    }.get(g["stage"], "No tasks are ready. Review the project for pending decisions.")
 
 
 def orchestrate(store: Store, pid: str, *, max_runs: int = 5, max_cost_usd: float = 5.0, max_seconds: int = 3600,
                 provider: AgentProvider | None = None) -> dict:
-    """Coordinator loop: dispatch READY tasks one at a time; cross only the gates the user pre-authorised
-    in the project's Autopilot policy (approve spec, generate, build, server smoke). Stops for questions,
-    exhausted repairs, budgets, and always before the client (the user's eyes)."""
+    """Run ready workers within budget. Every controller gate waits for the creator."""
     started = time.time()
+    provider = provider or provider_for(store)
     if not store.tasks(pid):
         from .workflow import plan_project
         plan_project(store, pid)
@@ -603,8 +806,8 @@ def orchestrate(store: Store, pid: str, *, max_runs: int = 5, max_cost_usd: floa
         ensure_initial_sprites(store, pid)   # projects generated before icons were designed automatically
     except Exception:
         pass
-    policy = autopilot_policy(store, pid)
     runs, cost, gates = [], 0.0, []
+    cost_unknown = False
     reason = "no READY tasks"
     while True:
         if len(runs) >= max_runs:
@@ -615,22 +818,24 @@ def orchestrate(store: Store, pid: str, *, max_runs: int = 5, max_cost_usd: floa
             reason = f"max_seconds ({max_seconds}) reached"; break
         store.refresh_ready(pid)
         if not any(t["state"] == "READY" and t["role"] in DISPATCHABLE_ROLES and _dispatchable_now(store, pid, t) for t in store.tasks(pid)):
-            did, why = _autopilot_gate(store, pid, policy, gates)
-            if did:
-                continue
-            reason = why; break
+            reason = _gate_reason(store, pid)
+            break
+        if provider.name in TEXT_ONLY_PROVIDERS and pick_task(store, pid, None)["role"] == "designer":
+            reason = "Confirm a specific 3D design task before starting a session. Other design work needs Claude Code."
+            break
         out = dispatch(store, pid, provider=provider)
         runs.append({k: out.get(k) for k in ("run", "task", "role", "task_state", "cost_usd", "duration_s", "error")})
-        cost += float(out.get("cost_usd") or 0.0)
+        if out["cost_unknown"]:
+            cost_unknown = True
+            reason = "The provider did not report the cost. Review the result before starting another run."
+            break
+        cost += out["cost_usd"]
         if ":SPRITES:" in out["task"] and out["task_state"] != "DONE":
             # Icons are cosmetic: a failed or half-done icon run never stops the build and the game test. It is recorded and the user redesigns from the UI.
             store.add_event(pid, "controller", "SPRITES_NOT_DONE", {"task": out["task"], "state": out["task_state"], "error": str(out.get("error") or "")[:300]})
             continue
         if out["task_state"] == "DONE" and ":REPAIR:" in out["task"]:
-            if policy["build"]:
-                continue  # Autopilot will run the trusted build itself at the gate
-            reason = (f"repair {out['task']} DONE by the debugger; confirm with the trusted build: "
-                      f"craftctl request-build {pid}; craftctl decide <id> grant; craftctl build {pid} --approval-id <id>")
+            reason = "Repair complete. Review the changes and toolchain and approve a new build."
             break
         if out["task_state"] in HUMAN_NEEDED:
             rep = out.get("repair") or {}
@@ -639,14 +844,18 @@ def orchestrate(store: Store, pid: str, *, max_runs: int = 5, max_cost_usd: floa
             if out.get("auto_retry"):
                 continue  # a format failure was requeued with the reason; run it again
             if out["task_state"] == "WAITING_USER" and out["task"].endswith(":SPEC"):
-                continue  # the spec proposal is in; the gate step decides (approve if authorised and no questions)
+                reason = _gate_reason(store, pid)
+                break
             needs = (out.get("handoff") or {}).get("needs_user") or []
             reason = f"{out['task_state']} on {out['task']}" + (": " + "; ".join(needs) if needs else "")
             if rep.get("exhausted"):
                 reason = "repair loop exhausted: " + rep.get("error", "")
             break
-    store.add_event(pid, "controller", "ORCHESTRATE_STOPPED", {"reason": reason, "runs": len(runs), "cost_usd": round(cost, 4), "gates": gates})
-    return {"project": pid, "runs": runs, "gates": gates, "total_cost_usd": round(cost, 4), "elapsed_s": round(time.time() - started, 1),
+    total = None if cost_unknown else round(cost, 4)
+    store.add_event(pid, "controller", "ORCHESTRATE_STOPPED", {"reason": reason, "runs": len(runs), "cost_usd": total,
+                                                             "cost_unknown": cost_unknown, "gates": gates})
+    return {"project": pid, "runs": runs, "gates": gates, "total_cost_usd": total, "cost_unknown": cost_unknown,
+            "elapsed_s": round(time.time() - started, 1),
             "stopped_because": reason, "stale_runs_reconciled": stale}
 
 

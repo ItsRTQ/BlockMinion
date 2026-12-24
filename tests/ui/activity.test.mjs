@@ -88,7 +88,7 @@ test('a job finishing on the project you are looking at refreshes it once, witho
   const real = async () => (await fetch(`${server.base}/api/project/infect`, {headers: {Authorization: 'Bearer ' + server.token}})).json();
   page.overrides['/api/project/infect'] = async () => ({...(await real()), status: 'BUILD_FAILED'});
   page.w.scrollTo(0, 300); page.overrides['/api/activity'] = idleFeed([finished('done')]); await poll();
-  await page.waitFor(() => page.$('#p-status').textContent === 'BUILD FAILED', 'the refresh'); assert.equal(page.w.__y, 300);
+  await page.waitFor(() => page.$('#p-status').textContent === 'Build failed', 'the refresh'); assert.equal(page.w.__y, 300);
 });
 
 test('several jobs show how many more there are', async () => {
@@ -98,3 +98,61 @@ test('several jobs show how many more there are', async () => {
 });
 
 test('no popup of the browser was used', () => { assert.deepEqual(page.popups, []); });
+
+test('failed builds and closed games are never advertised as running or successful builds', async () => {
+  const build = {job:'build', job_label:'Building with Gradle', step:step({role:'controller',label:'Building with Gradle'})};
+  for (const lang of ['en','es']) {
+    page.eval('setLanguage("' + lang + '")');
+    const feed = runningFeed();
+    Object.assign(feed.projects.infect, build);
+    page.overrides['/api/activity'] = feed; await poll();
+    assert.match(pill().textContent, lang === 'es' ? /Compilando con Gradle/ : /Building with Gradle/);
+    page.overrides['/api/activity'] = idleFeed([finished('failed', build)]); await poll();
+    assert.match(page.toasts(), lang === 'es' ? /Compilación con errores/ : /Build failed/);
+    assert.doesNotMatch(pill().textContent, /running|Building with|Compilando|finished/);
+  }
+  page.eval('setLanguage("en")');
+  page.overrides['/api/activity'] = idleFeed([finished('done', {job:'run-client'})]); await poll();
+  assert.match(pill().textContent, /Game session · finished/);
+});
+
+test('an offline launch missing Fabric libraries explains recovery in the toast and recent activity', async () => {
+  const failure = finished('failed', {job:'run-client', started_at:9, reason:'DOWNLOAD_RUNTIME', error:'raw diagnostic'});
+  page.eval('Activity.watch("infect",{started:true,started_at:9})');
+  page.overrides['/api/activity'] = idleFeed([failure]);
+  await poll();
+  assert.match(page.toasts(),/Game session failed.*Fabric.*Prepare game files/);
+  assert.doesNotMatch(page.toasts(), /raw diagnostic/);
+  page.click(pill());
+  assert.match(panel().textContent,/Fabric.*Prepare game files/);
+  assert.doesNotMatch(panel().textContent,/raw diagnostic/);
+  page.eval('setLanguage("es")');
+  assert.match(panel().textContent,/bibliotecas.*Fabric.*Preparar archivos del juego/);
+  page.click(pill());
+  page.eval('setLanguage("en")');
+});
+
+test('game entry needs evidence before running, and a fast preparation failure cannot inherit a prior success', async () => {
+  const feed = runningFeed();
+  const game = {job:'run-client', phase:'starting', started_at:10};
+  Object.assign(feed.projects.infect, game);
+  page.overrides['/api/activity'] = feed; await poll();
+  assert.match(pill().textContent,/Starting Minecraft/);
+  assert.doesNotMatch(pill().textContent,/Game running/);
+  feed.projects.infect.phase='running'; await poll();
+  assert.match(pill().textContent,/Game running/);
+  const previous=finished('done',game);
+  page.overrides['/api/activity']=idleFeed([previous]); await poll();
+  page.eval('Activity.watch("infect",{started:true,started_at:12})');
+  await poll();
+  const failure = finished('failed',{job:'prepare-assets',started_at:12,reason:'ASSETS_TIMEOUT'});
+  page.overrides['/api/activity']=idleFeed([failure,previous]); await poll();
+  assert.match(page.toasts(),/Game files failed.*timed out/);
+  assert.match(pill().textContent,/Game files · failed/);
+  page.$('#toast').textContent='already shown';
+  await poll();
+  assert.equal(page.$('#toast').textContent,'already shown');
+  page.eval('setLanguage("es")');
+  assert.match(pill().textContent,/Archivos del juego · con errores/);
+  page.eval('setLanguage("en")');
+});

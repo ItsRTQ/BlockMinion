@@ -2,6 +2,7 @@
 from __future__ import annotations
 import hashlib
 import json
+import os
 import re
 import secrets
 import sqlite3
@@ -92,6 +93,12 @@ SCHEMA_VERSION = MIGRATIONS[-1][0]
 
 class StateError(RuntimeError):
     pass
+
+
+def spec_revision(spec: dict) -> str:
+    """Fingerprint the complete draft exactly as recorded in approval evidence."""
+    return hashlib.sha256(json.dumps(spec, sort_keys=True).encode()).hexdigest()
+
 
 def _token(nbytes: int) -> str:
     """A random id that is safe as a command-line argument: one in 64 url-safe tokens starts with "-", and a shell then
@@ -184,53 +191,86 @@ class Store:
         con.execute("INSERT INTO events(project_id,created_at,actor,kind,payload_json) VALUES(?,?,?,?,?)",
                     (pid, time.time(), actor, kind, json.dumps(redact_obj(payload), sort_keys=True)))
 
-    def create_project(self, pid: str, root: str, name: str, spec: dict) -> dict:
+    def create_project(self, pid: str, root: str, name: str, spec: dict, *,
+                       conversation: bool = False, pending: bool = False) -> dict:
         with self.tx() as con:
             con.execute("INSERT INTO projects(id,root,name,spec_json,created_at) VALUES(?,?,?,?,?)",
                         (pid, root, name, json.dumps(spec, sort_keys=True), time.time()))
             self.event(con, pid, "system", "PROJECT_CREATED", {"root": root})
+            if conversation:
+                self._chat_add(con, pid, "user", spec["idea"], task_id=f"{pid}:SPEC" if pending else None)
         return self.project(pid)
+
+    @staticmethod
+    def _last_spec_role(con: sqlite3.Connection, pid: str) -> str | None:
+        """The last SPEC turn is the creator's until a validated proposal supersedes it."""
+        row = con.execute("SELECT role FROM chat WHERE project_id=? AND task_id=? ORDER BY id DESC LIMIT 1",
+                          (pid, f"{pid}:SPEC")).fetchone()
+        return row["role"] if row else None
 
     def project(self, pid: str) -> dict:
         with self.tx() as con:
             row = con.execute("SELECT * FROM projects WHERE id=?", (pid,)).fetchone()
             if row is None:
                 raise StateError(f"Project not found: {pid}")
-            return {**dict(row), "spec": json.loads(row["spec_json"])}
+            role = self._last_spec_role(con, pid) if row["status"] in ("IDEA", "PLAN_READY") else None
+            return {**dict(row), "spec": json.loads(row["spec_json"]), "spec_pending": role == "user"}
 
     def projects(self) -> list[dict]:
         with self.tx() as con:
             return [dict(row) for row in con.execute("SELECT id,name,root,status,spec_state,created_at FROM projects ORDER BY created_at DESC")]
 
-    def replace_spec(self, pid: str, spec: dict, *, actor: str, reason: str) -> None:
-        """USER-ONLY: rewrite the spec. Any change invalidates a previous approval (spec_state -> DRAFT)."""
+    def replace_spec(self, pid: str, spec: dict, *, actor: str, reason: str,
+                     turn: tuple[str, str] | None = None, expected_spec: dict | None = None) -> None:
+        """Invalidate approval and commit the associated conversation turn in the same transaction."""
         with self.tx() as con:
-            row = con.execute("SELECT status FROM projects WHERE id=?", (pid,)).fetchone()
+            row = con.execute("SELECT status,spec_json FROM projects WHERE id=?", (pid,)).fetchone()
             if row is None:
                 raise StateError("Unknown project")
             if row["status"] not in ("IDEA", "PLAN_READY"):
                 raise StateError(f"The spec cannot change once source is generated (status {row['status']}); create a new project or add content as agent tasks")
+            # Generation holds the scaffold lease until the source is installed. DONE
+            # also covers the gap before content evidence and project status are written.
+            if con.execute("SELECT 1 FROM tasks WHERE id=? AND state IN ('LEASED','RUNNING','DONE')", (f"{pid}:SCAFFOLD",)).fetchone():
+                raise StateError("Source generation has started. The draft cannot change now.")
+            if actor == "user" and con.execute("SELECT 1 FROM tasks WHERE project_id=? AND state IN ('LEASED','RUNNING')", (pid,)).fetchone():
+                raise StateError("A task is running. Wait for it to finish before changing the idea.")
+            previous = json.loads(row["spec_json"])
+            if expected_spec is not None and expected_spec != previous:
+                raise StateError("The draft changed. Reopen it before continuing.")
+            if turn:
+                role, text = turn
+                tid = f"{pid}:SPEC"
+                if role == "user":
+                    con.execute("""UPDATE tasks SET state='READY',version=version+1,lease_owner=NULL,
+                                   lease_expiry=NULL,last_error=NULL WHERE id=? AND state IN
+                                   ('WAITING_USER','FAILED','BLOCKED','CANCELLED','DONE')""", (tid,))
+                    self.event(con, pid, "user", "ANSWER", {"text": text[:300], "answered": previous.get("questions", [])[:3]})
+                if not con.execute("SELECT 1 FROM chat WHERE project_id=? LIMIT 1", (pid,)).fetchone():
+                    # Projects created before conversational start only have an idea in their spec.
+                    self._chat_add(con, pid, "user", previous["idea"])
+                self._chat_add(con, pid, role, text, task_id=tid)
             con.execute("UPDATE projects SET spec_json=?, spec_state='DRAFT' WHERE id=?", (json.dumps(spec, sort_keys=True), pid))
             self.event(con, pid, actor, "SPEC_CHANGED", {"reason": reason[:200]})
 
-    def update_project(self, pid: str, *, status: str | None = None, spec_state: str | None = None) -> None:
+    def update_project(self, pid: str, *, status: str) -> None:
         with self.tx() as con:
-            if not con.execute("SELECT 1 FROM projects WHERE id=?", (pid,)).fetchone():
+            if not con.execute("UPDATE projects SET status=? WHERE id=?", (status, pid)).rowcount:
                 raise StateError("Unknown project")
-            if status is not None:
-                con.execute("UPDATE projects SET status=? WHERE id=?", (status, pid))
-                self.event(con, pid, "controller", "PROJECT_STATUS", {"status": status})
-            if spec_state is not None:
-                con.execute("UPDATE projects SET spec_state=? WHERE id=?", (spec_state, pid))
-                self.event(con, pid, "user", "SPEC_STATUS", {"status": spec_state})
+            self.event(con, pid, "controller", "PROJECT_STATUS", {"status": status})
 
-    def set_tasks(self, pid: str, tasks: list[dict], edges: list[tuple[str, str]], *, replace: bool = False) -> None:
+    def set_tasks(self, pid: str, tasks: list[dict], edges: list[tuple[str, str]], *,
+                  replace: bool = False, reviewed_spec: dict | None = None, require_original: bool = False) -> None:
         """Create the task graph. With replace=True (only before any source exists) the previous plan is
         dropped except runs/evidence history; a DONE SPEC task stays DONE so approval is not lost."""
         with self.tx() as con:
             existing = {r["id"]: dict(r) for r in con.execute("SELECT id,state FROM tasks WHERE project_id=?", (pid,))}
             if existing and not replace:
                 raise StateError("Tasks already planned; use replan before generation")
+            if existing.get(f"{pid}:SPEC", {}).get("state") in ("LEASED", "RUNNING"):
+                raise StateError("Wait for the interpreter to finish before changing the plan.")
+            if existing.get(f"{pid}:SCAFFOLD", {}).get("state") in ("LEASED", "RUNNING", "DONE"):
+                raise StateError("Source generation has started. The draft cannot change now.")
             if existing:
                 # Replace only planner-owned tasks; user/controller-added ones (ADD_*, ad-hoc add-task, REPAIR) and their edges survive.
                 planner_ids = {t["id"] for t in tasks} | {i for i in existing if re.search(r":(SPEC|SCAFFOLD|BUILD|GAME)$|:(CONTENT|MODEL):", i)}
@@ -247,6 +287,29 @@ class Store:
             for a, b in edges:
                 con.execute("INSERT INTO task_edges(predecessor,successor) VALUES(?,?)", (a, b))
             self.event(con, pid, "scrum-master", "TASK_GRAPH_REPLANNED" if existing else "TASK_GRAPH_CREATED", {"tasks": len(tasks), "edges": len(edges)})
+            con.execute("UPDATE projects SET status='PLAN_READY' WHERE id=?", (pid,))
+            self.event(con, pid, "controller", "PROJECT_STATUS", {"status": "PLAN_READY"})
+            if reviewed_spec is not None:
+                # A clarification from another window must either invalidate the entire
+                # approval or reopen the completed task after the transaction commits.
+                role = self._last_spec_role(con, pid)
+                if role == "user":
+                    raise StateError("Interpret the latest message before approving this draft.")
+                # A manual edit, even if reverted, ends legacy approval without a revision.
+                # Check the entire history inside the write transaction, not the recent activity feed.
+                if require_original and (role or con.execute(
+                        "SELECT 1 FROM events WHERE project_id=? AND kind IN ('SPEC_CHANGED','THEME_SET') LIMIT 1",
+                        (pid,)).fetchone()):
+                    raise StateError("The draft changed. Review it again before approving.")
+                row = con.execute("SELECT spec_state,spec_json FROM projects WHERE id=?", (pid,)).fetchone()
+                if row["spec_state"] != "DRAFT" or json.loads(row["spec_json"]) != reviewed_spec:
+                    raise StateError("The draft changed. Review it again before approving.")
+                con.execute("UPDATE projects SET spec_state='APPROVED' WHERE id=?", (pid,))
+                self.event(con, pid, "user", "SPEC_STATUS", {"status": "APPROVED"})
+                evidence = [{"kind": "SPEC_REVIEW", "value": spec_revision(reviewed_spec)}]
+                con.execute("UPDATE tasks SET state='DONE',version=version+1,evidence_json=? WHERE id=?",
+                            (json.dumps(evidence), f"{pid}:SPEC"))
+                self.event(con, pid, "user", "TASK_COMPLETED", {"task": f"{pid}:SPEC", "evidence": evidence})
 
     def tasks(self, pid: str) -> list[dict]:
         with self.tx() as con:
@@ -269,11 +332,26 @@ class Store:
                 AND NOT EXISTS (SELECT 1 FROM task_edges e JOIN tasks p ON p.id=e.predecessor
                                 WHERE e.successor=tasks.id AND p.state!='DONE')""", (pid,))
 
-    def claim(self, task_id: str, worker: str, *, ttl: int = 300) -> dict | None:
+    def claim(self, task_id: str, worker: str, *, ttl: int = 300, approved_spec: dict | None = None) -> dict | None:
         if not (1 <= ttl <= 3600):
             raise StateError("Invalid lease TTL")
         with self.tx() as con:
             row = con.execute("SELECT * FROM tasks WHERE id=?", (task_id,)).fetchone()
+            if row:
+                lock = con.execute("SELECT value_json FROM project_settings WHERE project_id=? AND key='execution_lock'",
+                                   (row["project_id"],)).fetchone()
+                if lock:
+                    operation = json.loads(lock[0])
+                    owner = (operation.get("owner") == os.getpid() and not operation.get("uncertain"))
+                    allowed = {"build": ("build", f"{row['project_id']}:BUILD"),
+                               "observation": ("user", f"{row['project_id']}:GAME")}
+                    if not owner or allowed.get(operation.get("operation")) != (worker, task_id):
+                        return None
+            if row and approved_spec is not None:
+                project = con.execute("SELECT * FROM projects WHERE id=?", (row["project_id"],)).fetchone()
+                if (project["spec_state"] != "APPROVED" or project["status"] != "PLAN_READY"
+                        or json.loads(project["spec_json"]) != approved_spec):
+                    raise StateError("Spec approval required before generation. The draft changed.")
             if row is None or (row["state"] != "READY" and not (
                     row["state"] in ("LEASED", "RUNNING") and (row["lease_expiry"] or 0) < time.time())):
                 return None
@@ -282,11 +360,16 @@ class Store:
             self.event(con, row["project_id"], worker, "TASK_LEASED", {"task": task_id})
             return dict(con.execute("SELECT * FROM tasks WHERE id=?", (task_id,)).fetchone())
 
+    @staticmethod
+    def _chat_add(con: sqlite3.Connection, pid: str, role: str, text: str, *,
+                  meta: dict | None = None, task_id: str | None = None) -> int:
+        cur = con.execute("INSERT INTO chat(project_id, role, text, meta_json, task_id, created_at) VALUES(?,?,?,?,?,?)",
+                          (pid, role, text, json.dumps(meta or {}), task_id, time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())))
+        return int(cur.lastrowid)
+
     def chat_add(self, pid: str, role: str, text: str, *, meta: dict | None = None, task_id: str | None = None) -> int:
         with self.tx() as con:
-            cur = con.execute("INSERT INTO chat(project_id, role, text, meta_json, task_id, created_at) VALUES(?,?,?,?,?,?)",
-                              (pid, role, text, json.dumps(meta or {}), task_id, time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())))
-            return int(cur.lastrowid)
+            return self._chat_add(con, pid, role, text, meta=meta, task_id=task_id)
 
     def chat_messages(self, pid: str, limit: int = 200) -> list[dict]:
         with self.tx() as con:
@@ -300,6 +383,8 @@ class Store:
 
     def set_setting(self, pid: str, key: str, value, *, actor: str = "user") -> None:
         """USER-ONLY (the UI and CLI are the user; MCP never calls this)."""
+        if key == "execution_lock":
+            raise StateError("Execution locks are managed by the controller.")
         with self.tx() as con:
             if con.execute("SELECT 1 FROM projects WHERE id=?", (pid,)).fetchone() is None:
                 raise StateError(f"Project not found: {pid}")
@@ -349,6 +434,8 @@ class Store:
         with self.tx() as con:
             if con.execute("SELECT 1 FROM projects WHERE id=?", (pid,)).fetchone() is None:
                 raise StateError(f"Project not found: {pid}")
+            if con.execute("SELECT 1 FROM project_settings WHERE project_id=? AND key='execution_lock'", (pid,)).fetchone():
+                raise StateError("Execution in progress or awaiting recovery.")
             counts = {}
             # every table that references the project or its tasks (schema v1-v4); children first
             counts["project_settings"] = con.execute("DELETE FROM project_settings WHERE project_id=?", (pid,)).rowcount
@@ -476,6 +563,14 @@ class Store:
             raise StateError("Approval must expire within 1 minute to 24 hours")
         approval = _token(18)
         with self.tx() as con:
+            if kind == "prepare_minecraft_assets":
+                current = con.execute("SELECT id,kind,description,state FROM approvals WHERE project_id=? AND kind=? "
+                                      "AND digest=? AND expires_at>? AND state IN ('PENDING','GRANTED')",
+                                      (pid, kind, self.digest(kind, args), time.time())).fetchone()
+                if current:
+                    if current["state"] == "GRANTED":
+                        raise StateError("Already approved. Refresh the project before preparing game files.")
+                    return dict(current)
             con.execute("INSERT INTO approvals(id,project_id,kind,digest,description,created_at,expires_at) VALUES(?,?,?,?,?,?,?)",
                         (approval, pid, kind, self.digest(kind, args), description, time.time(), time.time() + ttl))
             self.event(con, pid, "controller", "APPROVAL_REQUESTED", {"id": approval, "kind": kind, "description": description})
@@ -485,13 +580,21 @@ class Store:
         with self.tx() as con:
             return [dict(x) for x in con.execute("SELECT * FROM approvals WHERE project_id=? ORDER BY created_at DESC", (pid,))]
 
-    def decide_approval(self, approval: str, granted: bool) -> None:
+    def decide_approval(self, approval: str, granted: bool, *, eula: bool = False, network: bool = False) -> None:
         with self.tx() as con:
             row = con.execute("SELECT * FROM approvals WHERE id=?", (approval,)).fetchone()
             if not row or row["state"] != "PENDING" or row["expires_at"] <= time.time():
                 raise StateError("Approval not pending or expired")
+            server = row["kind"] in ("run_gametests", "run_dedicated_server_smoke")
+            assets = row["kind"] == "prepare_minecraft_assets"
+            if granted and assets and network is not True:
+                raise StateError("Review and authorize online game file preparation in this project.")
+            if granted and server and eula is not True:
+                raise StateError("Explicitly accept the Minecraft EULA for this one isolated server run.")
             con.execute("UPDATE approvals SET state=? WHERE id=?", ("GRANTED" if granted else "DENIED", approval))
-            self.event(con, row["project_id"], "user", "APPROVAL_DECIDED", {"id": approval, "granted": granted})
+            self.event(con, row["project_id"], "user", "APPROVAL_DECIDED",
+                       {"id": approval, "granted": granted, "eula": bool(server and granted and eula),
+                        "network": bool(assets and granted and network)})
 
     def consume_approval(self, approval: str, pid: str, kind: str, args: dict) -> bool:
         with self.tx() as con:
@@ -499,6 +602,19 @@ class Store:
                 AND digest=? AND state='GRANTED' AND expires_at>?""",
                 (time.time(), approval, pid, kind, self.digest(kind, args), time.time()))
             if cur.rowcount:
+                if kind in ("prepare_minecraft_assets", "run_minecraft_client"):
+                    # A completed preparation must never inherit a pre-existing client grant.
+                    con.execute("UPDATE approvals SET state='DENIED' WHERE project_id=? "
+                                "AND kind IN ('prepare_minecraft_assets','run_minecraft_client') "
+                                "AND state IN ('PENDING','GRANTED')", (pid,))
+                if kind == "execute_gradle_build":
+                    # A second tab or Activity may have reviewed the same inputs. Once
+                    # an attempt starts, retrying (including after a crash) needs a new review.
+                    retired = con.execute("UPDATE approvals SET state='DENIED' WHERE project_id=? AND kind=? "
+                                          "AND state IN ('PENDING','GRANTED')", (pid, kind))
+                    if retired.rowcount:
+                        self.event(con, pid, "controller", "BUILD_REVIEWS_SUPERSEDED",
+                                   {"attempt": approval, "count": retired.rowcount})
                 self.event(con, pid, "controller", "APPROVAL_CONSUMED", {"id": approval, "kind": kind})
             return bool(cur.rowcount)
 

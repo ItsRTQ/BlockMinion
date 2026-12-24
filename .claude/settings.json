@@ -1,37 +1,6 @@
 {
   "permissions": {
-    "allow": [
-      "Bash(craftctl doctor*)",
-      "Bash(craftctl status*)",
-      "Bash(craftctl projects*)",
-      "Bash(craftctl validate*)",
-      "Bash(craftctl logs*)",
-      "Bash(craftctl diagnose*)",
-      "Bash(craftctl footprint*)",
-      "Bash(craftctl kb-search*)",
-      "Bash(craftctl capabilities*)",
-      "Bash(craftctl next*)",
-      "Bash(craftctl handoff*)",
-      "Bash(python -m unittest*)",
-      "Bash(git status*)",
-      "Bash(git diff*)",
-      "Bash(git log*)",
-      "PowerShell(craftctl doctor*)",
-      "PowerShell(craftctl status*)",
-      "PowerShell(craftctl projects*)",
-      "PowerShell(craftctl validate*)",
-      "PowerShell(craftctl logs*)",
-      "PowerShell(craftctl diagnose*)",
-      "PowerShell(craftctl footprint*)",
-      "PowerShell(craftctl kb-search*)",
-      "PowerShell(craftctl capabilities*)",
-      "PowerShell(craftctl next*)",
-      "PowerShell(craftctl handoff*)",
-      "PowerShell(python -m unittest*)",
-      "PowerShell(git status*)",
-      "PowerShell(git diff*)",
-      "PowerShell(git log*)"
-    ],
+    "allow": [],
     "deny": [
       "Bash(craftctl approve-spec*)",
       "Bash(craftctl request-build*)",
@@ -156,7 +125,15 @@
       "Bash(craftctl import-model*)",
       "PowerShell(craftctl import-model*)",
       "Bash(craftctl set-body-plan*)",
-      "PowerShell(craftctl set-body-plan*)"
+      "PowerShell(craftctl set-body-plan*)",
+      "Bash(craftctl request-client*)",
+      "Bash(craftctl reconcile-execution*)",
+      "PowerShell(craftctl request-client*)",
+      "PowerShell(craftctl reconcile-execution*)",
+      "Bash",
+      "PowerShell",
+      "Agent",
+      "Task"
     ]
   },
   "hooks": {

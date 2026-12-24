@@ -1,5 +1,19 @@
 # v2 backlog
 
+## Conversational start follow-ups
+
+- The creator confirmed successful asset preparation on a previously built mod. Offline startup then stopped before loading the mod because two Fabric launch libraries were missing. Retest the expanded preparation, separate offline launch and first render. Confirm the edited skin, mechanical details and animations in Minecraft. Local simulations cannot verify live repository access, gameplay or appearance.
+
+- Retest the compact Settings return path, one-step Send, pending attachments and a skin recolor from an existing project with real accounts. Semantic selection of exposed skin, shading and shared UVs needs visual review. Unsupported mixed plans and stages requiring code still need an explicitly chosen capable provider.
+
+- Advanced options displays the active Minecraft and loader versions. Selecting a different profile remains deferred.
+
+- Retest the shared chat view on existing projects. Version history with independently editable copies remains future work. Package downloads the current JAR. Installation guides, dependency bundles and a clean installation rehearsal remain open.
+- Continue the [role review](CONVERSATION_ROLES.md) with scope choices, editable summaries and sample checkpoints. Keep each [execution approval](EXECUTION_APPROVALS.md) separate from the agent budget. Gemini and Antigravity support restricted planning and manual controller-mediated 3D design. General coding, coupled player animation and direct file attachments remain outside these adapters. Verify live design quality, provider flag support and authentication separately.
+- Exercise the [update contract](UPDATE_COMPATIBILITY.md) with real isolated saves and multiplayer rollback. The compatibility check now requires a trusted rehearsal for the selected pair. It cannot produce that evidence itself.
+
+## Other deferred work
+
 Ideas that do not advance a v1 criterion (`docs/V1_DEFINITION.md`). Nothing here is built before `v1.0.0`.
 
 - R7 World Builder: biomes, features, structures, dimensions, seed testing.

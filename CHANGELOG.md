@@ -2,6 +2,31 @@
 
 ## Unreleased
 
+- **Recover missing game files and Fabric launch libraries.** If an offline launch fails because game assets or required Fabric libraries are missing, **Prepare game files** offers a new one-use download review. It also recognizes this failure on reopening a project. Preparation keeps the current build and leaves the game closed. **Test** asks separately before opening Minecraft.
+
+- **Rebuild after editing a previously built project.** An ordinary `.gradle` cache directory no longer counts as a new Gradle script. The project header shows the planning mascot before a build. If a real discrepancy blocks execution, **Review changes** explains the issue and lets you check again without granting permission.
+
+- **Build and test from chat.** The project header offers **Build** on first use and **Rebuild** after an accepted change, including a texture edit. Review the project and tools, then choose **Approve and build** for one attempt. The building mascot follows the running build and stays still with reduced motion. You can review a failure and retry from the same page. **Test** asks separately before opening the game.
+
+- **Recolor an existing mob without creating animations.** Texture-only designers preserve the existing clip set, including custom names and an empty animation collection. New mob designs still require their gameplay clips.
+
+- **Send a message in one step.** The composer names the provider and warns about possible charges. Send requests one reply. Starting a chat and saving a draft stay local. File attachments are available for generated projects with Claude Code. Text-only providers can continue without sending pending files.
+- **Return from Settings.** The compact header control keeps the conversation in view. Back takes you to the originating project and tab, with your draft intact.
+- **Launch an eligible design plan.** Gemini CLI and Antigravity CLI can prepare supported designer steps from chat. Review each request before starting it. For a skin recolor, the controller checks the model and protects geometry, bone names, UVs and animations. Inspect the preview to confirm the intended colors and regions.
+
+- **3D design with Gemini CLI and Antigravity CLI.** Review the assigned model and confirm up to four text calls. BlockMinion uses its local Blockbench MCP to validate, render and export the designer's work. Check the result under More → Features → Mobs. Claude Code keeps its own designer and programming tools. Build and game permissions remain separate.
+
+- **Return to your mod in chat.** Drafts and generated projects share a project view with progress, next actions, recovery and access to the existing tools. Ask for ideas explicitly before approving a plan. Saving the conversation stays local.
+- **Test and Package.** The selected version needs a current controller build. Review one isolated launch or download the verified JAR. A download makes no claim about gameplay or existing worlds.
+- **Execution permissions.** Each build, including a retry, needs a fresh decision on the reviewed inputs. Autopilot stops at permission gates. Server runs require separate EULA acknowledgement. Gemini and Antigravity keep their settings and can plan using restricted text-only sessions.
+- World update compatibility requires evidence of migration and restoration for the exact version pair. This release adds the evidence check only.
+- Shorter temporary folder names keep long mod names from unnecessarily consuming the Windows path limit during generation. Project IDs and final locations stay the same.
+
+- **Start a mod in chat (UI-01).** Name the mod and describe your idea. The home screen previews a unique, read-only Mod ID as you type. BlockMinion chooses the Java package automatically and lets you override it in Advanced options. Reopen the project from the sidebar to continue the same conversation and see its version. Saving text never starts a provider or generates mod source.
+- Advanced options shows the active Minecraft version and mod loader version above the optional Java package.
+- **Choose English or Español.** The first visit starts in English. Choose a language on the home screen, in the projects panel or in settings. The choice follows you in this browser on the same local address. Switching languages preserves pending text and keeps messages in their original language.
+- Autopilot budget dialogs accept a comma or a point as the decimal separator. Invalid amounts and values outside 0.50–50 USD stop the request before approval.
+- Documented the [update and recovery contract](docs/UPDATE_COMPATIBILITY.md) with synthetic player comparisons, [conversation roles](docs/CONVERSATION_ROLES.md) and [execution approval gaps](docs/EXECUTION_APPROVALS.md). These design reviews do not change permissions or establish game compatibility.
 - Pushes to `dev` run two Ubuntu Python checks. Full CI runs manually on the `dev` release candidate before promotion to `prod`. Feature pushes and pull requests no longer trigger CI.
 
 ## v0.16.0-prealpha — 2026-12-15

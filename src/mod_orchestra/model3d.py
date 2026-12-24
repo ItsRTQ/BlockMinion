@@ -385,7 +385,7 @@ barrel points sideways, the grip floats, or it is upside down, fix the model or 
 Read the icon (`<icon>`) and keep its design, palette and proportions: this is the same object, now with depth.
 First-person parts (optional): bones whose name starts with `fp_` (arms, hands holding it) are drawn only in first person,
 where the vanilla arm is not; use them when the user asks for hands in actions.
-Texture: paint `models/items3d/<id>.png` with a stdlib script (zlib/struct, no PIL) at the model's texture size and set it
+Texture: use `models/items3d/<id>.png` at the model's texture size. Report BLOCKED if unavailable. Set it
 with `bbmodel_geckolib_set_texture`.
 Animation, all optional (`bbmodel_geckolib_upsert_animation`): a looping `animation.<id>.idle` only for something that moves
 by itself at rest (most held objects do not). Actions: when the user's notes ask the object to animate when something happens
@@ -709,7 +709,7 @@ def install_item3d(store: Store, pid: str, task_id: str, ident: str, *, run_id: 
         brief = [f"The item {ident} now has a 3D model (installed under assets/{pid}/geo|animations|textures/item/model3d/). These project files were",
                  "not what the controller last recorded, so it did not touch them. Make exactly these edits and nothing else:"]
         brief += [f"- {x}" for x in wired["coder"]]
-        brief += ["Run ./gradlew build (or gradlew.bat build) and report BUILD_PASS only if it exits 0."]
+        brief += ["Report only static checks. Leave the build to the controller after user review."]
         store.add_task(pid, wire_task, "coder", f"Wire the 3D model of {ident}")
         with store.tx() as con:
             con.execute("INSERT OR REPLACE INTO task_instructions(task_id, text) VALUES(?,?)", (wire_task, "\n".join(brief)))
@@ -785,7 +785,7 @@ def actions_brief(package: str, ident: str, actions: list[str], idle: bool, when
     for x in extra or []:
         lines.append(f"   Also: {x}")
     lines += ["3. Do not touch the model files or assets/<mod>/model3d/index.json: a GeoItem draws itself, and the 3D index skips it.",
-              "Change nothing else. Run ./gradlew build (or gradlew.bat build) and report BUILD_PASS only if it exits 0."]
+              "Change nothing else. Report only static checks. Leave the build to the controller after user review."]
     return lines
 
 
@@ -826,7 +826,7 @@ with `bbmodel_geckolib_create` (model identifier `<id>`), or keep editing it if 
 Orientation: the projectile flies toward +X. Put its front (the leading end) on +X and centre it on the origin; the game turns
 it to follow its flight, nose first. Keep it within -32..32 on every axis (a projectile is small: compare with the sprite).
 Read the sprite it replaces (`<sprite>`) and keep its colours and character: this is the same thing, now with depth.
-Texture: paint `models/projectiles3d/<id>.png` with a stdlib script (zlib/struct, no PIL) at the model's texture size and set it
+Texture: use `models/projectiles3d/<id>.png` at the model's texture size. Report BLOCKED if unavailable. Set it
 with `bbmodel_geckolib_set_texture`. A looping `animation.<id>.idle` is optional, if it should move in flight; without one export
 an empty animation file.
 Deliverables in `models/projectiles3d/`: `<id>.bbmodel`, `<id>.geo.json`, `<id>.animation.json`, `<id>.png`, and at least one render
@@ -944,7 +944,7 @@ def install_proj3d(store: Store, pid: str, task_id: str, ident: str, *, run_id: 
              "its motion every tick (Projectile.updateRotation(), or setting yRot/xRot from the velocity). Keep its item and sprite: they are still its icon.",
              "Change nothing else."]
     brief += [f"- also: {x}" for x in coder]
-    brief += ["Run ./gradlew build (or gradlew.bat build) and report BUILD_PASS only if it exits 0."]
+    brief += ["Report only static checks. Leave the build to the controller after user review."]
     store.add_task(pid, wire_task, "coder", f"Fly the 3D model of {ident}")
     with store.tx() as con:
         con.execute("INSERT OR REPLACE INTO task_instructions(task_id, text) VALUES(?,?)", (wire_task, "\n".join(brief)))

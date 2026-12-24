@@ -15,8 +15,8 @@ from mod_orchestra.validation import InputError
 
 
 def handoff(task, **extra):
-    h = {"task": task, "status": "DONE", "scope": "s", "changed_files": [], "checks_run": [{"command": "./gradlew build", "exit_code": 0}],
-         "evidence": {"level": "BUILD_PASS", "pointer": "jar"}, "risks": [], "unknowns": [], "needs_user": [], "next_agent": "none"} | extra
+    h = {"task": task, "status": "DONE", "scope": "s", "changed_files": [], "checks_run": [],
+         "evidence": {"level": "STATIC", "pointer": "source review"}, "risks": [], "unknowns": [], "needs_user": [], "next_agent": "none"} | extra
     return "```handoff\n" + json.dumps(h) + "\n```"
 
 

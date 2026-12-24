@@ -1,15 +1,26 @@
 """Explicit user-authorized, bounded Gradle build runner. Not an OS sandbox."""
 from __future__ import annotations
+import hashlib
+import json
 import os
+import re
 import shutil
+import time
+from contextlib import contextmanager
 from pathlib import Path
-from .fabric import validate_generated, workspace_generation_info
-from .broker import run_logged
+from .fabric import DEFAULT_MOD_VERSION, current_hashes, mod_version, validate_generated, workspace_generation_info
+from .broker import controlled_env, run_logged
+from .config import PROFILE, WRAPPER_FILES
+from .evidence import inspect_outputs, manifest_digest, record_evidence, release_jar, sha256_file
+from .execution import UnsafePath, execution, files_under, needs_recovery, reconcile_execution, safe_path
 from .redact import redact
-from .state import Store, StateError
+from .state import Store, StateError, spec_revision
 
 
 BUILDABLE_STATUSES = ("SOURCE_GENERATED_UNVERIFIED", "BUILD_PASSED_GAME_UNTESTED", "BUILD_FAILED", "GAME_VERIFIED")
+OPERATIONS = {"build": "execute_gradle_build", "runClient": "run_minecraft_client",
+              "runServer": "run_dedicated_server_smoke", "runGametest": "run_gametests"}
+BUILD_FLAGS = ["--no-daemon", "--console=plain", "--no-configuration-cache", "--rerun-tasks", "build"]
 
 
 def _require_current_generator(root: Path) -> None:
@@ -22,77 +33,590 @@ def _require_current_generator(root: Path) -> None:
 
 
 def _gradle_launcher(root: Path) -> Path | None:
-    """Project wrapper first, then an installed Gradle; None if neither exists."""
+    """Only the reviewed wrapper. An installed Gradle has a different trust boundary."""
     wrapper = (root / "gradlew.bat") if os.name == "nt" else (root / "gradlew")
-    if wrapper.is_file():
-        return wrapper
-    found = shutil.which("gradle")
-    return Path(found) if found else None
+    return wrapper if wrapper.is_file() else None
 
 
 def log_path(root: Path) -> Path:
     return root / ".mod-orchestra" / "logs" / "latest-build.log"
 
 
-def request_build(store: Store, pid: str) -> dict:
+class Blocked(StateError):
+    def __init__(self, reason: str, message: str, *, issues: list[dict] | None = None):
+        self.reason = reason
+        self.issues = issues or []
+        super().__init__(message)
+
+
+def _issue(kind: str, path: str | None = None) -> dict:
+    # Only display short relative labels. No exception text, file contents or absolute paths.
+    if path and (not re.fullmatch(r"[\w./ ()+-]{1,256}", path)
+                 or path.startswith("/") or ".." in path.split("/") or redact(path) != path):
+        path = None
+    return {"kind": kind, "path": path}
+
+
+def _check_inputs(root: Path, files: dict) -> None:
+    """Distinguish tracked changes, unexpected build inputs and Gradle's local cache."""
+    problems = validate_generated(root)["issues"]
+    for directory in ("src", "gradle", "buildSrc", "build-logic"):
+        for path in files_under(root, directory):
+            relative = path.relative_to(root).as_posix()
+            if relative not in files:
+                problems.append({"kind": "UNEXPECTED", "path": relative})
+    for path in root.iterdir():
+        if not path.name.lower().endswith((".gradle", ".gradle.kts", ".properties")):
+            continue
+        # The wrapper creates this directory on its first run. Never exempt a
+        # file, link, junction, similarly named directory or Gradle init file.
+        if path.name == ".gradle" and safe_path(root, path.name).is_dir():
+            continue
+        if path.name not in files:
+            safe_path(root, path.name)
+            problems.append({"kind": "GRADLE", "path": path.name})
+    if problems:
+        issues = []
+        for problem in problems[:20]:
+            relative = problem["path"]
+            gradle = (relative in WRAPPER_FILES or relative.startswith(("gradle/", "buildSrc/", "build-logic/"))
+                      or relative.lower().endswith((".gradle", ".gradle.kts", ".properties")))
+            issues.append(_issue("GRADLE" if gradle else problem["kind"], relative))
+        if len(problems) > len(issues):
+            issues.append(_issue("MORE"))
+        detail = ", ".join(item["path"] or item["kind"] for item in issues[:5])
+        raise Blocked("STALE", "Project files changed since generation: " + detail, issues=issues)
+
+
+def _check_build_paths(root: Path) -> None:
+    """Check write destinations before review and again before spending a grant.
+
+    Never walk the entire dependency cache on project refresh. Check its immediate
+    boundaries and the main output roots, including the project's isolated home.
+    """
+    for relative in (".gradle", ".gradle/blockminion-home", ".gradle/blockminion-home/caches",
+                     ".gradle/blockminion-home/wrapper", "build", "build/libs", "build/classes",
+                     "build/classes/java", "build/classes/java/main", "build/resources", "build/resources/main",
+                     ".mod-orchestra/logs"):
+        directory = safe_path(root, relative)
+        if not directory.exists():
+            continue
+        if not directory.is_dir():
+            raise UnsafePath("Expected a directory for build outputs or cache.", relative)
+        for entry in directory.iterdir():
+            safe_path(root, entry.relative_to(root))
+    # Check the project's own output trees even if a stale release would
+    # short-circuit artifact verification. No dependency cache is traversed.
+    for relative in ("build/classes", "build/resources"):
+        for _ in files_under(root, relative):
+            pass  # files_under validates descendants without reading their contents
+
+
+def _retry_ticket(store: Store, pid: str, tasks: list[dict]) -> str | None:
+    """Only a debugger suggestion automatically opened by a failed build can be retired by a retry."""
+    untouched = {t["id"] for t in tasks if t["role"] == "debugger" and t["state"] == "READY"
+                 and t["attempt"] == t["version"] == 0 and t["id"].startswith(pid + ":REPAIR:")}
+    if untouched:
+        opened = store.events_of(pid, "REPAIR_OPENED")
+        if opened and opened[-1]["actor"] == "controller":
+            payload = opened[-1]["payload"]
+            if payload.get("source") == "controller-build" and payload.get("task") in untouched:
+                return payload["task"]
+    return None
+
+
+def _source(store: Store, pid: str, *, held=False) -> dict:
+    """Read only the controller workspace, including files a worker omitted from its handoff."""
+    from .workflow import PROJECTS
     proj = store.project(pid)
     if proj["status"] not in BUILDABLE_STATUSES:
-        raise StateError(f"Nothing to build in status {proj['status']}; generate source first")
+        raise Blocked("NO_SOURCE", f"Nothing to build in status {proj['status']}; generate source first")
+    if not held and store.get_setting(pid, "execution_lock"):
+        raise Blocked("BUSY", "A project operation is running or awaiting recovery.")
+    tasks = store.tasks(pid)
+    if any(t["state"] in ("LEASED", "RUNNING", "VERIFYING") for t in tasks):
+        raise Blocked("BUSY", "Wait for the active project task to finish.")
     root = Path(proj["root"])
+    if (root != PROJECTS.resolve() / pid or root.name != pid or proj["spec"]["mod_id"] != pid
+            or any(p.casefold() in (".minecraft", "saves") for p in root.parts)):
+        raise Blocked("UNSAFE", "The workspace is outside the managed project directory.")
+    manifest = safe_path(root, ".mod-orchestra/generation-manifest.json")
+    if not manifest.is_file():
+        raise Blocked("NO_SOURCE", "No generated manifest.")
     _require_current_generator(root)
-    checked = validate_generated(root)
-    if checked["status"] != "PASS":
-        raise StateError("Generated files changed since generation; investigate before requesting a build: "
-                         + "; ".join(checked["problems"][:5]))
-    # We approve a concrete workspace build, not a generic command execution.
-    args = {"root": str(root), "task": "build", "version": proj["spec"]["profile"]}
-    return store.request_approval(pid, "execute_gradle_build", args,
-        "Run Gradle build scripts and resolve dependencies for " + redact(str(root)) + " (Gradle is executable project code; not sandboxed)")
+    data = json.loads(manifest.read_text(encoding="utf8"))
+    if proj["spec"]["profile"] != PROFILE["id"] or data["profile"] != PROFILE["id"]:
+        raise Blocked("UNSAFE", "Unsupported Minecraft profile.")
+    files = current_hashes(data)
+    for relative in files:
+        safe_path(root, relative)
+    _check_inputs(root, files)
+    wrapper = [_issue("GRADLE", k) for k, v in WRAPPER_FILES.items() if files.get(k) != v]
+    if wrapper:
+        raise Blocked("UNSAFE", "The Gradle wrapper does not match the shipped checksums.", issues=wrapper)
+    scripts = ["build.gradle", "settings.gradle", "gradle.properties", "gradle/wrapper/gradle-wrapper.properties"]
+    modified = [_issue("GRADLE", k) for k in scripts if k not in files or k not in data["files"]
+                or (k != "gradle.properties" and files[k] != data["files"][k])]
+    if modified:
+        raise Blocked("UNSAFE", "Modified Gradle scripts or wrapper settings require a separate review and isolation.",
+                      issues=modified)
+    version = mod_version(proj)
+    if not version or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9.+_-]{0,79}", version):
+        raise Blocked("MISSING", "The project has no valid mod version.")
+    if files["gradle.properties"] != data["files"]["gradle.properties"]:
+        # A mod version bump does not authorize different JVM flags, plugins or paths.
+        text = (root / "gradle.properties").read_text(encoding="utf8")
+        original = re.sub(r"(?m)^version=.*$", "version=" + DEFAULT_MOD_VERSION, text)
+        if hashlib.sha256(original.encode()).hexdigest() != data["files"]["gradle.properties"]:
+            raise Blocked("UNSAFE", "Only the mod version may change in gradle.properties.",
+                          issues=[_issue("GRADLE", "gradle.properties")])
+    _check_build_paths(root)
+    changes = {t["id"]: (t["state"], t["version"]) for t in tasks
+               if t["role"] in ("coder", "designer", "debugger", "world-builder")}
+    # Bind the approval to the exact board a successful retry would leave. A failed
+    # retry leaves the suggestion open. A claimed or requeued task changes the digest.
+    ticket = _retry_ticket(store, pid, tasks)
+    if ticket:
+        changes[ticket] = ("CANCELLED", 1)
+    initial = {e["payload"]["task"] for e in store.events_of(pid, "SPRITES_REQUESTED") if e["payload"].get("initial")}
+    # Only the scaffold's untouched first design can be represented by a placeholder.
+    # Added mobs depend on a coder task. A requeued MODEL can be a requested edit.
+    with store.tx() as con:
+        initial.update(row[0] for row in con.execute(
+            "SELECT successor FROM task_edges WHERE predecessor=? AND successor LIKE ?",
+            (f"{pid}:SCAFFOLD", f"{pid}:MODEL:%")))
+    initial.difference_update(t["id"] for t in tasks if t["attempt"])
+    initial.difference_update(e["payload"].get("task") for e in store.events_of(pid, "MODEL_EDIT_REQUESTED"))
+    pending = [tid for tid, (state, _) in changes.items() if state not in ("CANCELLED", "DONE")
+               and not (state in ("READY", "BACKLOG") and tid in initial)]
+    return {"project": pid, "created": proj["created_at"], "root": str(root), "profile": PROFILE.copy(),
+            "version": version, "manifest": manifest_digest(root), "spec": spec_revision(proj["spec"]),
+            "changes": changes, "pending": sorted(pending), "scripts": {k: files[k] for k in scripts},
+            "revisions": len(data.get("revisions", []))}
+
+
+def gradle_env(root: Path) -> dict:
+    env = controlled_env()
+    # Do not inherit executable Gradle options, user init scripts or arbitrary Java agents.
+    env.pop("GRADLE_OPTS", None)
+    env["JAVA_TOOL_OPTIONS"] = "-Dfile.encoding=UTF-8"
+    home = ".gradle/blockminion-home"
+    env["GRADLE_USER_HOME"] = str(safe_path(root, home))
+    for directory in (".gradle", home):
+        path = safe_path(root, directory)
+        if path.exists() and not path.is_dir():
+            raise Blocked("UNSAFE", "Expected a Gradle cache directory.", issues=[_issue("GRADLE", directory)])
+        for candidate in ("init.gradle", "init.gradle.kts", "init.d", "gradle.properties"):
+            relative = f"{directory}/{candidate}"
+            if os.path.lexists(safe_path(root, relative)):
+                raise Blocked("UNSAFE", "External Gradle initialization requires separate review.",
+                              issues=[_issue("GRADLE", relative)])
+    return env
+
+
+def toolchain(root: Path) -> dict:
+    launcher = _gradle_launcher(root)
+    if launcher is None:
+        raise StateError("No Gradle wrapper or installed Gradle. The approval was not consumed.")
+    env = gradle_env(root)
+    home = env.get("JAVA_HOME")
+    java = str(Path(home) / "bin" / ("java.exe" if os.name == "nt" else "java")) if home else shutil.which("java")
+    java = Path(java).resolve() if java and Path(java).is_file() else None
+    return {"launcher": str(launcher), "launcher_hash": sha256_file(launcher), "java": str(java) if java else "not found",
+            "java_hash": sha256_file(java) if java else None, "environment": Store.digest("environment", env)}
+
+
+def _build_args(source: dict) -> dict:
+    return {"source": source, "toolchain": toolchain(Path(source["root"])), "args": BUILD_FLAGS}
+
+
+def _last_attempt(store: Store, pid: str) -> dict | None:
+    return max((a for a in store.approvals(pid) if a["kind"] == OPERATIONS["build"] and a["state"] == "CONSUMED"),
+               key=lambda a: a["used_at"] or 0, default=None)
+
+
+def _build_revision(args: dict, last: dict | None) -> str:
+    return Store.digest("review-build", {"inputs": args, "previous": last and last["id"]})
+
+
+def _build_review(args: dict) -> dict:
+    """Display the same reviewed paths and dependencies in both permission views."""
+    source = args["source"]
+    profile = source["profile"]
+    properties = safe_path(Path(source["root"]), "gradle.properties").read_bytes()
+    if hashlib.sha256(properties).hexdigest() != source["scripts"]["gradle.properties"]:
+        raise Blocked("STALE", "Project properties changed during review.", issues=[_issue("GRADLE", "gradle.properties")])
+    gecko = re.search(r"(?m)^geckolib_version=([A-Za-z0-9.+_-]{1,80})\r?$", properties.decode("utf8"))
+    return {"root": redact(source["root"]), "java": redact(args["toolchain"]["java"]),
+            "gradle": profile["gradle"], "jdk": profile["gradle_jdk_major"], "minecraft": profile["minecraft"],
+            "loader": profile["fabric_loader"], "loom": profile["loom"], "api": profile["fabric_api"],
+            "geckolib": gecko[1] if gecko else None, "revisions": source["revisions"]}
+
+
+def request_build(store: Store, pid: str, *, revision: str | None = None) -> dict:
+    source = _source(store, pid)
+    args = _build_args(source)
+    if revision is not None:
+        if source["pending"] or not args["toolchain"]["java_hash"] or revision != _build_revision(args, _last_attempt(store, pid)):
+            raise StateError("The selected build changed or is unavailable. Review the project again.")
+        # Reopening the same review (e.g. in a second tab) must not queue two builds.
+        digest = Store.digest(OPERATIONS["build"], args)
+        for approval in store.approvals(pid):
+            if (approval["kind"] == OPERATIONS["build"] and approval["digest"] == digest
+                    and approval["expires_at"] > time.time()):
+                if approval["state"] == "GRANTED":
+                    raise StateError("Already approved. Refresh the project to run the build.")
+                if approval["state"] == "PENDING":
+                    return {key: approval[key] for key in ("id", "kind", "description")}
+    details = _build_review(args)
+    dependencies = f" GeckoLib {details['geckolib']}." if details["geckolib"] else ""
+    review = (f"Review {pid} {source['version']} at {details['root']}.\nManifest SHA256 {source['manifest']} "
+              f"({details['revisions']} accepted revisions).\nScripts: "
+              + ", ".join(f"{name} {digest[:12]}" for name, digest in source["scripts"].items())
+              + f".\n\nJDK {details['jdk']} required: {details['java']}.\n"
+              f"Gradle {details['gradle']} wrapper SHA256 {args['toolchain']['launcher_hash']}, "
+              f"distribution SHA256 {PROFILE['gradle_dist_sha256']}.\nLoom {details['loom']}, "
+              f"Minecraft {details['minecraft']}, Fabric Loader {details['loader']}, Fabric API {details['api']}.{dependencies}\n\n"
+              "Review the dependencies and project code. Gradle runs unsandboxed, may download dependencies "
+              "and replaces build outputs. One build only, including failed attempts.")
+    return store.request_approval(pid, OPERATIONS["build"], args, review)
+
+
+def _last_pass(store: Store, pid: str) -> dict | None:
+    return next((e for e in reversed(store.evidence(pid)) if e["level"] == "BUILD_PASS"), None)
+
+
+def _verified(store: Store, pid: str, *, held=False) -> tuple[dict, dict]:
+    source = _source(store, pid, held=held)
+    return source, _verified_outputs(store, pid, _build_args(source), _last_attempt(store, pid), _last_pass(store, pid))
+
+
+def _verified_outputs(store: Store, pid: str, args: dict, approval: dict | None, evidence: dict | None) -> dict:
+    source = args["source"]
+    if store.project(pid)["status"] == "BUILD_FAILED":
+        raise Blocked("FAILED", "The last build failed.")
+    if not evidence:
+        raise Blocked("NO_BUILD", "This operation needs a BUILD_PASS on the current source first.")
+    payload = evidence["payload"]
+    # A newer attempt may have been interrupted after consumption but before recording its result.
+    if (evidence["actor"] != "controller" or not approval or approval["id"] != payload.get("approval_id")
+            or not evidence["artifact_sha256"]):
+        raise Blocked("UNVERIFIED", "A one-use controller build is required for this operation.")
+    if (evidence["manifest_sha256"] != source["manifest"] or source["pending"]
+            or payload.get("source") != Store.digest("source", source)
+            or store.project(pid)["status"] not in ("BUILD_PASSED_GAME_UNTESTED", "GAME_VERIFIED")):
+        raise Blocked("STALE", "The source or pending changes no longer match the reviewed build.")
+    root = Path(source["root"])
+    if not release_jar(root, pid, source["version"]).is_file():
+        raise Blocked("MISSING", "The reviewed JAR is missing.")
+    if payload.get("toolchain") != args["toolchain"]:
+        raise Blocked("STALE", "The reviewed toolchain changed.")
+    results = store.events_of(pid, "BUILD_RESULT")
+    if (not results or results[-1]["payload"].get("evidence", {}).get("id") != evidence["id"]
+            or Store.digest(OPERATIONS["build"], args) != approval["digest"]):
+        raise Blocked("UNVERIFIED", "The last approved build does not verify this release.")
+    try:
+        outputs = inspect_outputs(root, pid, source["version"])
+    except UnsafePath:
+        raise
+    except StateError as exc:
+        raise Blocked("UNVERIFIED", str(exc)) from exc
+    if outputs["artifact_sha256"] != evidence["artifact_sha256"] or outputs["runtime"] != payload.get("runtime"):
+        raise Blocked("STALE", "The release JAR or compiled classes changed after the build.")
+    outputs["revision"] = Store.digest("release", {"build": evidence["id"], "source": payload["source"], **outputs})
+    return outputs
+
+
+def _last_build_error(store: Store, pid: str) -> str | None:
+    results = store.events_of(pid, "BUILD_RESULT")
+    if not results or results[-1]["payload"].get("status") != "BUILD_FAILED":
+        return None
+    failure = results[-1]["payload"]
+    if failure.get("error"):
+        return redact(str(failure["error"]))[:500]
+    if failure.get("killed"):
+        return f"Gradle stopped after {failure.get('timeout_s')} s."
+    message = f"Gradle exit code {failure.get('exit_code')}."
+    from .diagnostics import RULES
+    for kind, _, guidance in RULES:
+        if kind == failure.get("diagnostic"):
+            return f"{message} Suggested check: {guidance}"[:500]
+    return message
+
+
+def release_state(store: Store, pid: str) -> dict:
+    from .game_assets import client_status, live_status
+    proj = store.project(pid)
+    lock = store.get_setting(pid, "execution_lock")
+    version, revision, artifact = None, None, None
+    previous = _last_attempt(store, pid)
+    # Legacy/manual build evidence informs the label, never permission to launch or package.
+    last_pass = _last_pass(store, pid)
+    build_reason = build_revision = review = None
+    issues = []
+    reason = "NONE"
+    try:
+        safe_path(Path(proj["root"]), "gradle.properties")
+        version = mod_version(proj)
+        source = _source(store, pid)
+        args = _build_args(source)
+        review = _build_review(args)
+        build_reason = "PENDING" if source["pending"] else "NO_JAVA" if not args["toolchain"]["java_hash"] else "NONE"
+        if build_reason == "NONE":
+            build_revision = _build_revision(args, previous)
+        outputs = _verified_outputs(store, pid, args, previous, last_pass)
+        version, revision, artifact = source["version"], outputs["revision"], outputs["artifact_sha256"]
+    except Blocked as exc:
+        reason = exc.reason
+        issues = exc.issues
+    except UnsafePath as exc:
+        reason = "UNSAFE"
+        issues = [_issue("UNSAFE_PATH", exc.relative)]
+    except OSError:
+        reason = "UNSAFE"
+        issues = [_issue("UNREADABLE")]
+    except (StateError, ValueError, KeyError, TypeError):
+        reason = "UNSAFE"
+    if reason == "UNSAFE":
+        build_reason, build_revision, review = "UNSAFE", None, None
+        issues = issues or [_issue("UNSAFE")]
+    test = reason
+    if reason == "NONE":
+        try:
+            _target(Path(proj["root"]), "runClient")
+        except (OSError, StateError):
+            test = "UNSAFE"
+    recovery = needs_recovery(lock)
+    client = (client_status(store, pid, source, outputs, args["toolchain"]) if test == "NONE"
+              else live_status(Path(proj["root"]), pid, lock if not recovery else None))
+    return {"version": version, "revision": revision, "artifact_sha256": artifact, "recovery": recovery,
+            "client": client,
+            "operation": lock.get("operation") if lock and not recovery else None,
+            "build": {"enabled": build_reason == "NONE", "reason": build_reason or reason, "issues": issues,
+                      "rebuild": bool(last_pass), "revision": build_revision, "review": review,
+                      "error": _last_build_error(store, pid) if proj["status"] == "BUILD_FAILED" else None},
+            "test": {"enabled": test == "NONE", "reason": test},
+            "package": {"enabled": reason == "NONE", "reason": reason}}
+
+
+def package_jar(store: Store, pid: str, version: str, revision: str) -> tuple[str, bytes]:
+    with execution(store, pid, "package"):
+        source, outputs = _verified(store, pid, held=True)
+        if source["version"] != version or outputs["revision"] != revision:
+            raise StateError("The selected release changed. Review it again.")
+        jar = release_jar(Path(source["root"]), pid, version)
+        data = jar.read_bytes()
+        if hashlib.sha256(data).hexdigest() != outputs["artifact_sha256"]:
+            raise StateError("Release JAR changed during packaging.")
+        return jar.name, data
 
 
 def build_project(store: Store, pid: str, approval_id: str) -> dict:
-    proj = store.project(pid)
-    if proj["status"] not in BUILDABLE_STATUSES:
-        raise StateError("Project has not generated a buildable source tree")
-    root = Path(proj["root"])
-    checked = validate_generated(root)
-    if checked["status"] != "PASS":
-        raise StateError("Generated files changed; investigate before build")
-    # Resolve the launcher BEFORE spending the one-use approval: a missing tool is an
-    # environment problem, not a reason to make the user re-approve the same build.
-    _require_current_generator(root)
-    gradle = _gradle_launcher(root)
-    if gradle is None:
-        store.add_event(pid, "build", "BUILD_BLOCKED", {"reason": "No Gradle wrapper or installed Gradle", "approval_kept": approval_id})
-        raise StateError("No Gradle wrapper or installed Gradle. Run the project README's trusted Gradle-wrapper setup first. "
-                         "The build approval was not consumed; retry with the same approval id.")
-    args = {"root": str(root), "task": "build", "version": proj["spec"]["profile"]}
-    if not store.consume_approval(approval_id, pid, "execute_gradle_build", args):
-        raise StateError("An unexpired, one-use, specifically approved build is required")
-    cmd = [str(gradle), "--no-daemon", "--console=plain", "build"]
-    log = log_path(root)
-    run = run_logged(cmd, cwd=root, log=log)  # SEC-002: controlled env, own process group, tree kill on timeout
-    code = run["exit_code"]
-    result = {"exit_code": code, "log": str(log), "status": "BUILD_PASS" if code == 0 else "BUILD_FAILED",
-              "duration_s": run["duration_s"], "killed": run["killed"], "timeout_s": run["timeout_s"]}
-    store.add_event(pid, "build", "BUILD_RESULT", result | {"pid": run["pid"]})
-    if code == 0:
-        tid = pid + ":BUILD"
-        lease = store.claim(tid, "build", ttl=300)
-        if lease:
-            store.finish(tid, "build", lease["version"], [{"kind": "BUILD_EXIT_0", "value": str(log)}])
-            store.refresh_ready(pid)
-        from .evidence import record_evidence
-        ev = record_evidence(store, pid, "BUILD_PASS", actor="controller", note=f"craftctl build exit 0; log {log.name}")
-        result["evidence"] = {"id": ev["id"], "artifact_sha256": ev["artifact_sha256"]}
-    else:
-        store.update_project(pid, status="BUILD_FAILED")
-        from .repair import open_repair_task
+    with execution(store, pid, "build") as active:
+        source = _source(store, pid, held=True)
+        args = _build_args(source)
+        root = Path(source["root"])
+        if not args["toolchain"]["java_hash"]:
+            raise StateError("No Java launcher found. The approval was not consumed.")
+        jar = release_jar(root, pid, source["version"])
+        previous = jar.stat() if jar.is_file() else None
+        log = safe_path(root, log_path(root).relative_to(root))
+        env = gradle_env(root)
+        if not store.consume_approval(approval_id, pid, OPERATIONS["build"], args):
+            raise StateError("An unexpired, one-use, specifically approved build is required")
         try:
-            result["repair"] = open_repair_task(store, pid, reason=f"craftctl build exit {code}", source="controller-build")
-        except StateError as exc:
-            result["repair"] = {"exhausted": True, "error": str(exc)}
-    return result
+            cmd = [args["toolchain"]["launcher"], *BUILD_FLAGS]
+            run = active.run(run_logged, cmd, cwd=root, log=log, env=env)
+            ok = run["exit_code"] == 0 and not run["killed"]
+            result = {"exit_code": run["exit_code"], "log": str(log), "status": "BUILD_PASS" if ok else "BUILD_FAILED",
+                      "duration_s": run["duration_s"], "killed": run["killed"], "timeout_s": run["timeout_s"]}
+            if ok:
+                if not jar.is_file() or (previous and previous.st_mtime_ns == jar.stat().st_mtime_ns and previous.st_ino == jar.stat().st_ino):
+                    raise StateError("Gradle did not produce a fresh release JAR.")
+                outputs = inspect_outputs(root, pid, source["version"])
+                if _build_args(_source(store, pid, held=True)) != args:
+                    raise StateError("Reviewed inputs changed during the build.")
+                ev = record_evidence(store, pid, "BUILD_PASS", actor="controller", jar=jar,
+                                     note=f"Approved build exit 0; log {log.name}",
+                                     payload={"approval_id": approval_id, "source": Store.digest("source", source),
+                                              "toolchain": args["toolchain"], "runtime": outputs["runtime"]})
+                if ev["artifact_sha256"] != outputs["artifact_sha256"]:
+                    raise StateError("The release JAR changed during verification.")
+                ticket = _retry_ticket(store, pid, store.tasks(pid))
+                if ticket and source["changes"].get(ticket) == ("CANCELLED", 1):
+                    with store.tx() as con:
+                        changed = con.execute("UPDATE tasks SET state='CANCELLED', version=version+1 WHERE id=? "
+                                              "AND project_id=? AND state='READY' AND version=0 AND attempt=0", (ticket, pid))
+                        if changed.rowcount != 1:
+                            raise StateError("The pending repair changed during the build.")
+                        store.event(con, pid, "controller", "REPAIR_SUPERSEDED", {"task": ticket, "build": ev["id"]})
+                result["evidence"] = {"id": ev["id"], "artifact_sha256": ev["artifact_sha256"]}
+                tid = pid + ":BUILD"
+                lease = store.claim(tid, "build", ttl=300)
+                if lease:
+                    store.finish(tid, "build", lease["version"], [{"kind": "BUILD_EXIT_0", "value": str(log)}])
+                    store.refresh_ready(pid)
+            else:
+                store.update_project(pid, status="BUILD_FAILED")
+                # Save only a known diagnostic code from this attempt, never a log
+                # excerpt or a pointer to another attempt's mutable latest-build.log.
+                from .diagnostics import project_diagnose
+                try:
+                    if safe_path(root, log.relative_to(root)).is_file():
+                        matches = project_diagnose(store, pid)["classifications"]
+                        if matches:
+                            result["diagnostic"] = matches[0]["kind"]
+                except (OSError, StateError):
+                    pass  # Diagnostics cannot replace the original failure.
+                from .repair import open_repair_task
+                try:
+                    result["repair"] = open_repair_task(store, pid, reason=f"craftctl build exit {run['exit_code']}", source="controller-build")
+                except StateError as exc:
+                    result["repair"] = {"exhausted": True, "error": str(exc)}
+            store.add_event(pid, "build", "BUILD_RESULT", result | {"pid": run["pid"], "approval_id": approval_id})
+            return result
+        except Exception as exc:
+            store.update_project(pid, status="BUILD_FAILED")
+            store.add_event(pid, "build", "BUILD_RESULT", {"status": "BUILD_FAILED", "error": str(exc), "log": str(log),
+                                                           "approval_id": approval_id})
+            raise
+
+
+def _target(root: Path, task: str) -> Path:
+    # Never reuse the default Loom instance, a previous save or a previous JUnit report.
+    for relative in ("run/saves", "run/world", "run/mods", "run/server.properties", "run/eula.txt",
+                     "build/gametest/junit.xml", "build/gametest/eula.txt", "build/gametest/server.properties"):
+        safe_path(root, relative)
+    for number in range(1, 10001):
+        path = safe_path(root, f"run/blockminion-{task}-{number}")
+        if not path.exists():
+            return path
+    raise StateError("No unused test directory is available.")
+
+
+# Loom runs development classes, not the remapped production JAR. The launch uses
+# only the reviewed outputs; additional compilation requires a separate build.
+_LAUNCH_GUARD = """def selected = System.getProperty("blockminion.task")
+def target = new File(System.getProperty("blockminion.target")).canonicalFile
+def report = new File(target, "junit.xml").path
+def key = "fabric-api.gametest.report-file"
+gradle.beforeProject { project ->
+    if (project != gradle.rootProject) throw new GradleException("Unexpected subproject")
+    // Configure the Loom run itself before the plugin finalizes its task.
+    project.afterEvaluate {
+        def config = project.extensions.getByName("loom").runs.getByName(selected.substring(3).toLowerCase(Locale.ROOT))
+        config.runDir(project.relativePath(target))
+        if (selected == "runGametest") {
+            config.vmArgs.removeAll { it.startsWith("-D" + key + "=") }
+            config.vmArg("-D" + key + "=" + report)
+        }
+    }
+}
+gradle.taskGraph.whenReady { graph ->
+    def run = gradle.rootProject.tasks.getByName(selected)
+    if (!(run instanceof JavaExec) || !graph.hasTask(run)) throw new GradleException("Expected a Loom launch")
+    graph.allTasks.each { task ->
+        if (task != run && task.name ==~ /(?i).*(compile|classes|resources|jar|assemble|clean|build).*/)
+            throw new GradleException("A separate build approval is required for " + task.path)
+    }
+    run.doFirst {
+        run.workingDir(target)
+        if (run.workingDir.canonicalFile != target) throw new GradleException("Unexpected game directory")
+        if (selected == "runGametest") run.systemProperty(key, report)
+        if (run.args.any { it.startsWith("--gameDir") || it.startsWith("--universe") || it.startsWith("--world") })
+            throw new GradleException("Unsafe game directory override")
+    }
+}
+"""
+_SERVER_CONFIG = ("server-ip=127.0.0.1\nserver-port=0\nonline-mode=false\nmax-players=1\n"
+                  "view-distance=2\nlevel-name=world\nenable-rcon=false\nenable-query=false\nsync-chunk-writes=false\n")
+
+
+def _launch_args(store: Store, pid: str, task: str, *, held=False) -> dict:
+    source, outputs = _verified(store, pid, held=held)
+    root = Path(source["root"])
+    target = _target(root, task)
+    return _launch_payload(source, outputs, toolchain(root), target, task)
+
+
+def _launch_payload(source: dict, outputs: dict, tools: dict, target: Path, task: str) -> dict:
+    """Also reconstruct an earlier client approval with its actual isolated directory."""
+    args = ["--no-daemon", "--console=plain", "--no-configuration-cache", "--offline",
+            "-x", "compileJava", "-x", "processResources", "-x", "classes",
+            "-Dblockminion.target=" + str(target), "-Dblockminion.task=" + task,
+            "--init-script", str(target / "launch.gradle"), task]
+    return {"source": source, "outputs": outputs, "toolchain": tools, "args": args,
+            "target": str(target), "guard": _LAUNCH_GUARD, "properties": _SERVER_CONFIG if task != "runClient" else None}
+
+
+def approval_current(store: Store, pid: str, approval: dict) -> bool:
+    if (approval.get("state") not in ("PENDING", "GRANTED") or approval.get("expires_at", 0) <= time.time()
+            or approval.get("project_id") != pid):
+        return False
+    from .game_assets import ASSET_KIND, asset_args
+    task = next((k for k, kind in OPERATIONS.items() if kind == approval["kind"]), None)
+    if approval["kind"] == ASSET_KIND:
+        try:
+            return Store.digest(ASSET_KIND, asset_args(store, pid)) == approval["digest"]
+        except (StateError, OSError, ValueError, KeyError, TypeError):
+            return False
+    if not task:
+        return False
+    try:
+        args = _build_args(_source(store, pid)) if task == "build" else _launch_args(store, pid, task)
+        return Store.digest(approval["kind"], args) == approval["digest"]
+    except (StateError, OSError, ValueError, KeyError, TypeError):
+        return False
+
+
+def request_launch(store: Store, pid: str, task: str, *, version=None, revision=None) -> dict:
+    args = _launch_args(store, pid, task)
+    source, outputs = args["source"], args["outputs"]
+    if (version is not None and source["version"] != version) or (revision is not None and outputs["revision"] != revision):
+        raise StateError("The selected release changed. Review it again.")
+    detail = (f"Run {task} once for {pid} {source['version']} at {redact(source['root'])}. "
+              f"Reviewed JAR SHA256 {outputs['artifact_sha256']}, revision {outputs['revision']}. "
+              f"Unsandboxed Loom runs this build's classes and resources without recompilation. "
+              f"Isolated working directory and saves: {redact(args['target'])}. ")
+    if task != "runClient":
+        detail += ("This writes eula=true for this run only. Read and accept the Minecraft EULA at "
+                   "https://aka.ms/MinecraftEULA. Loopback only (127.0.0.1), temporary world, "
+                   "one player, stop after the check or timeout.")
+    else:
+        detail += "Close the client to finish. You verify gameplay and appearance."
+    return store.request_approval(pid, OPERATIONS[task], args, detail)
+
+
+@contextmanager
+def launch(store: Store, pid: str, approval_id: str, task: str, runner, **options):
+    with execution(store, pid, task) as active:
+        args = _launch_args(store, pid, task, held=True)
+        root, target = Path(args["source"]["root"]), Path(args["target"])
+        env = gradle_env(root)
+        if not store.consume_approval(approval_id, pid, OPERATIONS[task], args):
+            label = {"runServer": "server smoke", "runGametest": "GameTest", "runClient": "client"}[task]
+            raise StateError(f"An unexpired, one-use, specifically approved {label} run is required")
+        target.mkdir(parents=True, exist_ok=False)
+        safe_path(root, target.relative_to(root))
+        with (target / "launch.gradle").open("x", encoding="utf8") as script:
+            script.write(_LAUNCH_GUARD)
+        if args["properties"]:
+            with (target / "server.properties").open("x", encoding="utf8") as props:
+                props.write(args["properties"])
+            with (target / "eula.txt").open("x", encoding="utf8") as eula:
+                eula.write("eula=true\n")
+        log = target / "controller.log"
+        store.add_event(pid, "controller", "LAUNCH_ATTEMPT", {"approval_id": approval_id, "task": task, "log": str(log)})
+        if task == "runClient":
+            active.lock.update(client_dir=target.name, version=args["source"]["version"])
+            with store.tx() as con:
+                active._save(con)
+        rec = active.run(runner, [args["toolchain"]["launcher"], *args["args"]], cwd=root, log=log, env=env, **options)
+        _, current = _verified(store, pid, held=True)
+        if current != args["outputs"]:
+            raise StateError("Build outputs changed during launch. Request a new build.")
+        safe_path(root, log.relative_to(root))
+        yield rec, target, log, args["source"]["version"]
 
 
 def tail_log(store: Store, pid: str, limit: int = 100) -> str:

@@ -6,12 +6,15 @@ reads ("Designer · model of Brute") and a *target* the UI can open: the tab, th
 from __future__ import annotations
 
 import time
+from pathlib import Path
 
+from .game_assets import live_status
 from .state import Store
 
 JOB_LABELS = {"dispatch": "Agent", "orchestrate": "Autopilot", "build": "Building with Gradle", "gametest": "Running the GameTests",
-              "server-smoke": "Server smoke test", "run-client": "Game client running"}
-CONTROLLER_TARGETS = {"build": {"tab": "verify"}, "gametest": {"tab": "verify"}, "server-smoke": {"tab": "verify"}, "run-client": {"tab": "verify"}}
+              "server-smoke": "Server smoke test", "run-client": "Starting Minecraft", "prepare-assets": "Preparing game files"}
+CONTROLLER_TARGETS = {"build": {"tab": "verify"}, "gametest": {"tab": "verify"}, "server-smoke": {"tab": "verify"},
+                      "run-client": {"tab": "chat"}, "prepare-assets": {"tab": "chat"}}
 RECENT_SECONDS = 15 * 60
 
 
@@ -67,8 +70,14 @@ def running_now(store: Store, inflight: dict[str, dict], now: float | None = Non
     for pid, entry in list(inflight.items()):
         if not entry["thread"].is_alive():
             continue
-        out[pid] = {"running": True, "job": entry["job"], "job_label": JOB_LABELS.get(entry["job"], entry["job"]), "elapsed_s": round(now - entry["started"], 1),
+        out[pid] = {"running": True, "job": entry["job"], "job_label": JOB_LABELS.get(entry["job"], entry["job"]),
+                    "started_at": entry["started"], "elapsed_s": round(now - entry["started"], 1),
                     "step": _step(store, pid, entry["job"], _running_run(store, pid))}
+        if entry["job"] in ("run-client", "prepare-assets"):
+            live = live_status(Path(store.project(pid)["root"]), pid, store.get_setting(pid, "execution_lock"))
+            out[pid]["phase"] = live["phase"]
+            if live["phase"] == "running":
+                out[pid]["step"]["label"] = out[pid]["job_label"] = "Game client running"
     return out
 
 
@@ -78,9 +87,18 @@ def finished_entry(store: Store, pid: str, entry: dict) -> dict:
     step = _step(store, pid, entry["job"], run)
     result = entry.get("result") if isinstance(entry.get("result"), dict) else {}
     task_state = result.get("task_state")
-    failed = bool(entry.get("error")) or task_state == "FAILED" or (run is not None and run.get("state") == "FAILED")
+    expected = {"run-client": "CLIENT_CLOSED", "prepare-assets": "ASSETS_READY"}.get(entry["job"])
+    failed = (bool(entry.get("error")) or task_state == "FAILED" or (run is not None and run.get("state") == "FAILED")
+              or (expected is not None and result.get("status") != expected)
+              or (entry["job"] == "build" and result.get("status") == "BUILD_FAILED"))
+    reason = result.get("reason")
+    if expected:
+        step["label"] = "Game session" if entry["job"] == "run-client" else "Game file preparation"
+        if failed and not reason:
+            reason = "CLIENT_FAILED" if entry["job"] == "run-client" else "ASSETS_FAILED"
     waiting = task_state == "WAITING_USER"
-    return {"project": pid, "job": entry["job"], "job_label": JOB_LABELS.get(entry["job"], entry["job"]), "state": "failed" if failed else "waiting" if waiting else "done",
+    return {"project": pid, "job": entry["job"], "job_label": step["label"] if expected else JOB_LABELS.get(entry["job"], entry["job"]),
+            "started_at": entry["started"], "reason": reason, "state": "failed" if failed else "waiting" if waiting else "done",
             "finished_at": entry.get("finished") or time.time(), "elapsed_s": round((entry.get("finished") or time.time()) - entry["started"], 1), "step": step,
             "error": (entry.get("error") or result.get("error") or "")[:300] or None}
 

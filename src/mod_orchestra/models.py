@@ -136,7 +136,8 @@ def required_clips(mob_id: str, behavior: str = "passive") -> list[str]:
     return clips
 
 
-def validate_model_files(workspace: Path, mob_id: str, behavior: str = "passive", needs_held_item: bool = False) -> dict:
+def validate_model_files(workspace: Path, mob_id: str, behavior: str = "passive", needs_held_item: bool = False,
+                         *, texture_only: bool = False) -> dict:
     """Check the designer's deliverables against the mob and GeckoLib's expectations."""
     root = workspace / MODEL_DIR
     files = {k: root / f"{mob_id}.{ext}" for k, ext in (("bbmodel", "bbmodel"), ("geo", "geo.json"), ("anim", "animation.json"), ("png", "png"))}
@@ -155,10 +156,15 @@ def validate_model_files(workspace: Path, mob_id: str, behavior: str = "passive"
     if not bones:
         raise InputError("geo.json has no bones")
     anim = _load(files["anim"])
-    clips = anim.get("animations") or {}
-    for req in required_clips(mob_id, behavior):
-        if req not in clips:
-            raise InputError(f"animation.json lacks {req} (has: {', '.join(clips) or 'none'})")
+    clips = anim.get("animations")
+    if not isinstance(clips, dict):
+        raise InputError("animation.json must contain an animations object")
+    # A mediated repaint preserves the exact original exports. Only a new
+    # model delivery must supply gameplay clips under the current naming rules.
+    if not texture_only:
+        for req in required_clips(mob_id, behavior):
+            if req not in clips:
+                raise InputError(f"animation.json lacks {req} (has: {', '.join(clips) or 'none'})")
     unknown = sorted({b for c in clips.values() for b in (c.get("bones") or {}) if b not in bones})
     if unknown:
         raise InputError(f"animation.json animates bones that are not in geo.json: {unknown}")
@@ -218,7 +224,7 @@ def validate_model_files(workspace: Path, mob_id: str, behavior: str = "passive"
             "files": {k: str(v.relative_to(workspace)).replace("\\", "/") for k, v in files.items()}}
 
 
-def install_model(store: Store, pid: str, mob_id: str, *, run_id: str, actor: str) -> dict:
+def install_model(store: Store, pid: str, mob_id: str, *, run_id: str, actor: str, texture_only: bool = False) -> dict:
     """Validate and copy the designer's exports over the placeholder assets, as a manifest revision."""
     proj = store.project(pid)
     ws = Path(proj["root"])
@@ -226,13 +232,16 @@ def install_model(store: Store, pid: str, mob_id: str, *, run_id: str, actor: st
     mob = next((x for x in _load(store, pid).mobs if x.identifier == mob_id), None)
     from .geckolib import held_item_for
     info = validate_model_files(ws, mob_id, mob.behavior if mob else "passive",
-                                needs_held_item=bool(mob and held_item_for(_load(store, pid), mob)))
+                                needs_held_item=bool(mob and held_item_for(_load(store, pid), mob)),
+                                texture_only=texture_only)
     res = ws / "src" / "main" / "resources" / "assets" / pid
     targets = {
         "geo": res / "geo" / "entity" / f"{mob_id}.geo.json",
         "anim": res / "animations" / "entity" / f"{mob_id}.animation.json",
         "png": res / "textures" / "entity" / f"{mob_id}.png",
     }
+    if texture_only:
+        targets = {"png": targets["png"]}
     for key, dst in targets.items():
         dst.parent.mkdir(parents=True, exist_ok=True)
         if key == "geo":
@@ -324,7 +333,7 @@ def add_mob_after_generation(store: Store, pid: str, mob: Mob) -> dict:
                          f"`geckolib_version={GECKOLIB_VERSION}`, fabric.mod.json needs the client entrypoint `{spec.package}.client.ModClient` "
                          "and `\"geckolib\": \">=4.7\"` under depends, and src/main/java/.../client/ModClient.java must be created (ClientModInitializer).",
                          "   repository block:", *("   " + l for l in repo_block.splitlines()), "   dependency line:", "   " + dep_line.strip()]
-    instructions += ["4. Run ./gradlew build (or gradlew.bat build) and report BUILD_PASS only if it exits 0."]
+    instructions += ["4. Report only static checks. Leave the build to the controller after user review."]
     task_add = f"{pid}:ADD_MOB:{mob.identifier}"
     task_model = model_task_id(pid, mob.identifier)
     store.add_task(pid, task_add, "coder", f"Register new mob {mob.label} in ModMain/ModClient" + (" + GeckoLib dependency" if first_mob else ""))
@@ -447,7 +456,7 @@ def set_mob_scale(store: Store, pid: str, mob_id: str, scale: float) -> dict:
     instructions = [f"Resize the mob {mob.label}: in {rel}, inside createAttributes(), {change}.",
                     "Vanilla's scale attribute sizes the hitbox and GeckoLib draws the model with it: do not touch the renderer, ModMain, the geometry or the texture,",
                     "and do not change anything else in the class.",
-                    "Run ./gradlew build (or gradlew.bat build) and report BUILD_PASS only if it exits 0; report the entity file as changed."]
+                    "Report only static checks. Leave the build to the controller after user review; report the entity file as changed."]
     base = f"{pid}:SCALE:{mob_id}"
     tasks = [t for t in store.tasks(pid) if t["id"] == base or t["id"].startswith(base + ":")]
     waiting = next((t for t in tasks if t["state"] in ("BACKLOG", "READY")), None)
@@ -462,14 +471,60 @@ def set_mob_scale(store: Store, pid: str, mob_id: str, scale: float) -> dict:
 
 
 # ---------------------------------------------------------------------------------------------
-# SPRITES task: the designer paints 16x16 item/block sprites by script (path A). The controller
+# SPRITES task: the designer supplies pixel grids. The controller
 # validates (size, transparency, not flat) and installs them over the tinted placeholders.
 # ---------------------------------------------------------------------------------------------
+PIXEL_HANDOFF = """
+Use the handoff field `pixels`, keyed by requested identifier. For each texture provide
+{"palette":{"a":"#ffee66","b":"#442211"},"rows":[".aa.","abba","abba",".aa."]}. Each row has the requested
+width, with one character per pixel. Use exactly the requested height in rows. Dot is transparent.
+Use up to 64 single-character keys and hex RGB colors. The controller converts these grids to PNG.
+Return empty changed_files for grids. Never run scripts or edit the mod's source.
+"""
+
+
+def stage_pixels(workspace: Path, folder: str, expected: dict, pixels: dict | None) -> None:
+    """Encode only requested, bounded 2D grids. Existing PNG deliveries still go through the same checks."""
+    if pixels is None:
+        return
+    from .skin import encode_png
+    from tempfile import NamedTemporaryFile
+    if not isinstance(pixels, dict) or not pixels or pixels.keys() != expected.keys() or folder not in ("art", "sprites"):
+        raise InputError("Return a pixel grid for each requested texture and no others.")
+    root = workspace.resolve()
+    target = root / MODEL_DIR / folder
+    if target.resolve() != target:
+        raise InputError("Texture staging directory must be inside the project without links.")
+    staged = {}
+    for name, grid in pixels.items():
+        w, h = expected[name]
+        if not isinstance(grid, dict) or not re.fullmatch("[a-z][a-z0-9_]{0,79}", name) or not (1 <= w <= 256 and 1 <= h <= 256):
+            raise InputError("Invalid texture identity or dimensions.")
+        palette, rows = grid.get("palette"), grid.get("rows")
+        if not isinstance(palette, dict) or not 1 <= len(palette) <= 64 or not isinstance(rows, list) or len(rows) != h:
+            raise InputError(f"{name} requires a palette and {h} rows.")
+        colors = {".": bytes(4)}
+        for key, value in palette.items():
+            if len(key) != 1 or key == "." or not isinstance(value, str) or not re.fullmatch("#[a-fA-F0-9]{6}", value):
+                raise InputError("Use single palette keys with #RRGGBB colors. Dot is reserved for transparency.")
+            colors[key] = bytes.fromhex(value[1:]) + b"\xff"
+        if any(not isinstance(row, str) or len(row) != w or not set(row) <= colors.keys() for row in rows):
+            raise InputError(f"{name} needs {w} palette symbols in each row.")
+        staged[target / f"{name}.png"] = encode_png(w, h, b"".join(colors[c] for row in rows for c in row))
+    target.mkdir(parents=True, exist_ok=True)
+    for dest, data in staged.items():
+        with NamedTemporaryFile(dir=target, delete=False) as tmp:
+            tmp.write(data)
+        try:
+            Path(tmp.name).replace(dest)
+        finally:
+            Path(tmp.name).unlink(missing_ok=True)
+
+
 SPRITES_INSTRUCTIONS = """
 ## Your job on this task (designer — sprites)
-Paint 16x16 pixel-art sprites for the items listed under "Sprites to paint" and write each one to
-`models/sprites/<identifier>.png` (exact names). Use a small Python script with the stdlib only (zlib/struct,
-no PIL) that writes RGBA PNGs; keep the script at `models/sprites/paint.py` so it can be rerun.
+Paint 16x16 pixel-art sprites for the items listed under "Sprites to paint".
+The controller writes `models/sprites/<identifier>.png` from each grid.
 Rules: transparent background (blocks are the exception: fully opaque 16x16 tile); 4–8 colours per sprite; a
 1px darker outline around the shape; a lighter highlight on the top-left; readable silhouette at 1x (a sword
 is a diagonal blade with a guard; a gem is a faceted lozenge; food is a round shape with a stem/leaf).
@@ -478,13 +533,9 @@ Art direction: every item comes with a concept, visual cues and sometimes a silh
 the cues (an item that is described as unusual must not come out as the stock icon of its kind), use the palette hues, and
 put at least two of the cues where they can be seen at 1x. Pieces of one set share palette and motifs but each has its own silhouette.
 The controller REJECTS a sprite whose silhouette is 85% or more the stock template of its kind, one that is a copy of another sprite of the batch
-(85% identical pixels), and one with fewer than 4 colours. Before you finish, call `mcp__minecraft-orchestra__orchestra_check_sprites {project}`
-and repaint everything it lists as rejected until it lists none. Then write a contact sheet
-`models/sprites/contact_sheet.png` scaled x8 with every sprite side by side so the user can judge them in the
-UI. Re-read your own PNGs' pixel grids before finishing: a sprite whose silhouette is not readable at 1x
-(blob, no outline, wrong proportions) must be repainted, not reported.
-Report every PNG path in `changed_files`. Do not touch `src/` or `assets/`; the controller installs them.
-"""
+(85% identical pixels), and one with fewer than 4 colours. Check prior PNGs with `orchestra_check_sprites` if available.
+Re-read your grids before returning them. The controller checks and installs them.
+""" + PIXEL_HANDOFF
 
 
 ARMOR_LAYER_GUIDE = """
@@ -494,9 +545,9 @@ Worn-armor layers (64x32 RGBA, classic player-model layout, transparent where th
 - Body (chestplate / leggings upper): x 16–39, y 16–31 (front 20–27, back 32–39, sides 16–19 and 28–31; top 20–27 y 16–19).
 - Arm (chestplate sleeves): x 40–55, y 16–31 (front 44–47). Leg (leggings / boots): x 0–15, y 16–31 (front 4–7).
 - Boots: only the lower ~5 rows of the leg box (y 27–31). Leggings: body lower rows (y 20–31) + the leg box.
-Write `models/sprites/<material>_layer_1.png` and `models/sprites/<material>_layer_2.png`.
+Include grids keyed by `<material>_layer_1` and `<material>_layer_2`.
 FIRST read the existing inventory icons of the set (src/main/resources/assets/<mod>/textures/item/<material>_helmet.png,
-_chestplate.png, _leggings.png, _boots.png — decode the PNGs in your script and print their colour counts): the worn
+_chestplate.png, _leggings.png, _boots.png): the worn
 armor must use the SAME palette and the same visual motifs (plates, rivets, trim lines, gem inlays) so the equipped
 armor looks like the icon's material. Add a slightly darker underside and outline every face edge.
 """
@@ -553,8 +604,8 @@ def request_sprites(store: Store, pid: str, identifiers: list[str], notes: str =
     if painted and not initial:
         earlier = [e["payload"]["notes"] for e in store.events(pid, 500) if e["kind"] == "SPRITES_REQUESTED" and e["payload"].get("notes")
                    and (set(e["payload"].get("items") or []) & set(identifiers) or set(e["payload"].get("armor") or []) & set(armor_materials))]
-        lines += ["", f"REDESIGN: {len(painted)} of these were already painted by you. Their previous versions are in `models/sprites/` and the script is `models/sprites/paint.py`:",
-                  "edit that script and repaint only what the feedback asks for; keep every sprite and detail it does not mention, and keep the art direction above.",
+        lines += ["", f"REDESIGN: {len(painted)} of these were already painted by you. Their previous versions are in `models/sprites/`.",
+                  "Repaint only what the feedback asks for. Keep every sprite and detail it does not mention, and keep the art direction above.",
                   "", "User feedback (newest first):", f"- {notes.strip()[:800]}"] + [f"- {t}" for t in reversed(earlier[-6:])]
     elif notes.strip():
         lines += ["", "Style notes from the user:", notes.strip()[:800]]
@@ -611,8 +662,12 @@ def ensure_initial_sprites(store: Store, pid: str) -> dict | None:
     return request_sprites(store, pid, identifiers, armor_materials=armor, initial=True)
 
 
-def install_sprites(store: Store, pid: str, task_id: str, identifiers: list[str], *, run_id: str, actor: str, armor_materials: list[str] | None = None) -> dict:
+def install_sprites(store: Store, pid: str, task_id: str, identifiers: list[str], *, run_id: str, actor: str,
+                    armor_materials: list[str] | None = None, pixels: dict | None = None) -> dict:
     proj = store.project(pid); ws = Path(proj["root"]); spec = read_spec(proj["spec"])
+    sizes = {key: (16, 16) for key in identifiers}
+    sizes.update({f"{mat}_layer_{n}": (64, 32) for mat in armor_materials or [] for n in (1, 2)})
+    stage_pixels(ws, "sprites", sizes, pixels)
     blocks = {f.identifier for f in spec.features if f.kind == "block"}
     installed, rejected = [], {}
     for mat in (armor_materials or []):
@@ -690,8 +745,8 @@ Craft (edges matter most, owner feedback): NO hard dark outlines. Edges are a so
 than the fill (never black or near-black), and adjacent faces of the same piece share their edge colour so the
 piece reads as one surface, not a grid of boxes. Shade by light: top faces lighter, sides mid, bottoms darker,
 with a 2-step gradient toward the edges. Reserve strong lines for deliberate seams, straps or trim. Add plates,
-rivets, gems or motifs as the theme suggests; keep 4–8 colours per material. Write the PNGs with a stdlib Python script
-(`models/sprites/paint_armor.py`, rerunnable).
+rivets, gems or motifs as the theme suggests. Keep 4–8 colours per material. Use the available texture tools only.
+If the requested PNGs cannot be produced without a shell, report the missing texture as BLOCKED.
 LOOK AT IT WORN before finishing (mandatory): `models/<material>_armor.bbmodel` is a player template already
 placed in `models/`. For each layer: `bbmodel_geckolib_set_texture {file: "<material>_armor.bbmodel",
 png_file: "sprites/<material>_layer_1.png", expected_revision: ...}` then `bbmodel_render {file, output_file:

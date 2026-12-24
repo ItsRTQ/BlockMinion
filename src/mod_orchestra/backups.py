@@ -9,8 +9,7 @@ A backup is one zip under `<home>/backups/<project>/`, outside the workspace, ho
 
 Restoring first makes a backup of the present state (so a restore can itself be undone), then puts the files and the rows
 back. The folders a backup leaves out are left as they are on disk: the Gradle caches stay, and so do the worlds in `run`.
-Evidence comes back with the files it was recorded for, so what it says is still true of them; the build output itself is
-not in a backup, and the next build makes it again.
+Evidence comes back as history only. Build output, active approvals, locks and world update verification cannot be restored.
 
 USER-ONLY, both ways. Nothing here runs while a worker of the project is running: its files would be half written.
 """
@@ -23,6 +22,7 @@ import zipfile
 from pathlib import Path
 
 from .config import HOME
+from .execution import execution, safe_path
 from .state import Store, StateError, _token
 from .validation import InputError
 
@@ -32,6 +32,7 @@ FORMAT = 1
 MAX_NOTE = 200
 BY_PROJECT = ("events", "tasks", "approvals", "evidence", "runs", "project_settings", "feature_cards", "chat")
 BY_TASK = {"task_instructions": ("task_id",), "task_edges": ("predecessor", "successor")}
+LIVE_SETTINGS = {"execution_lock", "update_pair"}
 
 
 def _folder(pid: str) -> Path:
@@ -51,6 +52,7 @@ def _rows(store: Store, pid: str) -> dict:
         out["projects"] = [dict(r) for r in con.execute("SELECT * FROM projects WHERE id=?", (pid,))]
         for table in BY_PROJECT:
             out[table] = [dict(r) for r in con.execute(f"SELECT * FROM {table} WHERE project_id=? ORDER BY rowid", (pid,))]
+        out["project_settings"] = [r for r in out["project_settings"] if r["key"] not in LIVE_SETTINGS]
         for table, cols in BY_TASK.items():
             where = " OR ".join(f"{c} IN (SELECT id FROM tasks WHERE project_id=?)" for c in cols)
             out[table] = [dict(r) for r in con.execute(f"SELECT * FROM {table} WHERE {where} ORDER BY rowid", (pid,) * len(cols))]
@@ -69,10 +71,16 @@ def _files(root: Path):
 
 def create(store: Store, pid: str, note: str = "", *, automatic: bool = False) -> dict:
     """USER-ONLY: make a backup of the project as it is now."""
+    store.project(pid)
+    _busy(store, pid)
+    with execution(store, pid, "backup"):
+        return _create_locked(store, pid, note, automatic=automatic)
+
+
+def _create_locked(store: Store, pid: str, note: str, *, automatic: bool) -> dict:
     project = store.project(pid)
     note = " ".join((note or "").split())[:MAX_NOTE]
-    _busy(store, pid)
-    root = Path(project["root"])
+    root = safe_path(Path(project["root"]))
     bid = time.strftime("%Y%m%d-%H%M%S") + "-" + _token(3).lower().replace("-", "x").replace("_", "x")
     folder = _folder(pid); folder.mkdir(parents=True, exist_ok=True)
     target, partial = folder / f"{bid}.zip", folder / f"{bid}.zip.part"
@@ -134,8 +142,22 @@ def _put_back(con, pid: str, rows: dict) -> None:
         strange = sorted({k for item in items for k in item} - names)
         if strange:
             raise StateError(f"This backup holds columns this version does not have ({table}: {', '.join(strange)}): it was made by another version of the tool")
-    if len(rows.get("projects") or []) != 1 or rows["projects"][0].get("id") != pid:
+    current = con.execute("SELECT root,created_at FROM projects WHERE id=?", (pid,)).fetchone()
+    if (len(rows.get("projects") or []) != 1 or rows["projects"][0].get("id") != pid
+            or any(rows["projects"][0].get(k) != current[k] for k in ("root", "created_at"))
+            or any(r.get("project_id") != pid for table in BY_PROJECT for r in rows.get(table, []))):
         raise StateError("This backup is not of this project")
+    # A snapshot is never authority to run a process. Apply the same rule to older backups.
+    lock = con.execute("SELECT value_json FROM project_settings WHERE project_id=? AND key='execution_lock'", (pid,)).fetchone()
+    if not lock or json.loads(lock[0])["operation"] != "restore":
+        raise StateError("A restore requires the project execution lock.")
+    rows["project_settings"] = [r for r in rows.get("project_settings", []) if r["key"] not in LIVE_SETTINGS]
+    rows["evidence"] = [r for r in rows.get("evidence", []) if r["level"] != "UPDATE_REHEARSAL"]
+    for approval in rows.get("approvals", []):
+        if approval["state"] in ("PENDING", "GRANTED"):
+            approval["state"] = "DENIED"
+    if rows["projects"][0]["status"] in ("BUILD_PASSED_GAME_UNTESTED", "GAME_VERIFIED"):
+        rows["projects"][0]["status"] = "SOURCE_GENERATED_UNVERIFIED"
     for table, cols in BY_TASK.items():
         con.execute(f"DELETE FROM {table} WHERE " + " OR ".join(f"{c} IN (SELECT id FROM tasks WHERE project_id=?)" for c in cols), (pid,) * len(cols))
     for table in ("project_settings", "chat", "feature_cards", "runs", "evidence", "approvals", "events", "tasks"):
@@ -149,14 +171,21 @@ def _put_back(con, pid: str, rows: dict) -> None:
             if taken:   # another project was given this number since (it can happen after an earlier restore): this row gets a new one
                 cols = [c for c in cols if c not in counters]
             con.execute(f"INSERT INTO {table}({','.join(cols)}) VALUES({','.join('?' * len(cols))})", [item[c] for c in cols])
+    # Keep the live controller's lock in the same transaction while files are replaced.
+    con.execute("INSERT INTO project_settings(project_id,key,value_json) VALUES(?,'execution_lock',?)", (pid, lock[0]))
 
 
 def restore(store: Store, pid: str, bid: str) -> dict:
     """USER-ONLY: bring the project back to a backup. The present state is backed up first, so this can be undone."""
-    project = store.project(pid)
-    source = _path(pid, bid)
+    store.project(pid)
     _busy(store, pid)
-    root = Path(project["root"]).resolve()
+    with execution(store, pid, "restore"):
+        return _restore_locked(store, pid, bid)
+
+
+def _restore_locked(store: Store, pid: str, bid: str) -> dict:
+    source = _path(pid, bid)
+    root = safe_path(Path(store.project(pid)["root"]))
     with zipfile.ZipFile(source) as z:
         manifest = json.loads(z.read("manifest.json")); rows = json.loads(z.read("state.json"))
         if manifest.get("project") != pid or manifest.get("format") != FORMAT:
@@ -164,9 +193,9 @@ def restore(store: Store, pid: str, bid: str) -> dict:
         names = [n for n in z.namelist() if n.startswith("workspace/") and not n.endswith("/")]
         for n in names:   # nothing leaves the workspace, and nothing lands in a folder a backup does not own
             rel = Path(n[len("workspace/"):])
-            if rel.is_absolute() or ".." in rel.parts or not rel.parts or rel.parts[0] in LEFT_OUT:
+            if rel.anchor or ":" in str(rel) or ".." in rel.parts or not rel.parts or rel.parts[0].casefold() in LEFT_OUT:
                 raise StateError(f"This backup holds a path it should not ({n})")
-        safety = create(store, pid, f"before restoring {bid}", automatic=True)
+        safety = _create_locked(store, pid, f"before restoring {bid}", automatic=True)
         staging = _folder(pid) / f".restoring-{bid}"
         if staging.exists():
             shutil.rmtree(staging)

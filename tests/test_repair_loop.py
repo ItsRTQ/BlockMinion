@@ -1,8 +1,6 @@
 """R5 repair loop (v1 criterion 4), fault fixtures, and dedicated-server smoke."""
 import json
 import os
-import re
-import stat
 import tempfile
 import unittest
 from pathlib import Path
@@ -14,9 +12,10 @@ from mod_orchestra.faults import inject_fault, FAULTS
 from mod_orchestra.provider import FakeProvider
 from mod_orchestra.repair import open_repair_task, MAX_ATTEMPTS
 from mod_orchestra.state import Store, StateError
+from release_fixture import fake_jdk, synthetic_build
 
-GOOD = {"task": "t", "status": "DONE", "scope": "s", "changed_files": [], "checks_run": [{"command": "./gradlew build", "exit_code": 0}],
-        "evidence": {"level": "BUILD_PASS", "pointer": "jar"}, "risks": [], "unknowns": [], "needs_user": [], "next_agent": "none"}
+GOOD = {"task": "t", "status": "DONE", "scope": "s", "changed_files": [], "checks_run": [],
+        "evidence": {"level": "STATIC", "pointer": "source review"}, "risks": [], "unknowns": [], "needs_user": [], "next_agent": "none"}
 
 
 def reply(obj):
@@ -35,27 +34,24 @@ class Base(unittest.TestCase):
         workflow.plan_project(self.store, "r_mod"); workflow.approve_spec(self.store, "r_mod"); workflow.generate_project(self.store, "r_mod")
         self.root = Path(proj["root"])
 
-    def fake_gradle(self, exit_code):
-        f = Path(self.tmp.name) / f"gradle{exit_code}.sh"
-        f.write_text(f"#!/bin/sh\nmkdir -p build/libs; echo j > build/libs/r_mod-1.0.0.jar; echo 'error: cannot find symbol'; exit {exit_code}\n")
-        f.chmod(f.stat().st_mode | stat.S_IEXEC); return f
-
     def tasks(self):
         return {t["id"]: t for t in self.store.tasks("r_mod")}
 
     def fake_server(self, lines, exit_code=0):
-        f = Path(self.tmp.name) / "server.sh"
-        body = "\n".join(f"echo '{l}'" for l in lines)
-        f.write_text(f"#!/bin/sh\n{body}\nread cmd\necho \"got $cmd\"\nexit {exit_code}\n")
-        f.chmod(f.stat().st_mode | stat.S_IEXEC); return f
+        def runner(cmd, *, log, **options):
+            text = "\n".join(lines)
+            ready = bool(options.get("ready") and options["ready"].search(text))
+            if ready and options.get("stop_input"):
+                text += "\ngot " + options["stop_input"]
+            log.write_text(text)
+            return {"ready": ready, "exit_code": exit_code, "duration_s": 0.1}
+        return runner
 
 
-@unittest.skipIf(os.name == "nt", "POSIX shell fixtures")
 class RepairLoop(Base):
     def controller_build(self, exit_code):
-        a = build_mod.request_build(self.store, "r_mod"); self.store.decide_approval(a["id"], True)
-        with patch.object(build_mod, "_gradle_launcher", return_value=self.fake_gradle(exit_code)):
-            return build_mod.build_project(self.store, "r_mod", a["id"])
+        with fake_jdk():
+            return synthetic_build(self.store, "r_mod", exit_code)
 
     def test_failed_controller_build_opens_repair_task_for_debugger(self):
         out = self.controller_build(1)
@@ -79,12 +75,12 @@ class RepairLoop(Base):
         self.assertEqual(self.controller_build(0)["status"], "BUILD_PASS")
         self.assertEqual(self.store.project("r_mod")["status"], "BUILD_PASSED_GAME_UNTESTED")
 
-    def test_worker_reporting_build_failed_opens_next_repair_until_exhausted(self):
+    def test_failed_repair_opens_next_repair_until_exhausted(self):
         self.controller_build(1)
         for n in range(1, MAX_ATTEMPTS + 1):
             out = dispatch(self.store, "r_mod", task_id=f"r_mod:REPAIR:{n}",
                            provider=FakeProvider(reply(GOOD | {"task": f"r_mod:REPAIR:{n}", "status": "FAILED", "risks": ["still broken"],
-                                                               "evidence": {"level": "BUILD_FAILED", "pointer": "log"}, "checks_run": [{"command": "./gradlew build", "exit_code": 1}]})))
+                                                               "evidence": {"level": "STATIC", "pointer": "log"}, "checks_run": []})))
             self.assertEqual(out["task_state"], "FAILED")
             if n < MAX_ATTEMPTS:
                 self.assertEqual(out["repair"]["task"], f"r_mod:REPAIR:{n + 1}")
@@ -101,13 +97,13 @@ class RepairLoop(Base):
                 calls["n"] += 1
                 ok = calls["n"] >= 2  # first repair attempt fails, second succeeds
                 self.reply = reply(GOOD | {"task": envelope.task_id} if ok else
-                                   GOOD | {"task": envelope.task_id, "status": "FAILED", "evidence": {"level": "BUILD_FAILED", "pointer": "x"},
-                                           "checks_run": [{"command": "./gradlew build", "exit_code": 1}], "risks": ["nope"]})
+                                   GOOD | {"task": envelope.task_id, "status": "FAILED", "evidence": {"level": "STATIC", "pointer": "x"},
+                                           "checks_run": [], "risks": ["nope"]})
                 return super().run(envelope, log_path)
         out = orchestrate(self.store, "r_mod", max_runs=6, provider=FlakyDebugger(""))
         states = [r["task_state"] for r in out["runs"]]
         self.assertEqual(states, ["FAILED", "DONE"], states)  # stops right after the repair succeeds
-        self.assertIn("confirm with the trusted build", out["stopped_because"])
+        self.assertIn("approve a new build", out["stopped_because"])
         self.assertEqual(self.tasks()["r_mod:REPAIR:2"]["state"], "DONE")
 
     def test_game_task_is_never_dispatched_to_an_agent(self):
@@ -138,13 +134,11 @@ class Faults(Base):
             inject_fault(self.store, "r_mod", "nope")
 
 
-@unittest.skipIf(os.name == "nt", "POSIX shell fixtures")
 class ServerSmoke(Base):
 
     def build_pass(self):
-        from mod_orchestra.evidence import record_evidence
-        jar = self.root / "build/libs/r_mod-1.0.0.jar"; jar.parent.mkdir(parents=True, exist_ok=True); jar.write_bytes(b"j")
-        record_evidence(self.store, "r_mod", "BUILD_PASS", actor="user", jar=jar)
+        self.enterContext(fake_jdk())
+        synthetic_build(self.store, "r_mod")
 
     def test_mod_error_filter_ignores_the_data_fixer_notice(self):
         text = "\n".join(["[main/ERROR] (Minecraft) No data fixer registered for critter",
@@ -165,21 +159,21 @@ class ServerSmoke(Base):
 
     def test_boot_pass_records_server_evidence_and_stops_server(self):
         self.build_pass()
-        a = smoke_mod.request_smoke(self.store, "r_mod"); self.store.decide_approval(a["id"], True)
+        a = smoke_mod.request_smoke(self.store, "r_mod"); self.store.decide_approval(a["id"], True, eula=True)
         srv = self.fake_server(["[main/INFO] (FabricLoader) Loading 3 mods:", "\t- r_mod 1.0.0", "[Server thread/INFO] (Minecraft) Done (1.2s)! For help, type \"help\""])
-        with patch.object(smoke_mod, "_gradle_launcher", return_value=srv):
+        with patch.object(smoke_mod, "run_watch", side_effect=srv):
             out = smoke_mod.server_smoke(self.store, "r_mod", a["id"])
         self.assertEqual(out["status"], "SERVER_BOOT_PASS"); self.assertTrue(out["ready"]); self.assertTrue(out["mod_loaded"])
         self.assertIn("got stop", Path(out["log"]).read_text())
         self.assertIn("SERVER_BOOT_PASS", [e["level"] for e in self.store.evidence("r_mod")])
-        self.assertTrue((self.root / "run" / "eula.txt").is_file())
+        self.assertTrue((Path(out["target"]) / "eula.txt").is_file())
 
     def test_mod_error_in_log_opens_repair(self):
         self.build_pass()
-        a = smoke_mod.request_smoke(self.store, "r_mod"); self.store.decide_approval(a["id"], True)
+        a = smoke_mod.request_smoke(self.store, "r_mod"); self.store.decide_approval(a["id"], True, eula=True)
         srv = self.fake_server(["\t- r_mod 1.0.0", "[Server thread/ERROR] (Minecraft) Failed to load loot table r_mod:blocks/ore: Unknown item r_mod:this_item_does_not_exist",
                                 "[Server thread/INFO] (Minecraft) Done (1.2s)! For help, type \"help\""])
-        with patch.object(smoke_mod, "_gradle_launcher", return_value=srv):
+        with patch.object(smoke_mod, "run_watch", side_effect=srv):
             out = smoke_mod.server_smoke(self.store, "r_mod", a["id"])
         self.assertEqual(out["status"], "SERVER_BOOT_FAILED"); self.assertEqual(len(out["mod_errors"]), 1)
         self.assertEqual(out["repair"]["task"], "r_mod:REPAIR:1")
@@ -187,25 +181,28 @@ class ServerSmoke(Base):
 
     def test_smoke_properties_have_no_flat_preset(self):
         self.build_pass()
-        a = smoke_mod.request_smoke(self.store, "r_mod"); self.store.decide_approval(a["id"], True)
+        a = smoke_mod.request_smoke(self.store, "r_mod"); self.store.decide_approval(a["id"], True, eula=True)
         srv = self.fake_server(["\t- r_mod 1.0.0", "[Server thread/INFO] (Minecraft) Done (1.2s)! For help, type \"help\""])
-        with patch.object(smoke_mod, "_gradle_launcher", return_value=srv):
-            smoke_mod.server_smoke(self.store, "r_mod", a["id"])
-        self.assertNotIn("level-type", (self.root / "run" / "server.properties").read_text())
+        with patch.object(smoke_mod, "run_watch", side_effect=srv):
+            out = smoke_mod.server_smoke(self.store, "r_mod", a["id"])
+        self.assertNotIn("level-type", (Path(out["target"]) / "server.properties").read_text())
 
     def test_run_client_reports_mod_loaded_and_next_steps(self):
         self.build_pass()
-        srv = self.fake_server(["[main/INFO] (FabricLoader) Loading 56 mods:", "\t- r_mod 1.0.0"])
-        with patch.object(smoke_mod, "_gradle_launcher", return_value=srv):
-            out = smoke_mod.run_client(self.store, "r_mod")
+        srv = self.fake_server(["[main/INFO] (FabricLoader) Loading 56 mods:", "\t- r_mod 1.0.0",
+                                "[Render thread/INFO]: Sound engine started"])
+        a = smoke_mod.request_client(self.store, "r_mod")
+        self.store.decide_approval(a["id"], True)
+        with patch.object(smoke_mod, "run_logged", side_effect=srv):
+            out = smoke_mod.run_client(self.store, "r_mod", a["id"])
         self.assertTrue(out["mod_loaded"]); self.assertEqual(out["mods_loaded"], 56)
         self.assertIn("craftctl evidence r_mod CLIENT_BOOT_PASS", out["next"][0])
 
     def test_server_crash_before_done_opens_repair(self):
         self.build_pass()
-        a = smoke_mod.request_smoke(self.store, "r_mod"); self.store.decide_approval(a["id"], True)
-        f = Path(self.tmp.name) / "crash.sh"; f.write_text("#!/bin/sh\necho '\t- r_mod 1.0.0'\necho 'java.lang.RuntimeException: boom in r_mod'\nexit 1\n"); f.chmod(0o755)
-        with patch.object(smoke_mod, "_gradle_launcher", return_value=f):
+        a = smoke_mod.request_smoke(self.store, "r_mod"); self.store.decide_approval(a["id"], True, eula=True)
+        srv = self.fake_server(["\t- r_mod 1.0.0", "java.lang.RuntimeException: boom in r_mod"], 1)
+        with patch.object(smoke_mod, "run_watch", side_effect=srv):
             out = smoke_mod.server_smoke(self.store, "r_mod", a["id"])
         self.assertEqual(out["status"], "SERVER_BOOT_FAILED"); self.assertFalse(out["ready"]); self.assertEqual(out["repair"]["task"], "r_mod:REPAIR:1")
 
@@ -214,34 +211,31 @@ if __name__ == "__main__":
     unittest.main()
 
 
-@unittest.skipIf(os.name == "nt", "POSIX shell fixtures")
 class FullAutopilot(Base):
-    """User-authorised gates: Autopilot goes from approved spec through generate, build and server smoke."""
-    def test_policy_crosses_gates_until_the_client(self):
-        from mod_orchestra.dispatch import autopilot_policy
-        from mod_orchestra import smoke as smoke_mod
-        self.store.set_setting("r_mod", "autopilot", {"approve_spec": True, "generate": True, "build": True, "server_smoke": True})
-        self.assertTrue(autopilot_policy(self.store, "r_mod")["build"])
-        # scaffold/content tasks are DONE by generate in setUp; BUILD/GAME are tasks a worker does not need here
-        srv = self.fake_server(["\t- r_mod 1.0.0", "[Server thread/INFO] (Minecraft) Done (1.2s)! For help, type \"help\""])
-        with patch.object(build_mod, "_gradle_launcher", return_value=self.fake_gradle(0)), patch.object(smoke_mod, "_gradle_launcher", return_value=srv):
-            out = orchestrate(self.store, "r_mod", max_runs=4, provider=FakeProvider(reply(GOOD)))
-        self.assertEqual([g["gate"] for g in out["gates"]], ["build", "server_smoke"])
-        self.assertEqual(out["gates"][0]["status"], "BUILD_PASS"); self.assertEqual(out["gates"][1]["status"], "SERVER_BOOT_PASS")
-        self.assertIn("ready for your eyes", out["stopped_because"])
-        self.assertEqual(self.store.project("r_mod")["status"], "BUILD_PASSED_GAME_UNTESTED")
+    """Legacy preferences are never a user decision on a concrete execution."""
 
-    def test_build_failure_under_autopilot_runs_the_repair_and_rebuilds(self):
+    def test_stored_policy_cannot_cross_a_build_or_server_gate(self):
+        from mod_orchestra.dispatch import autopilot_policy, AUTOPILOT_DEFAULT
+        self.store.set_setting("r_mod", "autopilot", dict.fromkeys(AUTOPILOT_DEFAULT, True))
+        self.assertEqual(autopilot_policy(self.store, "r_mod"), AUTOPILOT_DEFAULT)
+        for stage in ("build", "server", "client"):
+            with self.subTest(stage=stage), patch("mod_orchestra.guidance.guidance", return_value={"stage": stage}), \
+                    patch.object(self.store, "decide_approval") as decide, patch.object(build_mod, "run_logged") as run:
+                out = orchestrate(self.store, "r_mod", provider=FakeProvider(reply(GOOD)))
+                self.assertEqual(out["gates"], [])
+                self.assertEqual(self.store.approvals("r_mod"), [])
+                decide.assert_not_called()
+                run.assert_not_called()
+
+    def test_after_repair_another_review_is_required(self):
         self.store.set_setting("r_mod", "autopilot", {"build": True})
-        calls = {"n": 0}
-        def launcher(root):
-            calls["n"] += 1
-            return self.fake_gradle(1 if calls["n"] == 1 else 0)
-        with patch.object(build_mod, "_gradle_launcher", side_effect=launcher):
-            out = orchestrate(self.store, "r_mod", max_runs=4, provider=FakeProvider(reply(GOOD | {"task": "r_mod:REPAIR:1"})))
-        self.assertEqual([g["status"] for g in out["gates"]], ["BUILD_FAILED", "BUILD_PASS"])
-        self.assertEqual([r["task"] for r in out["runs"]], ["r_mod:REPAIR:1"])
-        self.assertIn("server smoke", out["stopped_because"])
+        task = open_repair_task(self.store, "r_mod", reason="synthetic failure", source="controller-build")["task"]
+        with patch.object(build_mod, "run_logged") as run:
+            out = orchestrate(self.store, "r_mod", provider=FakeProvider(reply(GOOD | {"task": task})))
+        self.assertEqual([r["task"] for r in out["runs"]], [task])
+        self.assertIn("approve a new build", out["stopped_because"])
+        self.assertEqual(self.store.approvals("r_mod"), [])
+        run.assert_not_called()
 
     def test_questions_always_stop(self):
         from mod_orchestra import workflow as wf

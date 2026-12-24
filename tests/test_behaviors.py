@@ -60,18 +60,19 @@ class TestBehaviorSpec(unittest.TestCase):
         self.assertEqual(read_spec(raw).behaviors, [])
 
     def test_the_interpreter_is_told_about_behaviors_and_primates(self):
-        for needle in ('"behaviors"', "3-6 coherent behaviors", "EVERY number the user gave", "never one per sentence", "primate", "knuckle-walking primates", "write each as a `behavior`"):
+        for needle in ('"behaviors"', "Group related mechanics into coherent behaviors", "EVERY number the user gave", "One behavior may be enough", "primate", "knuckle-walking primates", "write each as a `behavior`"):
             self.assertIn(needle, SPEC_INSTRUCTIONS.replace("{{", "{").replace("}}", "}"))
+        self.assertNotIn("3-6 coherent behaviors", SPEC_INSTRUCTIONS)
         self.assertNotIn("keep the user's wish in `unknowns`", SPEC_INSTRUCTIONS)                    # the old instruction that dropped custom AI
 
     def test_the_rules_learned_from_a_real_interpretation(self):
         text = SPEC_INSTRUCTIONS.replace("{{", "{").replace("}}", "}")
         for needle in ("A behavior is a `capability` when it is something mobs CARRY", "built once as a\nreusable component wired to each carrier", "Use `after` ONLY when a behavior needs code or an effect that another one creates", "must not wait for each other", "Say WHEN every mechanic triggers",
-                       "what every new effect, projectile or state DOES in numbers", "state the reading you chose as the FIRST assumption", "over many trials every outcome appears",
+                       "what every new effect, projectile or state DOES in numbers", "If two readings would build different things", "ask which to use", "over many trials every outcome appears",
                        "What the user says explicitly always wins", "only the Spitter spits", "belongs to every member of that group", "that effect IS how the group does the thing", "never let a member bypass the effect with a shortcut of your own", "so the user can see how far you went"):
             self.assertIn(needle, text)
-        from mod_orchestra.guidance import guidance
-        self.assertNotIn("a tab and mobs", open(Path(__file__).resolve().parents[1] / "src/mod_orchestra/guidance.py", encoding="utf8").read())
+        guidance = Path(__file__).resolve().parents[1] / "src/mod_orchestra/guidance.py"
+        self.assertNotIn("a tab and mobs", guidance.read_text(encoding="utf8"))
 
 
 class TestGenerationPlansBehaviors(unittest.TestCase):
@@ -266,18 +267,21 @@ class TestTheButtonRetries(unittest.TestCase):
         self.assertEqual(out["task_state"], "WAITING_USER"); self.assertEqual(sum(1 for r in self.store.runs("infect")), 1)
         self.assertTrue(read_spec(self.store.project("infect")["spec"]).assumptions[-1].startswith("Trimmed to fit"))
 
-    def test_a_structural_error_is_retried_once_with_its_reason_and_then_reported(self):
+    def test_a_structural_error_requeues_with_reason_without_a_second_call(self):
         from mod_orchestra.dispatch import dispatch_with_retry
         from mod_orchestra.provider import FakeProvider
         p = proposal(); p["behaviors"][0]["affects"] = ["ghost"]
         out = dispatch_with_retry(self.store, "infect", task_id="infect:SPEC", provider=FakeProvider(self.reply(p)))
         self.assertEqual(out["task_state"], "FAILED"); self.assertIn("proposal rejected", out["error"])
-        self.assertEqual(len(self.store.runs("infect")), 2)                                                  # the first run plus exactly one retry
-        retries = [e for e in self.store.events("infect", 200) if e["kind"] == "AUTO_RETRY"]
+        self.assertEqual(len(self.store.runs("infect")), 1)
+        self.assertEqual(self.store.lease_info("infect:SPEC")["state"], "READY")
+        self.assertEqual(out["retry_available"]["task"], "infect:SPEC")
+        self.assertNotIn("auto_retry", out)
+        retries = [e for e in self.store.events("infect", 200) if e["kind"] == "RETRY_READY"]
         self.assertEqual(len(retries), 1); self.assertIn("unknown identifiers", retries[0]["payload"]["reason"])
         self.assertIn("PREVIOUS ATTEMPT REJECTED BY THE CONTROLLER", self.store.task_instructions("infect:SPEC"))
 
-    def test_the_retry_gets_the_reason_and_can_succeed(self):
+    def test_the_explicit_retry_gets_the_reason_and_can_succeed(self):
         from mod_orchestra.dispatch import dispatch_with_retry
         from mod_orchestra.provider import FakeProvider
         bad = proposal(); bad["behaviors"][0]["affects"] = ["ghost"]
@@ -285,9 +289,36 @@ class TestTheButtonRetries(unittest.TestCase):
         class Sequence(FakeProvider):
             def run(self, envelope, log_path):
                 self.reply = next(replies); return super().run(envelope, log_path)
-        out = dispatch_with_retry(self.store, "infect", task_id="infect:SPEC", provider=Sequence(""))
+        worker = Sequence("")
+        first = dispatch_with_retry(self.store, "infect", task_id="infect:SPEC", provider=worker)
+        self.assertEqual(first["task_state"], "FAILED")
+        self.assertEqual(len(worker.envelopes), 1)
+        out = dispatch_with_retry(self.store, "infect", task_id="infect:SPEC", provider=worker)
+        self.assertIn("unknown identifiers", worker.envelopes[1].extra_instructions)
         self.assertEqual(out["task_state"], "WAITING_USER"); self.assertEqual(len(self.store.runs("infect")), 2)
         self.assertEqual(len(read_spec(self.store.project("infect")["spec"]).behaviors), 5)
+
+    def test_manual_retry_policy_uses_the_selected_task_even_without_a_task_id(self):
+        from mod_orchestra.dispatch import dispatch_with_retry
+        from mod_orchestra.provider import FakeProvider
+        for suffix, role, unpriced, calls in (
+            ("SPEC", "interpreter", False, 1), ("CHAT:1", "coordinator", False, 1),
+            ("ASK:1", "planner", False, 1), ("PLAN", "planner", False, 1),
+            ("FEATURE:1", "coder", False, 2), ("FEATURE:1", "coder", True, 1),
+        ):
+            tid = "infect:" + suffix
+            failure = {"task": tid, "role": role, "cost_unknown": unpriced, "task_state": "FAILED",
+                       "auto_retry": {"task": tid, "attempt": 1}}
+            with self.subTest(task=tid, unpriced=unpriced), patch("mod_orchestra.dispatch.dispatch",
+                    side_effect=[failure, {"task_state": "DONE"}]) as run:
+                worker = FakeProvider("")
+                result = dispatch_with_retry(self.store, "infect", provider=worker)
+                self.assertEqual(run.call_count, calls)
+                if calls == 2:
+                    run.assert_called_with(self.store, "infect", task_id=tid, provider=worker)
+                    self.assertEqual(result["task_state"], "DONE")
+                else:
+                    self.assertEqual(result["retry_available"]["task"], tid)
 
 
 class TestPrimateRig(unittest.TestCase):

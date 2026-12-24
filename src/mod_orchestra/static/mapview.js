@@ -699,9 +699,28 @@ const MapView = (() => {
         pbox.append(el("div", "Projectiles", "eyebrow"));
         for (const [pid3, a] of mine) {
           const row2 = el("div", null, "proj-line"); row2.append(el("span", `${pid3}: ${a.what}`, "muted"));
-          row2.append(btn(a.model3d ? "3D model…" : "Make it 3D", () => make3d(p, { identifier: pid3, label: pid3, model3d: a.model3d, projectile: true }), "mini"));
+          const pending = executionBlocked() && pendingDesign(p, "PROJ3D:" + pid3);
+          const labels = pending ? ["Saved 3D request", "Solicitud 3D guardada"] :
+            a.model3d ? ["3D model…", "Modelo 3D…"] : ["Make it 3D", "Crear en 3D"];
+          row2.append(localButton(...labels, () => make3d(p, { identifier: pid3, label: pid3, model3d: a.model3d, projectile: true }), "mini"));
           if (a.model3d) row2.append(btn("Open in Blockbench", () => openModel(p, { projectile: pid3 }), "mini secondary"));
-          if (a.model3d) row2.append(btn("Animate", async () => {
+          if (a.model3d && executionBlocked()) {
+            const key = "ANIMATE:projectile:" + pid3;
+            const existing = pendingDesign(p, key);
+            const replace = canReplaceAnimation(p, existing);
+            if (replace) row2.append(designButton(p, existing, "mini secondary"));
+            const action = replace ? ["Replace failed animation", "Reemplazar animación fallida"] : ["Animate", "Animar"];
+            row2.append(localButton(...action, async () => {
+              if (existing && !replace) return openDesignRequest(p, existing.id);
+              const message = replace ? copy("Replace the failed request using the current model. How does it move in flight?",
+                "Reemplaza la solicitud fallida con el modelo actual. ¿Cómo se mueve en vuelo?") :
+                copy("How does it move in flight?", "¿Cómo se mueve en vuelo?");
+              const what = await promptBox(message, "", {
+                title: copy(`Animate ${pid3}`, `Animar ${pid3}`), ok: copy("Save request", "Guardar solicitud"), multiline: true, required: true
+              });
+              if (what) await saveDesign(p, key, "animate", { kind: "projectile", ident: pid3, anims: [{ name: "flight", what: what.trim() }] }, replace ? existing : null);
+            }, "mini secondary"));
+          } else if (a.model3d) row2.append(btn("Animate", async () => {
             const v = await promptBox("How does it move while it flies? (the designer animates it; its shape and texture stay as they are)", "", { title: `Animate ${pid3}`, ok: "Animate", multiline: true, required: true });
             if (v == null) return;
             const out = await api(`/api/project/${p.id}/animate`, { kind: "projectile", ident: pid3, anims: [{ name: "flight", what: v.trim() }] });

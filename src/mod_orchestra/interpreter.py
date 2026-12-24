@@ -13,13 +13,17 @@ import json
 from .spec import Spec, read_spec, SCHEMA_VERSION, RECIPE_KINDS
 from .state import Store, StateError
 from .validation import InputError
+from .chat import CONVERSATION_RULES, MAX_TEXT
 
 MAX_QUESTIONS = 3
+MAX_IDEA = 16_000
 
-SPEC_INSTRUCTIONS = f"""
+SPEC_INSTRUCTIONS = CONVERSATION_RULES + f"""
 ## Your job on this task (interpreter)
-Turn the user's idea into a complete, concrete spec for a Fabric 1.21.1 mod using ONLY what the generator
-supports: items, blocks, a creative tab, crafting/smelting recipes, block drops, tool/armor sets from a material
+Use one read-only turn. As Coordinator, put your brief response in `reply` and unresolved gameplay decisions
+under `questions`. When a decision blocks the design, omit `spec` and ask first. Never return an action plan here.
+As Interpreter, turn the agreed idea into a concrete Fabric 1.21.1 draft. The generator supports ores, structures,
+biomes, dimensions, sounds, enchantments, items, blocks, a creative tab, crafting/smelting recipes, block drops, tool/armor sets from a material
 (sword, pickaxe, axe, shovel, hoe, helmet, chestplate, leggings, boots with vanilla-like numbers), foods, and simple mobs (a GeckoLib
 entity with idle + walk animations, basic AI — passive wanders, neutral fights back when hurt, hostile attacks players —, spawn egg, loot on death with counts and chance). Preserve the user's
 intent and wording; do not add content they did not ask for; do not drop content they did ask for.
@@ -27,10 +31,8 @@ Mechanics the generator cannot express (a mob infecting or converting others, pr
 mobs that break blocks or jump unusually high, bosses with phases, GUIs, commands, events) are NOT dropped and NOT faked as items: write each as a `behavior` (below), which
 the coder implements after generation and proves with GameTests. Use `unknowns` only for wishes that no behavior could describe, and ask about them only if they block the rest.
 
-Ask at most {MAX_QUESTIONS} questions, and only when the answer changes files the user DID ask for: ambiguous
-counts, missing ingredients for a recipe the user implied, or which block an ore should drop from. Never ask
-whether to ADD something they did not mention (extra recipes, variants, deepslate ores, a tab): if they did
-not ask for it, leave it out and note it once under `assumptions`. A clear idea deserves zero questions. Prefer sensible vanilla
+Ask at most {MAX_QUESTIONS} questions per turn and only when the answer materially affects the requested design.
+Use the user's earlier answers and choices. Prefer sensible vanilla
 defaults (ore → 1 gem, Fortune, Silk Touch; 9 gems ↔ 1 block; smelting 0.7 xp / 200 ticks) and state them
 in `assumptions` instead of asking. Write everything in English identifiers (snake_case) even if the user
 wrote in Spanish; keep labels in the user's language.
@@ -82,7 +84,7 @@ Behaviors (`"behaviors"` in the spec, a list; empty when the idea has only conte
 A behavior is a `capability` when it is something mobs CARRY (infection, a freezing touch, an explosion on death, a regeneration aura): `affects` then lists exactly the mobs that carry it, which the user sees as checkboxes and corrects, and it is built once as a
 reusable component wired to each carrier. Everything else (one mob's movement, one projectile, a one-off rule) is a `mechanic`. Describe in a capability how each carrier applies it when they differ (a melee hit, a projectile); a delivery that is a mechanic of its own (a
 spit projectile) is a separate behavior that comes `after` the capability.
-Group related mechanics into 3-6 coherent behaviors (a whole infection system in one, a ranged attack with its effect in another, one mob's block-breaking and jumping in another), never one per sentence and never one giant card.
+Group related mechanics into coherent behaviors (a whole infection system in one, a ranged attack with its effect in another). One behavior may be enough.
 Order them so that foundations come first. Use `after` ONLY when a behavior needs code or an effect that another one creates (the acid needs the infection system); independent mechanics, such as one mob's movement versus its attacks or two different mobs, must not wait for each other.
 Say WHEN every mechanic triggers (on hit, on death, after a delay) and what every new effect, projectile or state DOES in numbers (damage per second, duration, speed, range), with a criterion that proves it: a behavior that only names an effect leaves the coder to invent it.
 Infer the mechanism that makes the idea hang together. What the user says explicitly always wins: if they limit something ("only the Spitter spits", "just the Brute breaks blocks"), only those have it, and a description of one member doing something never limits the others by itself.
@@ -90,7 +92,7 @@ Where the user did not limit it, a capability given to a whole group ("these zom
 When the idea introduces a new status effect and ties a consequence to it (a mob that dies under it transforms, drops something or changes state), that effect IS how the group does the thing: put the effect and its
 consequence in ONE foundation behavior, then give every member the user says can do it its own way of applying it (melee hit, projectile, aura) in a behavior that comes `after` the foundation. Never leave a member
 without the capability, and never let a member bypass the effect with a shortcut of your own. List every inference like this under `assumptions`, so the user can see how far you went.
-If the idea allows two readings that would build different things (infect on hit versus convert on death), state the reading you chose as the FIRST assumption. When the user says something happens "at random", add a criterion that over many trials every outcome appears. Do not invent mechanics the user did not describe; where the user left a number open (infection time, damage), pick a sensible one, put it in the description
+If two readings would build different things (infect on hit versus convert on death), ask which to use. When the user says something happens "at random", add a criterion that over many trials every outcome appears. Do not invent mechanics the user did not describe. Where the user left a number open (infection time, damage), pick a sensible one, put it in the description
 and list it under `assumptions`. Mobs a behavior is about must still be listed under `mobs` with their stats; a behavior never replaces the mob.
 The user's style words are the art direction: whatever adjectives they use about how a thing should look or feel belong in the concept AND in the tags, and the theme's colours must follow them: derive the palette from what they described,
 never from habit (not green because something is infected, not a saturated palette because it is a game).
@@ -111,9 +113,8 @@ A biped carries the best weapon or tool among its drops (sword, axe, pickaxe, sh
 Also put the questions (if any) under `questions`, as a list of plain sentences addressed to the user.
 Use status WAITING_USER (the user must answer or approve); never DONE. Do not create or edit any files.
 
-HARD REQUIREMENT: the `spec` object MUST be a key INSIDE the ```handoff JSON block. Prose, tables or a
-summary outside the block are ignored by the controller; a handoff without `spec` is rejected and the run
-is wasted. Keep explanations short and put them under `assumptions`/`unknowns`.
+Put `reply`, `questions` and the proposed `spec` inside the handoff JSON. Without open questions, `spec` is required.
+Keep any proposal separate from the question text. Explanations outside the block are ignored.
 """
 
 
@@ -260,16 +261,38 @@ def spec_from_proposal(current: dict, proposal: dict) -> Spec:
 
 def apply_interpretation(store: Store, pid: str, handoff: dict, run_id: str) -> dict:
     """Validate and store the interpreter's proposal; return what the user must do next."""
-    questions = [str(q).strip() for q in (handoff.get("questions") or []) if str(q).strip()]
+    raw_questions = handoff.get("questions") or []
+    if not isinstance(raw_questions, list) or any(not isinstance(q, str) for q in raw_questions):
+        raise InputError("questions must be plain sentences")
+    questions = [q.strip() for q in raw_questions if q.strip()]
     if len(questions) > MAX_QUESTIONS:
         raise InputError(f"interpreter asked {len(questions)} questions; the limit is {MAX_QUESTIONS}")
+    if handoff.get("changed_files") or handoff.get("plan"):
+        raise InputError("A draft turn cannot change files or launch a plan")
+    reply = handoff.get("reply", "")
+    if not isinstance(reply, str):
+        raise InputError("reply must be plain text")
+    message = "\n".join(filter(None, [reply.strip(), *questions]))
+    if len(message) > MAX_TEXT:
+        raise InputError(f"Keep the reply and questions under {MAX_TEXT} characters.")
     proposal = handoff.get("spec")
-    if proposal is None:
+    if proposal is None and not questions:
         raise InputError("interpreter handoff has no `spec` proposal")
     current = store.project(pid)["spec"]
-    spec = spec_from_proposal(current, proposal)
+    # A genuine clarification can precede any content. Preserve the last draft while the
+    # open decision blocks approval, without introducing a placeholder item.
+    spec = read_spec(current) if questions and not proposal else spec_from_proposal(current, proposal)
     stored = spec.to_dict() | {"questions": questions}
-    store.replace_spec(pid, stored, actor=f"run:{run_id}", reason="interpreter proposal")
+    # Only validated handoffs reach the transcript. Never impersonate an agent with a local response.
+    if message:
+        turn = ("interpreter", message)
+    else:
+        labels = [item.label for group in (spec.features, spec.mobs, spec.materials, spec.foods, spec.sounds,
+                                           spec.structures, spec.biomes, spec.dimensions, spec.enchantments) for item in group]
+        labels.extend(b.title for b in spec.behaviors)
+        turn = ("system", "Draft ready for review." + (" " + ", ".join(labels) if labels else ""))
+    store.replace_spec(pid, stored, actor=f"run:{run_id}", reason="interpreter proposal", turn=turn,
+                       expected_spec=current)
     summary = {"features": [f"{f.kind}:{f.identifier}" for f in spec.features], "recipes": [r.id for r in spec.recipes],
                "drops": [f"{d.block}->{d.item}" for d in spec.drops], "tab": spec.tab, "mobs": [f"{m.identifier} ({m.behavior})" for m in spec.mobs],
                "materials": [m.identifier for m in spec.materials], "foods": [f.identifier for f in spec.foods], "questions": questions,
@@ -280,6 +303,8 @@ def apply_interpretation(store: Store, pid: str, handoff: dict, run_id: str) -> 
 
 def answer(store: Store, pid: str, text: str) -> dict:
     """USER-ONLY: append an answer to the idea and reopen the SPEC task for another interpreter pass."""
+    if not isinstance(text, str) or len(text.strip()) > MAX_TEXT:
+        raise InputError(f"Keep your message under {MAX_TEXT} characters.")
     text = text.strip()
     if not text:
         raise InputError("Answer is empty")
@@ -287,17 +312,11 @@ def answer(store: Store, pid: str, text: str) -> dict:
     if proj["status"] not in ("IDEA", "PLAN_READY"):
         raise StateError("The idea cannot change once source is generated")
     spec = dict(proj["spec"])
-    questions = spec.get("questions") or []
     spec["idea"] = spec["idea"].rstrip() + "\n\n[user answer] " + text
+    if len(spec["idea"]) > MAX_IDEA:
+        raise InputError(f"The idea and its clarifications can contain up to {MAX_IDEA} characters.")
     spec["questions"] = []
-    store.replace_spec(pid, spec, actor="user", reason="answer")
-    store.add_event(pid, "user", "ANSWER", {"text": text[:300], "answered": questions[:3]})
+    store.replace_spec(pid, spec, actor="user", reason="answer", turn=("user", text),
+                       expected_spec=proj["spec"])
     task_id = f"{pid}:SPEC"
-    state = next((t["state"] for t in store.tasks(pid) if t["id"] == task_id), None)
-    if state in ("WAITING_USER", "FAILED", "BLOCKED", "DONE"):
-        if state == "DONE":
-            with store.tx() as con:
-                con.execute("UPDATE tasks SET state='READY',version=version+1,lease_owner=NULL,lease_expiry=NULL WHERE id=?", (task_id,))
-        else:
-            store.requeue(task_id, "answer given")
     return {"project": pid, "idea_appended": True, "spec_task": task_id, "next": f"craftctl dispatch {pid} --task {task_id}"}

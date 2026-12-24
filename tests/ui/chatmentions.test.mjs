@@ -13,7 +13,12 @@ const points = (sel = '#chat-points') => page.$$(`${sel} .card-chip`).map((c) =>
 const key = (k, init = {}) => { const e = new page.w.KeyboardEvent('keydown', {key: k, bubbles: true, cancelable: true, ...init}); ta().dispatchEvent(e); return e; };
 
 test.before(async () => {
-  server = await startServer(); page = await loadPage(server); page.overrides['/api/project/infect/dispatch'] = {started: true};
+  server = await startServer(); page = await loadPage(server); // Exercise persistence on the real fixture but intercept the provider turn.
+  page.overrides['/api/project/infect/chat-send'] = async init => {
+    const {text, attachments, tasks} = JSON.parse(init.body);
+    await page.eval('api("/api/project/infect/chat",' + JSON.stringify({text,attachments,tasks}) + ')');
+    return {started:true};
+  };
   await page.eval('openProject("infect")'); await page.idle();
 });
 test.after(async () => { if (page) await page.close(); if (server) server.stop(); });
@@ -30,7 +35,7 @@ test('typing @ opens the list of cards, narrowed by what follows; vanilla resour
 test('arrows move, Enter picks without sending or adding a line, Escape closes', async () => {
   await type('make @spit'); key('ArrowDown'); assert.equal(page.$('#chat-mention .mention-row.on .r-title').textContent, 'Spitter acid spit');
   key('ArrowUp'); const enter = key('Enter'); await page.idle();
-  assert.equal(enter.defaultPrevented, true); assert.equal(ta().value, 'make @spitter '); assert.ok(page.hidden('#chat-mention')); assert.equal(posts('/chat').length, 0);
+  assert.equal(enter.defaultPrevented, true); assert.equal(ta().value, 'make @spitter '); assert.ok(page.hidden('#chat-mention')); assert.equal(posts('/chat-send').length, 0);
   assert.deepEqual(points(), ['Spitter'], 'the box says what the message points at');
   await type('make @spitter and @bru'); assert.equal(key('Escape').defaultPrevented, true); assert.ok(page.hidden('#chat-mention')); assert.equal(ta().value, 'make @spitter and @bru');
   await type('make @spitter and @bru'); page.click(page.$('#chat-mention .mention-row')); await page.idle(); assert.equal(ta().value, 'make @spitter and @brute ');
@@ -44,18 +49,18 @@ test('what is not a card is just text: no chip, nothing blocked', async () => {
 
 test('Send carries the text; the server reads the mentions and the message shows them as chips that lead to the map', async () => {
   await type('make @spitter spit farther than @brute can reach, see @Override'); page.click(page.$('#chat-send'));
-  await page.waitFor(() => posts('/chat').length === 1 && points('#chat-messages .chat-msg.user').length === 2, 'sent and drawn');
-  assert.deepEqual({...posts('/chat')[0].body}, {text: 'make @spitter spit farther than @brute can reach, see @Override'}, 'the words are the message: nothing hidden rides along');
+  await page.waitFor(() => posts('/chat-send').length === 1 && points('#chat-messages .chat-msg.user').length === 2, 'sent and drawn');
+  assert.deepEqual({text: posts('/chat-send')[0].body.text, attachments:posts('/chat-send')[0].body.attachments}, {attachments:[], text: 'make @spitter spit farther than @brute can reach, see @Override'}, 'the words are the message: nothing hidden rides along');
   assert.deepEqual(points('#chat-messages .chat-msg.user'), ['Spitter', 'Brute']); assert.equal(ta().value, ''); assert.deepEqual(points(), []);
   page.click(page.$('#chat-messages .card-chip')); await page.waitFor(() => page.$('.tab.active').dataset.tab === 'map' && !page.hidden('#map-inspector'), 'the map, on that card');
   assert.equal(page.$('#map-inspector h3').textContent, 'Spitter');
 });
 
 test('Send to chat on a map card puts it in the message being written and brings the chat to the map; nothing is sent', async () => {
-  const n = posts('/chat').length; page.click(btnOf(page.$('#map-inspector'), 'Send to chat')); await page.idle();
+  const n = posts('/chat-send').length; page.click(btnOf(page.$('#map-inspector'), 'Send to chat')); await page.idle();
   assert.equal(page.$('.tab.active').dataset.tab, 'map', 'the user stays where the card is'); assert.ok(!page.hidden('#chat-dock')); assert.ok(page.$('#chat-dock').contains(ta()));
   assert.equal(ta().value, '@spitter '); assert.deepEqual(points(), ['Spitter']);
-  assert.match(page.toasts(), /Added to your message\. Say what you want from it\./); assert.equal(posts('/chat').length, n, 'pointing is not asking');
+  assert.match(page.toasts(), /Added to your message\. Say what you want from it\./); assert.equal(posts('/chat-send').length, n, 'pointing is not asking');
   ta().value = 'about @spitter'; page.eval('chatPoint(["spitter", "runner"])'); await page.idle();
   assert.equal(ta().value, 'about @spitter @runner ', 'a card already in the message is not added twice');
 });

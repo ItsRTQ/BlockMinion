@@ -28,8 +28,8 @@ def png(w, h, colours=((60, 200, 60, 255),)):
 
 
 def handoff(task, *, art=None, status="DONE", card=True):
-    h = {"task": task, "status": status, "scope": "feature", "changed_files": [], "checks_run": [{"command": "gradlew build", "exit_code": 0}],
-         "evidence": {"level": "BUILD_PASS", "pointer": "build"}, "risks": [], "unknowns": [], "needs_user": [], "next_agent": "designer"}
+    h = {"task": task, "status": status, "scope": "feature", "changed_files": [], "checks_run": [],
+         "evidence": {"level": "STATIC", "pointer": "source review"}, "risks": [], "unknowns": [], "needs_user": [], "next_agent": "designer"}
     if card:
         h["card"] = {"files": ["src/main/java/com/x/s/entity/AcidGlob.java"], "description": "the spitter spits a glob", "produces": ["acid_glob"]}
     if art is not None:
@@ -108,6 +108,25 @@ class CoderSide(Base):
 
 
 class DesignerSide(Base):
+    def test_handoff_pixel_grid_is_validated_and_installed_without_a_script(self):
+        data = json.loads(handoff(self.art, card=False).split("```handoff\n")[1].split("\n```")[0])
+        data["pixels"] = {"acid_glob": {"palette": {"a": "#ff9988", "b": "#123456"}, "rows": ["ab" * 8] * 16}}
+        agent = FakeProvider("```handoff\n" + json.dumps(data) + "\n```")
+        result = dispatch(self.store, "s_mod", task_id=self.art, provider=agent)
+        self.assertEqual(result["task_state"], "DONE", result)
+        self.assertNotEqual((self.ws / ASSET).read_bytes(), self.before)
+        self.assertEqual(validate_generated(self.ws)["status"], "PASS")
+
+    def test_pixel_grid_rejects_unknown_paths_symbols_and_oversized_content(self):
+        from mod_orchestra.models import stage_pixels
+        grid = {"palette": {"a": "#ff9988"}, "rows": ["a" * 16] * 16}
+        for key, value in (("../outside", grid), ("item", grid | {"rows": ["?" * 16] * 16}),
+                           ("item", grid | {"rows": ["a" * 257] * 16}), ("item", grid | {"palette": {"a": "invalid"}})):
+            with self.assertRaises(InputError):
+                stage_pixels(self.ws, "sprites", {"item": (16, 16)}, {key: value})
+        self.assertFalse((self.ws / "models/sprites/item.png").exists())
+        self.assertFalse((self.ws / "models/outside.png").exists())
+
     def setUp(self):
         super().setUp()
         self.before = self.placeholder().read_bytes()

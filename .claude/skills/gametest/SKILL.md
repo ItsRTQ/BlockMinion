@@ -40,4 +40,4 @@ Helper API: `setBlock`, `assertBlockPresent`, `assertBlock(pos, predicate, msg)`
 `assertItemEntityPresent(item, pos, radius)`, `makeMockServerPlayerInLevel()`, `pressButton`, `pullLever`, `getLevel()`, `absolutePos`, `runAfterDelay(ticks, Runnable)`,
 `succeedWhen(Runnable)`, `succeedIf`, `fail(msg)`, `succeed()`. Imports: `net.minecraft.gametest.framework.*`, `net.fabricmc.fabric.api.gametest.v1.FabricGameTest`.
 Rules: every test ends with `succeed()`/`succeedWhen`; no client classes (the test server is headless); keep tests deterministic (no random drops without seeds — assert "at least one" instead of counts); one test per acceptance criterion, named after it.
-Run locally: `./gradlew runGametest` (3–5 min; the first run downloads the server). Report the test names in `card.acceptance` mapping if you can.
+Report test names in `card.acceptance` where possible. Only the controller runs tests after a separate user approval.

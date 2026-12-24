@@ -9,7 +9,7 @@ description: A Fabric implementation task is READY.
 A Fabric implementation task is READY.
 
 ## Procedure
-Implement smallest scoped patch using version-matched APIs; prefer datagen; write tests; compile; record changed paths and evidence.
+Implement the smallest scoped patch with version-matched APIs. Prefer datagen. Write tests and report changed paths and static checks. Leave builds to the controller after user review.
 
 ## Shape
 Build it so the next change is small.
