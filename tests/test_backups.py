@@ -5,7 +5,9 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from mod_orchestra import backups, chat
+from mod_orchestra import backups, build, chat
+from mod_orchestra.execution import execution
+from release_fixture import fake_jdk
 from mod_orchestra.dispatch import dispatch
 from mod_orchestra.modmap import request_change
 from mod_orchestra.provider import FakeProvider
@@ -78,6 +80,45 @@ class Backups(Base):
         self.assertEqual([x["id"] for x in backups.listing(self.store, "s_mod")], [b["id"], a["id"]])
         self.assertEqual(backups.remove(self.store, "s_mod", a["id"]), {"deleted": a["id"]})
         self.assertEqual([x["note"] for x in backups.listing(self.store, "s_mod")], ["b"])
+
+    def test_restore_cannot_replay_a_grant_or_resurrect_verification_or_locks(self):
+        self.enterContext(fake_jdk())
+        pid = "s_mod"
+        grant = build.request_build(self.store, pid)["id"]
+        self.store.decide_approval(grant, True)
+        build.request_build(self.store, pid)
+        self.store.set_setting(pid, "update_pair", {"project": pid})
+        self.store.add_evidence(pid, "UPDATE_REHEARSAL", "controller", "test", artifact_sha256=None,
+                                manifest_sha256=None, payload={})
+        bid = backups.create(self.store, pid)["id"]
+        # Older snapshots may contain live settings. The restore must ignore them.
+        path = self.home / pid / f"{bid}.zip"
+        with zipfile.ZipFile(path) as src:
+            entries = {name: src.read(name) for name in src.namelist()}
+        snapshot = json.loads(entries["state.json"])
+        self.assertFalse(any(r["key"] in ("execution_lock", "update_pair") for r in snapshot["project_settings"]))
+        for key in ("execution_lock", "update_pair"):
+            snapshot["project_settings"].append({"project_id": pid, "key": key, "value_json": '{"old":true}'})
+        entries["state.json"] = json.dumps(snapshot)
+        with zipfile.ZipFile(path, "w") as out:
+            for name, data in entries.items():
+                out.writestr(name, data)
+        with patch.object(build, "run_logged", side_effect=OSError("test double")) as runner:
+            with self.assertRaises(OSError):
+                build.build_project(self.store, pid, grant)
+            with execution(self.store, pid, "build"):
+                with self.assertRaises(StateError):
+                    backups.restore(self.store, pid, bid)
+                with self.assertRaises(StateError):
+                    backups.create(self.store, pid)
+            backups.restore(self.store, pid, bid)
+            self.assertEqual([a["state"] for a in self.store.approvals(pid)], ["DENIED", "DENIED"])
+            self.assertIsNone(self.store.get_setting(pid, "execution_lock"))
+            self.assertIsNone(self.store.get_setting(pid, "update_pair"))
+            self.assertEqual(self.store.evidence(pid), [])
+            with self.assertRaises(StateError):
+                build.build_project(self.store, pid, grant)
+            runner.assert_called_once()
 
     def test_what_is_refused(self):
         made = backups.create(self.store, "s_mod")

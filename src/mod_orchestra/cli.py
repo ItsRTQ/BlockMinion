@@ -11,7 +11,7 @@ from .state import Store, StateError
 from .validation import InputError
 from .workflow import delete_project, new_project, plan_project, approve_spec, generate_project, summary, export_state_markdown
 from .fabric import validate_generated
-from .build import request_build, build_project, tail_log
+from .build import approval_current, request_build, build_project, tail_log
 from .capabilities import CAPABILITIES, available_tasks, handoff
 from .kb import search as kb_search
 from .diagnostics import project_diagnose
@@ -54,6 +54,7 @@ def parser() -> argparse.ArgumentParser:
     a = sub.add_parser("decide", help="USER-ONLY: grant or deny a specific operation")
     a.add_argument("approval_id")
     a.add_argument("decision", choices=["grant", "deny"])
+    a.add_argument("--eula", action="store_true", help="Accept the Minecraft EULA for this isolated server run (https://aka.ms/MinecraftEULA)")
     a = sub.add_parser("dispatch", help="Run ONE bounded agent worker on a READY task (uses the user's installed Claude Code)")
     a.add_argument("project"); a.add_argument("--task", default=None, help="Task id; default: first READY task")
     a.add_argument("--provider", choices=["claude-code", "gemini-cli", "antigravity-cli", "fake"], default=None, help="agent runtime for this call; default: the one saved in the UI, else CRAFTCTL_PROVIDER, else claude-code")
@@ -64,8 +65,8 @@ def parser() -> argparse.ArgumentParser:
     a.add_argument("project"); a.add_argument("--id", required=True, help="Short task suffix, e.g. SAPPHIRE -> <project>:SAPPHIRE")
     a.add_argument("--role", required=True, choices=sorted(__import__("mod_orchestra.capabilities", fromlist=["CAPABILITIES"]).CAPABILITIES))
     a.add_argument("--title", required=True); a.add_argument("--after", nargs="*", default=None, help="Task ids this one depends on")
-    a = sub.add_parser("autopilot", help="USER-ONLY: set what Autopilot may do on its own for a project (gates it may cross)")
-    a.add_argument("project"); a.add_argument("--allow", nargs="*", choices=["approve_spec", "generate", "build", "server_smoke", "all", "none"], default=None)
+    a = sub.add_parser("autopilot", help="Show or clear legacy automation preferences. Each execution needs its own approval.")
+    a.add_argument("project"); a.add_argument("--allow", choices=["none"])
     a = sub.add_parser("orchestrate", help="USER-ONLY: dispatch READY tasks one after another until you are needed or a budget is hit")
     a.add_argument("project"); a.add_argument("--max-runs", type=int, default=5); a.add_argument("--max-cost-usd", type=float, default=5.0)
     a.add_argument("--max-seconds", type=int, default=3600)
@@ -205,8 +206,12 @@ def parser() -> argparse.ArgumentParser:
     a.add_argument("--limit", type=int, default=None); a.add_argument("--provider", choices=["claude-code", "gemini-cli", "antigravity-cli", "fake"], default=None, help="agent runtime for this call; default: the one saved in the UI, else CRAFTCTL_PROVIDER, else claude-code"); a.add_argument("--fake-reply-file", default=None)
     a = sub.add_parser("answer", help="USER-ONLY: answer the interpreter's questions; appends to the idea and reopens the SPEC task")
     a.add_argument("project"); a.add_argument("text")
-    a = sub.add_parser("run-client", help="USER-ONLY: launch the game client for a project from anywhere (its isolated run/ dir); blocks until you close the game")
+    a = sub.add_parser("request-client", help="USER-ONLY: review one isolated client launch")
     a.add_argument("project")
+    a = sub.add_parser("run-client", help="USER-ONLY: launch the reviewed client once and wait for exit")
+    a.add_argument("project"); a.add_argument("--approval-id", required=True)
+    a = sub.add_parser("reconcile-execution", help="USER-ONLY: confirm that an interrupted process and its children have stopped")
+    a.add_argument("project"); a.add_argument("--confirmed-stopped", required=True, action="store_true")
     a = sub.add_parser("break", help="USER-ONLY test fixture: inject a known fault (missing-import | wrong-mapping | bad-loot-json) so the repair loop can be exercised")
     a.add_argument("project"); a.add_argument("--fault", required=True, choices=["missing-import", "wrong-mapping", "bad-loot-json"])
     a = sub.add_parser("accept-changes", help="USER-ONLY: accept the files a run reported as changed into the manifest (after reviewing `craftctl run <id>`)")
@@ -262,6 +267,14 @@ def dispatch(args: argparse.Namespace) -> object:
     if args.command == "kb-search":
         return kb_search(args.query, args.profile, limit=args.limit)
     store = Store(args.state_db)
+    pid = getattr(args, "project", None)
+    if args.command == "accept-changes":
+        with store.tx() as con:
+            row = con.execute("SELECT project_id FROM runs WHERE id=?", (args.run_id,)).fetchone()
+            pid = row[0] if row else None
+    if (pid and args.command not in ("reconcile-execution", "status", "approvals", "validate", "logs", "diagnose")
+            and store.get_setting(pid, "execution_lock")):
+        raise StateError("Execution in progress or awaiting recovery.")
     if args.command == "new":
         return new_project(store, name=args.name, mod_id=args.id, package=args.package, idea=args.idea)
     if args.command == "projects":
@@ -305,7 +318,12 @@ def dispatch(args: argparse.Namespace) -> object:
     if args.command == "approvals":
         return store.approvals(args.project)
     if args.command == "decide":
-        store.decide_approval(args.approval_id, args.decision == "grant")
+        if args.decision == "grant":
+            with store.tx() as con:
+                request = con.execute("SELECT * FROM approvals WHERE id=?", (args.approval_id,)).fetchone()
+            if not request or not approval_current(store, request["project_id"], dict(request)):
+                raise StateError("Approval is expired or no longer current. Request a fresh review.")
+        store.decide_approval(args.approval_id, args.decision == "grant", eula=args.eula)
         return {"status": args.decision.upper(), "id": args.approval_id}
     if args.command == "build":
         return build_project(store, args.project, args.approval_id)
@@ -328,9 +346,7 @@ def dispatch(args: argparse.Namespace) -> object:
     if args.command == "autopilot":
         from .dispatch import autopilot_policy, AUTOPILOT_DEFAULT
         if args.allow is not None:
-            allow = set(args.allow)
-            policy = {k: (k in allow or "all" in allow) and "none" not in allow for k in AUTOPILOT_DEFAULT}
-            store.set_setting(args.project, "autopilot", policy)
+            store.set_setting(args.project, "autopilot", {k: False for k in AUTOPILOT_DEFAULT})
         return autopilot_policy(store, args.project)
     if args.command == "orchestrate":
         from .dispatch import orchestrate
@@ -537,9 +553,15 @@ def dispatch(args: argparse.Namespace) -> object:
     if args.command == "answer":
         from .interpreter import answer
         return answer(store, args.project, args.text)
+    if args.command == "request-client":
+        from .smoke import request_client
+        return request_client(store, args.project)
+    if args.command == "reconcile-execution":
+        from .execution import reconcile_execution
+        return reconcile_execution(store, args.project, confirmed_stopped=args.confirmed_stopped)
     if args.command == "run-client":
         from .smoke import run_client
-        return run_client(store, args.project)
+        return run_client(store, args.project, args.approval_id)
     if args.command == "break":
         from .faults import inject_fault
         return inject_fault(store, args.project, args.fault)
@@ -576,8 +598,10 @@ def dispatch(args: argparse.Namespace) -> object:
         return store.force_release(args.task_id, args.reason)
     if args.command == "evidence":
         from .evidence import record_evidence
-        return record_evidence(store, args.project, args.level, actor="user", note=args.note,
-                               jar=Path(args.jar) if args.jar else None)
+        from .execution import execution
+        with execution(store, args.project, "observation"):
+            return record_evidence(store, args.project, args.level, actor="user", note=args.note,
+                                   jar=Path(args.jar) if args.jar else None)
     if args.command == "diagnose":
         return project_diagnose(store, args.project)
     if args.command == "logs":

@@ -86,7 +86,7 @@ def request_ask(store: Store, pid: str, text: str) -> dict:
     return {"task": task_id, "next": {"action": "dispatch", "payload": {"task": task_id}}}
 
 
-def apply_plan(store: Store, pid: str, task_id: str, handoff: dict) -> dict:
+def apply_plan(store: Store, pid: str, task_id: str, handoff: dict, *, reviewed_skins=None) -> dict:
     """Turn the planner's steps into real requests, chained; report what could not be applied."""
     from .animate import request_animate
     from .artreq import request_art_pass
@@ -124,6 +124,11 @@ def apply_plan(store: Store, pid: str, task_id: str, handoff: dict) -> dict:
                 from .research import request_research
                 out = request_research(store, pid, str(step.get("text", "")))
                 tids = [out["task"]]; sheets[n] = out["path"]
+            elif action == "modify_model" and step.get('target') in (reviewed_skins or {}):
+                from .feedback import give_model_feedback
+                target = step["target"]
+                tids = [give_model_feedback(store, pid, target, step["text"], scope="skin",
+                                            skin_revision=reviewed_skins[target])["task"]]
             elif action == "modify_model":
                 tids = [request_model_edit(store, pid, str(step.get("target", "")), str(step.get("text", "")), may_change=list(step.get("may_change") or []))["task"]]
             else:

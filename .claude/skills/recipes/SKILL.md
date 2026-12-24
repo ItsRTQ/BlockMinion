@@ -76,6 +76,6 @@ Imports: `net.fabricmc.fabric.api.itemgroup.v1.FabricItemGroup`, `net.minecraft.
 `net.minecraft.network.chat.Component`, `net.minecraft.resources.ResourceKey`, `net.minecraft.world.item.CreativeModeTab`, `net.minecraft.world.item.ItemStack`.
 
 ## Verify
-`./gradlew build` catches Java only. Recipe/loot JSON errors show in the dedicated server log at datapack load
+The controller build alone cannot prove datapack loading. Recipe/loot JSON errors show in the dedicated server log at datapack load
 (`Couldn't parse element minecraft:recipe/...`) — the user runs `craftctl request-smoke`/`server-smoke`. Recipe-book
 visibility and actual crafting are client checks the user performs; never claim them.

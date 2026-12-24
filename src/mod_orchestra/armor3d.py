@@ -116,8 +116,8 @@ editing the base cubes and ADDING cubes under those bones: a helmet crest or vis
 under the arm bones, a chest plate / belt / tassets under armorBody, greaves and boot plates under the leg and
 boot bones. Keep every cube within ~6 blocks-pixels of its bone so it moves with the limb. Only the bones for
 the pieces this set has matter (listed in the task), but leave the others in place.
-Texture: 64x64 (the template's UV layout); paint `models/<material>_armor.png` with a stdlib script in the mod's
-theme and set it with `bbmodel_geckolib_set_texture`. Match the palette of the set's inventory icons.
+Texture: 64x64 (the template's UV layout). Use `models/<material>_armor.png` if available and report BLOCKED
+if missing. Set it with `bbmodel_geckolib_set_texture`. Match the palette of the set's inventory icons.
 Deliverables in `models/`: `<material>_armor.bbmodel`, `<material>_armor.geo.json`
 (`bbmodel_geckolib_export_geometry`), `<material>_armor.animation.json` (`bbmodel_geckolib_export_animations`;
 an idle animation named `animation.<material>_armor.idle` must exist, even if static — add it with

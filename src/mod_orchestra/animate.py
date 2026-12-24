@@ -249,7 +249,8 @@ def shape_changes(before_geo: dict, after_geo: dict, before_png: bytes, after_pn
 
 
 def latest_request(store: Store, pid: str, task_id: str) -> dict | None:
-    return next((e["payload"] for e in store.events(pid, 500) if e["kind"] == "ANIMATE_REQUESTED" and e["payload"].get("task") == task_id), None)
+    return next((e["payload"] for e in reversed(store.events_of(pid, "ANIMATE_REQUESTED"))
+                 if e["payload"].get("task") == task_id), None)
 
 
 def whens(store: Store, pid: str, kind: str, ident: str) -> dict[str, str]:
@@ -361,7 +362,7 @@ def mob_brief(package: str, mob_class: str, mob: str, todo: dict[str, dict]) -> 
                   "".join(f'.triggerableAnim("{n}", RawAnimation.begin().thenPlay("animation.{mob}.{n}"))' for n in once) + ");`",
                   '   and call `triggerAnim("actions", "<name>")` on the server at each moment:']
         lines += [f"   - {n}: {a['when']}" for n, a in once.items()]
-    lines += ["Do not change the model files, idle, walk or attack, or anything else. Run ./gradlew build (or gradlew.bat build) and report BUILD_PASS only if it exits 0."]
+    lines += ["Do not change the model files, idle, walk or attack, or anything else. Report only static checks. Leave the build to the controller after user review."]
     return lines
 
 

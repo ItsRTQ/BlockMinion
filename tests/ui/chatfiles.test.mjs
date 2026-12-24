@@ -11,7 +11,12 @@ const PNG = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 0, 0, 0, 0
 const file = (name, bytes, type = '') => `new File([new Uint8Array(${JSON.stringify(typeof bytes === 'string' ? [...Buffer.from(bytes)] : bytes)})], ${JSON.stringify(name)}, {type: ${JSON.stringify(type)}})`;
 
 test.before(async () => {
-  server = await startServer(); page = await loadPage(server); page.overrides['/api/project/infect/dispatch'] = {started: true};
+  server = await startServer(); page = await loadPage(server); // Exercise persistence on the real fixture but intercept the provider turn.
+  page.overrides['/api/project/infect/chat-send'] = async init => {
+    const {text, attachments, tasks} = JSON.parse(init.body);
+    await page.eval('api("/api/project/infect/chat",' + JSON.stringify({text,attachments,tasks}) + ')');
+    return {started:true};
+  };
   await page.eval('openProject("infect")'); await page.idle();
 });
 test.after(async () => { if (page) await page.close(); if (server) server.stop(); });
@@ -53,22 +58,27 @@ test('a waiting file can be removed, and the ones left survive a reload of the p
         assert.deepEqual(again.$$('#chat-files .chat-file').map((c) => c.dataset.id), ['att-1', 'att-2', 'att-4']); } finally { await again.close(); }
 });
 
-test('Send carries the files with the words; the message shows them and the compose box is empty again', async () => {
+test('Send includes the selected attachments with the words', async () => {
   page.$('#chat-text').value = 'make the runner look like the picture and see why it crashes';
-  page.click(page.$('#chat-send')); await page.waitFor(() => posts('/chat').length === 1, 'the message');
-  assert.deepEqual({...posts('/chat')[0].body}, {text: 'make the runner look like the picture and see why it crashes', attachments: ['att-1', 'att-2', 'att-4']});
-  await page.waitFor(() => posts('/dispatch').length === 1 && chips('#chat-messages').length === 3, 'the turn dispatched and the message drawn');
+  page.click(page.$('#chat-send')); await page.waitFor(() => posts('/chat-send').length === 1, 'the message');
+  assert.deepEqual({text: posts('/chat-send')[0].body.text, attachments:posts('/chat-send')[0].body.attachments}, {text: 'make the runner look like the picture and see why it crashes', attachments: ['att-1', 'att-2', 'att-4']});
+  await page.waitFor(() => page.$('#chat-ask:enabled') && chips('#chat-messages').length === 3, 'the saved message and explicit action');
+  assert.equal(posts('/dispatch').length, 0);
   assert.equal(chips().length, 0); assert.equal(page.$('#chat-text').value, '');
-  const mine = page.$('#chat-messages .chat-msg.user'); assert.match(mine.querySelector('.chat-text').textContent, /look like the picture/);
+  // The first user turn is the original idea. These attachments belong to the latest one.
+  const mine = page.$$('#chat-messages .chat-msg.user').at(-1);
+  assert.equal(mine.querySelector('.chat-text').textContent, posts('/chat-send')[0].body.text);
   assert.deepEqual([...mine.querySelectorAll('.chat-file-name')].map((n) => n.textContent), ['how it looks.txt', 'crash.log', 'image.png']);
   assert.equal(mine.querySelectorAll('.chat-file button').length, 0, 'a sent file is part of the conversation: it cannot be removed');
 });
 
 test('files alone are a message; nothing at all is not', async () => {
-  page.click(page.$('#chat-send')); await page.waitFor(() => /Say something first/.test(page.toasts()), 'refused'); assert.equal(posts('/chat').length, 1);
+  page.click(page.$('#chat-send')); await page.waitFor(() => /Say something first/.test(page.toasts()), 'refused'); assert.equal(posts('/chat-send').length, 1);
   await page.eval(`chatAttach([${file('values.csv', 'damage,rate\n4,2\n')}])`); page.click(page.$('#chat-send'));
-  await page.waitFor(() => posts('/chat').length === 2, 'sent'); assert.deepEqual({...posts('/chat')[1].body}, {text: '', attachments: ['att-5']});
-  await page.waitFor(() => chips().length === 0, 'the box emptied once the server answered');   // the next test counts files from an empty box
+  await page.waitFor(() => posts('/chat-send').length === 2, 'sent'); assert.deepEqual({text: posts('/chat-send')[1].body.text, attachments:posts('/chat-send')[1].body.attachments}, {text: '', attachments: ['att-5']});
+  await page.waitFor(() => !page.$('#chat-send').disabled && chips().length === 0, 'the box emptied once the server answered');
+  assert.equal(posts('/dispatch').length, 0);
+  assert.equal(posts('/chat-send').length, 2);
 });
 
 test('at most six files per message, said before anything is uploaded', async () => {

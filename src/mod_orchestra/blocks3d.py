@@ -223,7 +223,7 @@ the block's icon). Create it with `bbmodel_geckolib_create` as `models/blocks3d/
 Space: the block's own space, x from -8 to 8, y from 0 (the floor it stands on) to 16, z from -8 to 8, its front facing north
 (-z). It may be smaller than the cube; the controller refuses a model beyond x/z -12..12 or y 0..24.
 Read the block's texture (`<texture>`) and keep its palette and character.
-Texture: paint `models/blocks3d/<id>.png` with a stdlib script (zlib/struct, no PIL) at the model's texture size and set it with
+Texture: use `models/blocks3d/<id>.png` at the model's texture size. Report BLOCKED if unavailable. Set it with
 `bbmodel_geckolib_set_texture`. Animation, all optional: a looping `animation.<id>.idle` only for something that moves by itself;
 actions the user's notes ask for as `animation.<id>.<action>` (loop off when it happens once, on when it lasts). With none,
 export an empty animation file.
@@ -272,7 +272,7 @@ def actions_brief(package: str, ident: str, actions: list[str], whens: dict, loo
         when = whens.get(a)
         lines.append(f"   - {a}{' (loops)' if a in loops else ''}: " + (f"the user says it plays {when}" if when else "at the moment its name describes"))
     lines += ["Do not touch the model files or assets/<mod>/model3d/index.json. Change nothing else.",
-              "Run ./gradlew build (or gradlew.bat build) and report BUILD_PASS only if it exits 0."]
+              "Report only static checks. Leave the build to the controller after user review."]
     return lines
 
 
@@ -311,7 +311,7 @@ def install_block3d(store: Store, pid: str, task_id: str, ident: str, *, run_id:
         store.add_task(pid, wire_task, "coder", f"Wire the 3D model of {ident}")
         brief = [f"The block {ident} now has a 3D model (assets/{pid}/geo|animations|textures/block/model3d/). These edits could not be made by the",
                  "controller because the files have edits it did not record. Make exactly these and nothing else:"] + [f"- {x}" for x in coder]
-        brief += ["Run ./gradlew build (or gradlew.bat build) and report BUILD_PASS only if it exits 0."]
+        brief += ["Report only static checks. Leave the build to the controller after user review."]
         with store.tx() as con:
             con.execute("INSERT OR REPLACE INTO task_instructions(task_id, text) VALUES(?,?)", (wire_task, "\n".join(brief)))
     if info["actions"]:

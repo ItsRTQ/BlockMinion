@@ -7,7 +7,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from mod_orchestra import broker, build as build_mod, redact as redact_mod, workflow
+from mod_orchestra import broker, redact as redact_mod, workflow
 from mod_orchestra.broker import controlled_env, run_logged
 from mod_orchestra.redact import redact, redact_obj
 from mod_orchestra.state import Store
@@ -60,7 +60,6 @@ class Broker(unittest.TestCase):
         self.assertIn(st, ("gone", "Z"), "background child must not survive the tree kill")
         self.assertIn("timeout after 2s", (d / "log.txt").read_text())
 
-    @unittest.skipIf(os.name == "nt", "POSIX shell script")
     def test_build_event_carries_broker_record(self):
         tmp = tempfile.TemporaryDirectory(); self.addCleanup(tmp.cleanup)
         base = Path(tmp.name); store = Store(base / "state.sqlite")
@@ -70,10 +69,9 @@ class Broker(unittest.TestCase):
             (base / "projects").mkdir()
             workflow.new_project(store, name="B", mod_id="b_mod", package="com.x.b", idea="items: gem")
             workflow.plan_project(store, "b_mod"); workflow.approve_spec(store, "b_mod"); workflow.generate_project(store, "b_mod")
-        fake = base / "fake"; fake.write_text("#!/bin/sh\nmkdir -p build/libs; echo j > build/libs/b_mod-1.0.0.jar\n"); fake.chmod(0o755)
-        a = build_mod.request_build(store, "b_mod"); store.decide_approval(a["id"], True)
-        with patch.object(build_mod, "_gradle_launcher", return_value=fake):
-            r = build_mod.build_project(store, "b_mod", a["id"])
+        from release_fixture import fake_jdk, synthetic_build
+        with fake_jdk():
+            r = synthetic_build(store, "b_mod")
         self.assertEqual(r["status"], "BUILD_PASS"); self.assertFalse(r["killed"]); self.assertIn("duration_s", r)
         ev = next(e for e in store.events("b_mod") if e["kind"] == "BUILD_RESULT")
         self.assertIn("pid", ev["payload"])

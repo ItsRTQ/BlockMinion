@@ -60,6 +60,19 @@ class Staging(unittest.TestCase):
         spec = interpret(name="Crystal Example", mod_id="crystal_example", package="com.x.c", idea="items: a_gem", profile=SUPPORTED_PROFILE)
         self.assertRegex(staging_dir_for(spec, self.projects / "crystal_example").name, r"^crystal_example-\d{8}-")
 
+    def test_staging_label_budget_preserves_the_full_id_and_short_names(self):
+        pid = "bm_a_sky_crystal_more_40c08ae6"
+        boundary = "a" * (40 - len(pid) - 1)
+        for name, label in ((boundary, f"{boundary}-{pid}"), (boundary + "b", pid),
+                            ("A sky crystal. More detail. More detail. More detail.", pid)):
+            with self.subTest(name=name):
+                spec = interpret(name=name, mod_id=pid, package=f"local.blockminion.{pid}",
+                                 idea="items: a_gem", profile=SUPPORTED_PROFILE)
+                staged = staging_dir_for(spec, self.projects / pid)
+                self.assertEqual(staged.parent, self.projects / STAGING_DIRNAME)
+                self.assertRegex(staged.name, rf"^{label}-\d{{8}}-\d{{6}}-[0-9a-f]{{4}}$")
+                self.assertEqual((spec.name, spec.mod_id), (name, pid))
+
     def test_nonempty_final_dir_is_refused_before_staging(self):
         self.root.mkdir(); (self.root / "keep.txt").write_text("mine")
         with self.assertRaises(Exception):

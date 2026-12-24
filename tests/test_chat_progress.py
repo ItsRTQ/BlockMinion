@@ -60,7 +60,8 @@ class Progress(Base):
         p = self.prog(); self.assertEqual((p["state"], p["done"]), ("done", 3))
         end = self.notes()[-1]
         self.assertIn("All 3 steps finished.", end); self.assertIn("nothing has been tried in the game yet", end)
-        self.assertIn("- part 1 of the pool", end); self.assertIn("- part 3 of the pool", end); self.assertIn("Test in game", end)
+        self.assertIn("- part 1 of the pool", end); self.assertIn("- part 3 of the pool", end); self.assertIn("Test in the project header", end)
+        self.assertNotIn("Mobs", end)
         self.assertEqual(len(self.notes()), 4)
         self.assertEqual([e["kind"] for e in self.store.events("s_mod", 400)].count("PLAN_FINISHED"), 1)
 
@@ -96,7 +97,17 @@ class Progress(Base):
         dispatch(self.store, "s_mod", task_id=t2, provider=worker(t2))
         chat.skip_step(self.store, "s_mod", 3)          # a ready step the user no longer wants
         p = self.prog(); self.assertEqual((p["state"], p["done"], p["total"]), ("done", 1, 1))
-        self.assertIn("All 1 step finished (step 1, 3 was skipped).", self.notes()[-1]); self.assertNotIn("- part 1", self.notes()[-1]); self.assertIn("- part 2", self.notes()[-1])
+        self.assertIn("One step finished (skipped steps 1, 3).", self.notes()[-1]); self.assertNotIn("- part 1", self.notes()[-1]); self.assertIn("- part 2", self.notes()[-1])
+
+    def test_completed_model_edit_points_to_preview_before_a_separately_requested_test(self):
+        plan = {"turn": "s_mod:CHAT:1", "steps": [{"action": "modify_model", "text": "Recolor the skin"}]}
+        chat._say_all_done(self.store, "s_mod", plan, {"total": 1, "steps": [{"step": 1, "status": "done"}]})
+        note = self.notes()[-1]
+        self.assertIn("One step finished.", note)
+        self.assertIn("More → Features → Mobs", note)
+        self.assertIn("current build, use Test in the project header", note)
+        self.assertIn("Nothing starts automatically", note)
+        self.assertNotIn("Test in game in the plan", note)
 
     def test_a_step_that_could_not_become_a_task_is_shown_and_the_next_still_waits_in_order(self):
         steps = [{"step": 1, "action": "change", "card": "acid_spit", "text": "one"}, {"step": 2, "action": "change", "card": "ghost_card", "text": "two"},
@@ -117,7 +128,7 @@ class Progress(Base):
         launched = self.plan(1)
         self.assertEqual(self.states(), ["ready"])
         dispatch(self.store, "s_mod", task_id=launched["first"], provider=worker(launched["first"]))
-        self.assertEqual(self.prog()["state"], "done"); self.assertIn("All 1 step finished.", self.notes()[-1])
+        self.assertEqual(self.prog()["state"], "done"); self.assertIn("One step finished.", self.notes()[-1])
         self.assertIsNone(chat.progress(self.store, "s_mod", {"steps": [], "launched": None}))
 
 

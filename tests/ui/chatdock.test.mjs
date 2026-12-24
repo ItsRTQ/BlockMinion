@@ -13,7 +13,9 @@ const view = (extra = {}) => ({messages: [{id: 1, role: 'user', text: 'pools'}, 
 
 test.before(async () => {
   server = await startServer(); page = await loadPage(server); page.overrides['/api/project/infect/dispatch'] = {started: true};
-  page.overrides['/api/project/infect/chat'] = (init) => (init && init.method === 'POST') ? {task: 'infect:CHAT:1', message: 3} : view();
+  page.overrides['/api/project/infect/chat-send'] = {started:true};
+  page.overrides['/api/project/infect/chat'] = (init) => (init && init.method === 'POST') ? {task: 'infect:CHAT:1', message: 3} :
+    view(posts('/chat').length && !posts('/dispatch').length ? {pending_turn: 'infect:CHAT:1', pending_state: 'READY'} : {});
   await page.eval('openProject("infect")'); await page.idle();
 });
 test.after(async () => { if (page) await page.close(); if (server) server.stop(); });
@@ -32,14 +34,17 @@ test('on any other tab a Chat button waits in the corner; it opens the panel wit
 
 test('a message sent from the panel is the same message: sent, dispatched, and the panel stays open', async () => {
   page.$('#chat-text').value = 'make the runner faster'; page.click(page.$('#chat-send'));
-  await page.waitFor(() => posts('/chat').length === 1 && posts('/dispatch').length === 1, 'sent from the panel'); assert.equal(posts('/chat')[0].body.text, 'make the runner faster');
+  await page.waitFor(() => posts('/chat-send').length === 1, 'sent from the panel');
+  assert.equal(posts('/chat-send')[0].body.text, 'make the runner faster');
+  assert.ok(page.hidden('#dlg'));
   await page.idle(); assert.ok(!page.hidden('#chat-dock')); assert.ok(inDock('#chat-text')); assert.equal(page.$('.tab.active').dataset.tab, 'map');
 });
 
 test('the panel follows the user across tabs, steps aside on the Chat tab, and comes back after it', async () => {
   tab('tasks'); assert.ok(!page.hidden('#chat-dock')); assert.ok(inDock('#chat-text'));
   tab('chat'); assert.ok(page.hidden('#chat-dock')); assert.ok(page.hidden('#chat-fab')); assert.ok(inTab('#chat-text') && inTab('#chat-messages'));
-  assert.deepEqual([...page.$('.chat-left').children].map((n) => n.id || n.tagName).slice(-2), ['chat-messages', 'chat-drop'], 'back in their place, in order');
+  assert.deepEqual([...page.$('.chat-left').children].slice(-3).map(n => n.id), ['chat-messages', 'idea-next', 'chat-drop'], 'back in their place, in order');
+  assert.ok(page.hidden('#idea-next'), 'draft actions stay hidden after generation');
   tab('map'); assert.ok(!page.hidden('#chat-dock')); assert.ok(inDock('#chat-text'));
 });
 
@@ -55,7 +60,7 @@ test('the panel says where the plan stands and can start the step that is ready'
     progress: {state: 'ready', done: 1, total: 2, busy: false, steps: [step(1, 'done'), step(2, 'ready')]}}});
   page.click(page.$('#chat-fab')); await page.eval('chatRefresh("infect")'); await page.idle();
   assert.match(page.$('#chat-dock-status').textContent, /plan: 1 of 2 steps/); const n = posts('/dispatch').length;
-  page.click(btnOf(page.$('#chat-dock-status'), 'Start step 2')); await page.waitFor(() => posts('/dispatch').length === n + 1, 'started from the panel'); assert.deepEqual({...posts('/dispatch').at(-1).body}, {task: T});
+  page.click(btnOf(page.$('#chat-dock-status'), 'Start step 2')); await page.waitFor(() => posts('/dispatch').length === n + 1, 'started from the panel'); assert.deepEqual({...posts('/dispatch').at(-1).body}, {task: T, provider: 'claude-code'});
 });
 
 test('news marks the button when the panel is closed, and opening it clears the mark', async () => {
@@ -84,8 +89,10 @@ test('the button says the news itself, offers to start the step that is ready, a
   page.overrides['/api/project/infect/chat'] = view(); await page.eval('chatRefresh("infect")'); await page.idle(); assert.equal(page.$('#chat-fab').dataset.state, '');
 });
 
-test('a project that has no chat yet has no button', async () => {
-  await page.eval('openProject("draft")'); await page.idle(); tab('tasks'); assert.ok(page.hidden('#chat-fab')); assert.ok(page.hidden('#chat-dock'));
+test('before generation the idea stays in Chat and the coordinator dock stays hidden', async () => {
+  await page.eval('openProject("draft")'); await page.idle();
+  assert.ok(inTab('#idea-next') && !page.hidden('#idea-next'), 'draft actions are visible in Chat');
+  tab('tasks'); assert.ok(page.hidden('#chat-fab')); assert.ok(page.hidden('#chat-dock'));
 });
 
 test('no native popup was used', () => assert.deepEqual(page.popups, []));

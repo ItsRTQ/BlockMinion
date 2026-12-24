@@ -61,31 +61,39 @@ If `which python` points at `…/WindowsApps/python.exe` even with `(.venv)` in 
 ## 3. First mod, from the UI (recommended)
 
 ```bash
-craftctl ui
+python -m blockminion ui
 ```
 
 It prints a `http://127.0.0.1:8765/#<token>` link; open it in your browser (the token is the only way in; the server listens on localhost only).
 
-1. **New mod** → name, mod id (lowercase), Java package (`com.yourname.yourmod`) and the idea in plain words, e.g.
-   *"a sky crystal ore that drops crystals, a crystal block made of 9 crystals, a full crystal tool and armor set, a crystal berry that gives night vision, and a small bird-like passive mob; creative tab 'Sky'"*.
-2. In **Now**, open *Autopilot permissions* and press **Allow everything up to the client**. Then **Autopilot** with a budget (say $5). It runs the interpreter, approves the spec if there are no questions, generates, runs the designer for the mob, builds, repairs if needed, and boots a dedicated server. It stops when it needs you.
-   - If the interpreter asks questions, answer them in **Now** and press Autopilot again.
-   - Each agent run uses your Claude Code session; typical costs are shown next to every run.
-3. When Now says **ready for your eyes**: **Launch game client**. Minecraft opens with only your mod. Look at the creative tab, craft something, spawn the mob with its egg, equip the armor.
-4. Back in the UI → **Verification** → record what you saw: `CLIENT_BOOT_PASS` (the game loaded the mod) and `CONTENT_VERIFIED` (the behaviour you checked). The project becomes **GAME_VERIFIED**.
+1. Enter a **Mod Name** and an idea such as “a sky crystal and a block made of nine crystals”. **Start chat** saves your draft locally. The ID and Java package are automatic.
+2. Request a plan when ready. Calls to your selected provider can use quota. Answer any questions, review and approve the spec, then generate the source. Finish pending edits before building. For a project you already generated, open it from the project list and continue below.
+3. In the project header choose **Build** for a first build or **Rebuild** after a change. Check the project, version, revision and tools. Expand **Paths, dependencies and checksums** for the full review. Gradle runs code without a sandbox, can download dependencies and replaces previous outputs. Choose **Approve and build** only if you trust those inputs. You can stay in chat during the build.
+4. **Review build** resumes a pending request. If you already granted permission in Activity, choose **Run build**. After a failure, **Review error** explains what happened. A retry needs a fresh approval.
+5. When the build is current, **Test** opens a separate review. **Open the game** launches the isolated client once. Check what changed in the game. Use **More → Verification** to record what you observed. **Package** downloads the current JAR.
+
+If the header shows **Review changes**, open it to see what blocked the build. Keep a separate copy of your edits and compare unexpected changes with a trusted backup. Avoid following links or running unfamiliar scripts. **Check again** refreshes the checks after you resolve the issue. It does not approve files or start a build. A normal `.gradle` cache directory can stay in place.
+
+### If Minecraft needs game files
+
+1. If **Prepare game files** appears, the last attempt to start this build failed during Loom’s asset download. Open the review. Check the project, version, build and tools. Declining leaves the game closed.
+2. **Allow once and prepare** permits a single online Gradle operation. Project and plugin code run without a sandbox. Gradle may contact Minecraft services and dependency repositories, use bandwidth and write to the project's isolated cache. Only proceed if you trust the project and tools.
+3. Wait for **Preparing Minecraft…** to finish. After success, choose **Test** and review **Open the game** separately. Starting the client uses offline Gradle. Preparation does not launch Minecraft, regenerate your mod or request another design.
+4. **Starting Minecraft…** means startup is in progress. Check that a window opens and the expected content appears before recording your observation. If startup fails, review the project message and Activity. A different failure may need a different remedy. A failed attempt spends its permission.
 
 Where to find things afterwards: the mod's JAR is `~/.minecraft-mod-orchestra/projects/<mod_id>/build/libs/<mod_id>-1.0.0.jar`; the editable Blockbench models are in `…/projects/<mod_id>/models/`.
 
-## 4. The same, from the terminal
+## 4. Developer commands for an existing generated project
+
+Review each request before granting it. Replace the sample IDs with the corresponding one-use IDs. Only request a client launch after the build succeeds.
 
 ```bash
-craftctl new --name "Sky Crystals" --id sky_crystals --package com.yourname.skycrystals --idea "items: sky crystal; blocks: crystal ore; mobs: sky critter; tab: Sky"
-craftctl autopilot sky_crystals --allow all
-craftctl orchestrate sky_crystals --max-cost-usd 5
-craftctl run-client sky_crystals
-craftctl evidence sky_crystals CLIENT_BOOT_PASS --note "Loading N mods: - sky_crystals 1.0.0"
-craftctl evidence sky_crystals CONTENT_VERIFIED --note "what you saw"
-craftctl status sky_crystals
+python -m blockminion request-build sky_crystals
+python -m blockminion decide BUILD_ID grant
+python -m blockminion build sky_crystals --approval-id BUILD_ID
+python -m blockminion request-client sky_crystals
+python -m blockminion decide CLIENT_ID grant
+python -m blockminion run-client sky_crystals --approval-id CLIENT_ID
 ```
 
 The `items: …; blocks: …; mobs: …; tab: …` grammar skips the interpreter; free text goes through it. Before generation you can shape the spec with `craftctl add-recipe / add-drop / add-material / add-food / add-mob / set-tab`; after generation the same things are added through the UI (a coder registers them).

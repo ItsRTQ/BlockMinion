@@ -3,10 +3,21 @@ generated, so it has coder tasks, a map and a gallery) `quiet` (two items, gener
 import json
 from pathlib import Path
 
-from mod_orchestra import workflow
+from mod_orchestra import fabric, workflow
 from mod_orchestra.config import HOME
 from mod_orchestra.interpreter import apply_interpretation
 from mod_orchestra.state import Store
+
+
+def seed_model_index(root: Path, data: dict) -> None:
+    """Record fixture art as a known edit so other source changes still block builds."""
+    relative = f"src/main/resources/assets/{root.name}/model3d/index.json"
+    index = root / relative
+    index.parent.mkdir(parents=True, exist_ok=True)
+    index.write_text(json.dumps(data), encoding="utf8")
+    revision = fabric.accept_changes(root, run_id="ui-seed", actor="controller", changed=[relative])
+    assert revision["accepted"] == [relative], revision
+
 
 FIX = Path(__file__).resolve().parents[1] / "fixtures"
 HOME.mkdir(parents=True, exist_ok=True)
@@ -41,8 +52,7 @@ store.add_event("infect", "controller", "ART_REQUESTED", {"task": "infect:ART:in
 # ...and that projectile already flies as a 3D model
 infect_root = Path(store.project("infect")["root"])
 (infect_root / "models/projectiles3d").mkdir(parents=True, exist_ok=True); (infect_root / "models/projectiles3d/bile_glob.bbmodel").write_text("{}")
-(infect_root / "src/main/resources/assets/infect/model3d").mkdir(parents=True, exist_ok=True)
-(infect_root / "src/main/resources/assets/infect/model3d/index.json").write_text(json.dumps({"items": [], "projectiles": ["bile_glob"]}))
+seed_model_index(infect_root, {"items": [], "projectiles": ["bile_glob"]})
 
 workflow.new_project(store, name="Quiet Gems", mod_id="quiet", package="com.example.quiet", idea="items: ruby, sapphire; blocks: ruby lamp")
 from mod_orchestra.specedit import add_material   # a material set: the Items tab draws it as one card (and offers 3D for the sword)
@@ -51,8 +61,7 @@ workflow.plan_project(store, "quiet"); workflow.approve_spec(store, "quiet"); wo
 # the ruby is already a 3D item
 quiet_root = Path(store.project("quiet")["root"])
 (quiet_root / "models/items3d").mkdir(parents=True, exist_ok=True); (quiet_root / "models/items3d/ruby.bbmodel").write_text("{}")
-(quiet_root / "src/main/resources/assets/quiet/model3d").mkdir(parents=True, exist_ok=True)
-(quiet_root / "src/main/resources/assets/quiet/model3d/index.json").write_text(json.dumps({"items": [{"id": "ruby", "animated": False}]}))
+seed_model_index(quiet_root, {"items": [{"id": "ruby", "animated": False}]})
 workflow.new_project(store, name="Draft Opal", mod_id="draft", package="com.example.draft", idea="items: opal, jade")   # not generated: its items can still be removed
 workflow.plan_project(store, "draft"); workflow.approve_spec(store, "draft")
 print("seeded", [p["id"] for p in store.projects()])

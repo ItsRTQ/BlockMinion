@@ -10,7 +10,7 @@ ROOT = Path(__file__).resolve().parents[1] / "src/mod_orchestra"
 
 SAME_AS = {   # CLI command -> the route of the UI that does the same thing
     "approve-spec": "approve", "set-carriers": "behavior-carriers", "edit-model": "model-edit", "import-model": "model-import", "hold-tweak": "hold",
-    "make-3d": "item3d", "request-art": "art-pass", "modify-model": "chat", "orchestrate": "autopilot",
+    "make-3d": "item3d", "request-art": "art-pass", "modify-model": "chat",
     "remove-mob": "remove-feature", "remove-material": "remove-feature", "remove-food": "remove-feature", "remove-ore": "remove-feature",
 }
 CLI_ONLY = {   # known gaps: what the UI does not offer yet (or never should), and why
@@ -22,7 +22,7 @@ CLI_ONLY = {   # known gaps: what the UI does not offer yet (or never should), a
     "set-body-plan": "GAP: a mob's body plan is chosen when the mob is added; changing it later is CLI only",
     "paint-skin": "a developer's shortcut to the designer's own tool",
     "accept-changes": "GAP: accepting files changed outside a task is CLI only",
-    "release": "GAP: making a release is CLI only",
+    "release": "a developer's task lease recovery command, unrelated to downloading a package",
     "add-sound": "GAP: the server has the route (`set-sound`) and no page calls it",
     "set-variants": "GAP: the server has the route and no page calls it (variants are chosen when the block is added)",
     "interpret-suite": "a developer's check of the interpreter, not a user action",

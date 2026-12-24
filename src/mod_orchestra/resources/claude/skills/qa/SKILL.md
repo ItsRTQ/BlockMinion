@@ -9,7 +9,7 @@ description: A slice/milestone approaches completion.
 A slice/milestone approaches completion.
 
 ## Procedure
-Run static, build, server/client, GameTest, multiplayer and visual gates as applicable; save fixtures/screenshots; identify missing evidence.
+Inspect available static, build, server, GameTest, multiplayer and visual evidence. Identify missing checks. Leave execution to the controller after separate user approvals.
 
 ## Critical safeguards
 - The Fabric MVP is pinned to Minecraft 1.21.1 (Mojang mappings, Loom 1.18.4). Static items/blocks are build- and game-verified (`examples/crystal_example/EVIDENCE.md`); anything beyond that is unverified until it passes the same gates.

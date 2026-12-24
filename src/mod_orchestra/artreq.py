@@ -18,6 +18,7 @@ import re
 import shutil
 from pathlib import Path
 
+from .models import PIXEL_HANDOFF, stage_pixels
 from .state import Store, StateError
 from .validation import InputError
 
@@ -162,14 +163,13 @@ def _owner_kind(spec, ident: str) -> str | None:
 ART_INSTRUCTIONS = """
 ## Your job on this task (designer — art for what the coder built)
 The coder implemented a mechanic and gave every visible thing it added its own placeholder texture. Paint each texture listed
-below and write it to `models/art/<id>.png` at EXACTLY the size given (the in-game code already points at it; a different size
-breaks it). Use a small stdlib-only Python script (zlib/struct, no PIL) kept at `models/art/paint.py`.
+below for `models/art/<id>.png` at EXACTLY the size given (the in-game code already points at it).
 Each one belongs to something in this mod: paint it in that thing's art direction (given below with it) so they read as one
 creature or one set. Where the mob's skin exists (`models/<mob>.png`), read it and take its colours. Make it read at its real size
 in the game: a clear shape, a darker edge, light from the top-left, transparent background unless it fills a whole surface.
 The controller refuses a texture that is missing, not the declared size, a single flat colour, or still the placeholder.
-Report every PNG path in `changed_files`. Do not touch `src/`: the controller installs them, and the coder checks the wiring afterwards.
-"""
+The controller installs approved textures and the coder checks the wiring afterwards.
+""" + PIXEL_HANDOFF
 
 
 def request_art(store: Store, pid: str, source_task: str, card: str, assets: list[dict]) -> dict:
@@ -194,7 +194,7 @@ def request_art(store: Store, pid: str, source_task: str, card: str, assets: lis
     wire += [f"- {a['path']} ({a['kind']}, {a['size'][0]}x{a['size'][1]}): {a['what']}" for a in assets]
     wire += ["Make sure everything uses them: item/entity/particle models and renderers point at these textures, nothing falls back to a vanilla texture,",
              "registrations and lang names are in place. Do not repaint or resize them. Change nothing else.",
-             "Run ./gradlew build (or gradlew.bat build) and report BUILD_PASS only if it exits 0."]
+             "Report only static checks. Leave the build to the controller after user review."]
     store.add_task(pid, wire_task, "coder", f"Wire the painted art in ({card})", after=[art_task])
     with store.tx() as con:
         con.execute("INSERT OR REPLACE INTO task_instructions(task_id, text) VALUES(?,?)", (art_task, "\n".join(lines)))
@@ -218,7 +218,7 @@ def after_coder_done(store: Store, pid: str, task_id: str, handoff: dict) -> dic
     return request_art(store, pid, task_id, card, assets)
 
 
-def install_art(store: Store, pid: str, task_id: str, *, run_id: str, actor: str) -> dict:
+def install_art(store: Store, pid: str, task_id: str, *, run_id: str, actor: str, pixels: dict | None = None) -> dict:
     """Check models/art/<id>.png for every texture of the ART task and copy the ones that pass over the coder's placeholders."""
     from .fabric import accept_changes
     from .models import _png_info
@@ -226,6 +226,7 @@ def install_art(store: Store, pid: str, task_id: str, *, run_id: str, actor: str
     if ev is None:
         raise StateError(f"No art request recorded for {task_id}")
     ws = Path(store.project(pid)["root"])
+    stage_pixels(ws, "art", {a["id"]: a["size"] for a in ev["payload"]["assets"]}, pixels)
     installed, rejected = [], {}
     for a in ev["payload"]["assets"]:
         src = ws / ART_DIR / f"{a['id']}.png"
@@ -268,7 +269,7 @@ def request_art_pass(store: Store, pid: str, card_id: str) -> dict:
              "Give each its own placeholder texture and switch the code to it, keeping the behaviour exactly as it is. Change nothing else."]
     brief += CODER_ART_RULE
     brief += ["If everything it shows is already this mod's own, change nothing and leave `art_needed` empty.",
-              "Run ./gradlew build (or gradlew.bat build) and report BUILD_PASS only if it exits 0."]
+              "Report only static checks. Leave the build to the controller after user review."]
     store.add_task(pid, task_id, "coder", f"Own art for: {card['title']}")
     with store.tx() as con:
         con.execute("INSERT OR REPLACE INTO task_instructions(task_id, text) VALUES(?,?)", (task_id, "\n".join(brief)))

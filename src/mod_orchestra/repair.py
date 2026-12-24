@@ -3,8 +3,8 @@
 A failed build never waits for a human to open a ticket: the controller creates a
 <project>:REPAIR:<n> task for the debugger with the diagnosis attached. orchestrate() then
 dispatches it like any other task. After MAX_ATTEMPTS failures for the same episode the task
-is BLOCKED and the user is told. The trusted build stays the user's: the debugger verifies
-its own fix with the workspace gradle, the user confirms with `craftctl build`.
+is BLOCKED and the user is told. The debugger checks its changes statically. The controller
+runs Gradle only after the user reviews the repair and explicitly approves a new one-use build.
 """
 from __future__ import annotations
 import re
@@ -26,10 +26,11 @@ def repair_attempt_number(task_id: str) -> int | None:
 def _episode_attempts(store: Store, pid: str) -> list[dict]:
     """Repair tasks since the last non-repair success (BUILD_PASS evidence or DONE non-repair build)."""
     tasks = [t for t in store.tasks(pid) if ":REPAIR:" in t["id"]]
-    # An episode ends when a repair task reaches DONE; everything after belongs to a new episode.
+    # An unused automatic repair retired by a successful retry also ends an episode.
+    superseded = {e["payload"]["task"] for e in store.events_of(pid, "REPAIR_SUPERSEDED")}
     episode: list[dict] = []
     for t in sorted(tasks, key=lambda t: repair_attempt_number(t["id"]) or 0):
-        if t["state"] == "DONE":
+        if t["state"] == "DONE" or (t["state"] == "CANCELLED" and t["id"] in superseded):
             episode = []
         else:
             episode.append(t)
@@ -58,7 +59,7 @@ def repair_context(store: Store, pid: str) -> str:
     diag = project_diagnose(store, pid)
     lines = ["", "## Build failure diagnosis (from craftctl diagnose)"]
     if diag.get("status") == "NO_LOG":
-        lines.append("- No build log on the controller side; the failure was reported by a worker. Run `./gradlew build` yourself first.")
+        lines.append("- No build log on the controller side; ask the user to review the build in BlockMinion.")
     else:
         if not diag["classifications"]:
             lines.append("- No known fingerprint matched; read the log tail below.")
@@ -75,7 +76,7 @@ def repair_context(store: Store, pid: str) -> str:
         lines += ["", "## Dedicated server smoke: lines mentioning this mod (redacted)", "```", redact("\n".join(hits) or "(none)"), "```"]
     lines += ["",
               "## Repair contract",
-              "One root cause, one minimal fix. Verify with `./gradlew build` (or `gradlew.bat build`) in this workspace and",
-              "report BUILD_PASS only with its exit 0 in checks_run. If the cause is outside this workspace or needs a",
+              "One root cause, one minimal fix. Report static checks. Every rebuild needs fresh user review and approval.",
+              " If the cause is outside this workspace or needs a",
               "decision from the user, report BLOCKED with the question under unknowns."]
     return "\n".join(lines)

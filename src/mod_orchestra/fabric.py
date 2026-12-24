@@ -15,6 +15,7 @@ import time
 import zlib
 from pathlib import Path
 from .state import StateError
+from .execution import UnsafePath, safe_path
 from .config import PROFILE, WRAPPER_DIR, WRAPPER_FILES, GENERATOR_VERSION
 from .spec import Spec, Recipe, Drop, resolve_ingredient, resolve_result
 from .textures import tinted_item_png, armor_layer_png, material_colors
@@ -26,6 +27,24 @@ from .gear import gear_registrations, gear_item_ids, gear_recipes, tier_java, cl
 from .geckolib import (GECKOLIB_VERSION, gradle_dependency_lines, main_registrations, entity_java, renderer_java,
                        client_init_java, placeholder_geo, placeholder_animation, placeholder_texture_size, entity_loot, class_name)
 from .validation import InputError, safe_inside, ensure_new_directory
+
+
+DEFAULT_MOD_VERSION = "1.0.0"
+
+
+def mod_version(project: dict) -> str | None:
+    """The intended first version or, after generation, the declared Gradle version. Never execute Gradle."""
+    if project["status"] in ("IDEA", "PLAN_READY"):
+        return DEFAULT_MOD_VERSION
+    try:
+        path = safe_path(Path(project["root"]), "gradle.properties")
+        if not path.is_file() or path.stat().st_size > 64 * 1024:
+            return None
+        properties = path.read_text(encoding="utf8")
+    except (OSError, UnicodeError, UnsafePath):
+        return None
+    versions = re.findall(r"(?m)^[ \t]*version[ \t]*[=:][ \t]*([\w.+-]{1,80})[ \t]*$", properties)
+    return versions[-1] if versions else None
 
 
 def placeholder_png(name: str, size: int = 16, height: int | None = None) -> bytes:
@@ -54,9 +73,11 @@ STAGING_ORPHAN_AGE = 3600  # seconds; stagings older than this are leftovers of 
 
 
 def staging_dir_for(spec: Spec, directory: Path) -> Path:
-    """projects/.staging/<name-slug>-<id>-<UTC timestamp>-<4 hex>: readable, unique per attempt (slug omitted when it equals the id)."""
-    slug = re.sub(r"[^a-z0-9]+", "_", spec.name.lower()).strip("_")[:40]
-    label = spec.mod_id if slug in ("", spec.mod_id) else f"{slug}-{spec.mod_id}"
+    """Keep the full ID and a unique suffix. Only add the name when it fits the Windows staging path budget."""
+    slug = re.sub(r"[^a-z0-9]+", "_", spec.name.lower()).strip("_")
+    label = f"{slug}-{spec.mod_id}"
+    if not slug or slug == spec.mod_id or len(label) > 40:
+        label = spec.mod_id
     stamp = time.strftime("%Y%m%d-%H%M%S", time.gmtime()) + "-" + secrets.token_hex(2)  # unique within a second
     return directory.parent / STAGING_DIRNAME / f"{label}-{stamp}"
 
@@ -172,7 +193,7 @@ loader_version={p['fabric_loader']}
 loom_version={p['loom']}
 
 # Mod Properties
-version=1.0.0
+version={DEFAULT_MOD_VERSION}
 group={spec.package}
 archives_base_name={spec.mod_id}
 
@@ -262,8 +283,9 @@ Minecraft {p['minecraft']} / Fabric Loader {p['fabric_loader']} / Loom {p['loom'
 
 1. Review generated source and dependencies.
 2. Install JDK {p['gradle_jdk_major']} (required to run Gradle {p['gradle']} + Loom). Sources compile with `--release {p['java_major']}`, so no separate JDK {p['java_major']} is needed.
-3. Run `./gradlew build` on Linux/macOS or `gradlew.bat build` on Windows. The wrapper is the official Gradle {p['gradle']} wrapper (hash-verified, Apache-2.0) and checks the distribution download against `distributionSha256Sum`.
-4. Review `build/libs/`. Do not call the mod tested until the game loads and the content is exercised.
+3. In BlockMinion, review the project and toolchain, then approve one build. Gradle runs without a sandbox. Each retry requires a new approval. The official Gradle {p['gradle']} wrapper (hash-verified, Apache-2.0) checks the distribution download against `distributionSha256Sum`.
+4. After a successful build, use **Package** in BlockMinion to download the current JAR.
+5. Use **Test** and approve one isolated Minecraft launch. Verify in person that the mod loads, the content works and the visuals look right before reporting those results.
 
 No existing Minecraft launcher installation is needed to compile, but network access is needed on initial Gradle resolution.
 
@@ -657,18 +679,21 @@ def accept_changes(path: Path, *, run_id: str, actor: str, changed: list[str]) -
 def validate_generated(path: Path) -> dict:
     manifest_file = path / ".mod-orchestra/generation-manifest.json"
     manifest = json.loads(manifest_file.read_text(encoding="utf8"))
-    problems = []
+    problems, issues = [], []
     files = current_hashes(manifest)
     for relative, expected in files.items():
         file_path = safe_inside(path, relative)
         if not file_path.is_file():
+            issues.append({"kind": "MISSING", "path": relative})
             problems.append("MISSING: " + relative)
         elif hashlib.sha256(file_path.read_bytes()).hexdigest() != expected:
+            issues.append({"kind": "CHANGED", "path": relative})
             problems.append("CHANGED: " + relative)
         if relative.endswith(".json") and file_path.is_file():
             try:
                 json.loads(file_path.read_text(encoding="utf8"))
             except (ValueError, UnicodeDecodeError) as exc:
+                issues.append({"kind": "INVALID_JSON", "path": relative})
                 problems.append("BAD JSON: " + relative + ": " + str(exc))
     return {"status": "PASS" if not problems else "FAIL", "checked": len(files), "revisions": len(manifest.get("revisions", [])),
-            "problems": problems, "note": "Static generation-only check; not a Minecraft build or runtime test"}
+            "problems": problems, "issues": issues, "note": "Static generation-only check; not a Minecraft build or runtime test"}

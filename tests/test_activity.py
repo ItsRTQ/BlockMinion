@@ -73,6 +73,10 @@ class TestSnapshot(unittest.TestCase):
         self.assertEqual(wait["state"], "waiting")
         bad = activity.finished_entry(self.store, "infect", {"job": "build", "started": now - 50, "finished": now, "error": "gradle exploded " * 40})
         self.assertEqual(bad["state"], "failed"); self.assertLessEqual(len(bad["error"]), 300)
+        for status, state in (("BUILD_FAILED", "failed"), ("BUILD_PASS", "done")):
+            build = activity.finished_entry(self.store, "infect", {"job": "build", "started": now - 50,
+                                                                   "finished": now, "result": {"status": status}})
+            self.assertEqual(build["state"], state)
         failed_task = activity.finished_entry(self.store, "infect", {"job": "dispatch", "started": now - 5, "finished": now, "result": {"task_state": "FAILED", "error": "proposal rejected"}})
         self.assertEqual((failed_task["state"], failed_task["error"]), ("failed", "proposal rejected"))
 

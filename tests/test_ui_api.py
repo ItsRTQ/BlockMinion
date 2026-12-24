@@ -10,6 +10,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from mod_orchestra import dispatch as dmod, ui, workflow
+from mod_orchestra.config import PROFILE
 from mod_orchestra.provider import FakeProvider
 from mod_orchestra.state import Store, StateError
 
@@ -74,6 +75,211 @@ class UiApi(unittest.TestCase):
         self.assertEqual(self.call("/api/project/u_mod/runs")[1], [])
         self.assertEqual(self.call("/api/project/u_mod/bogus")[0], 400)
 
+    def generated_release(self, pid):
+        from release_fixture import fake_jdk
+        self.enterContext(fake_jdk())
+        workflow.new_project(self.store, name="Crystal", mod_id=pid, package="local.crystal", idea="items: gem")
+        workflow.plan_project(self.store, pid)
+        workflow.approve_spec(self.store, pid)
+        workflow.generate_project(self.store, pid)
+        return "/api/project/" + pid
+
+    def test_mascot_assets_are_packaged_and_served_with_exact_types(self):
+        from importlib.resources import files
+        for name in ("building-192.webp", "building-still.png", "mascot-planning.png", "mascot-ready.png", "mascot-repair.png"):
+            with self.subTest(name=name), urllib.request.urlopen(f"http://127.0.0.1:{self.port}/{name}") as response:
+                raw = response.read()
+                self.assertEqual(raw, files("mod_orchestra").joinpath("static", name).read_bytes())
+                self.assertEqual(response.headers["X-Content-Type-Options"], "nosniff")
+                if name.endswith(".webp"):
+                    self.assertEqual(response.headers.get_content_type(), "image/webp")
+                    self.assertEqual(raw[8:12], b"WEBP")
+                    self.assertGreater(raw.count(b"ANMF"), 1)
+                else:
+                    self.assertEqual(response.headers.get_content_type(), "image/png")
+                    self.assertTrue(raw.startswith(b"\x89PNG"))
+
+    def test_offline_failure_needs_a_distinct_network_decision_before_asset_job(self):
+        from mod_orchestra import game_assets, smoke
+        from release_fixture import synthetic_build
+        from test_game_assets import MISSING, PREPARED, fake_run
+        pid = "asset_header"
+        base = self.generated_release(pid)
+        synthetic_build(self.store, pid)
+        other = "/api/project/u_mod"
+        view = self.call(base)[1]["release"]
+        selection = {key: view[key] for key in ("version", "revision")}
+        self.assertEqual(self.call(base + "/request-assets", selection)[0], 400)
+        with (patch.object(smoke, "run_logged", side_effect=fake_run(MISSING, 1)) as client,
+              patch.object(game_assets, "run_logged", side_effect=fake_run(PREPARED)) as prepare):
+            grant = smoke.request_client(self.store, pid, **selection)
+            self.store.decide_approval(grant["id"], True)
+            smoke.run_client(self.store, pid, grant["id"])
+            self.assertEqual(self.call(base)[1]["release"]["client"]["phase"], "assets_required")
+            self.assertEqual(self.call(base + "/request-assets", selection | {"task": "runClient"})[0], 400)
+            status, review = self.call(base + "/request-assets", selection)
+            self.assertEqual(status, 200, review)
+            self.assertEqual(review["kind"], "prepare_minecraft_assets")
+            approval = {"approval_id": review["id"]}
+            for invalid in ({}, {"network": "true"}, {"network": False}):
+                self.assertEqual(self.call(base + "/decide", approval | {"grant": True} | invalid)[0], 400)
+            decision = approval | {"grant": True, "network": True}
+            self.assertEqual(self.call(other + "/decide", decision)[0], 400)
+            self.assertEqual(self.call(base + "/prepare-assets", approval)[0], 400)
+            self.assertEqual(self.call(base + "/decide", decision)[0], 200)
+            self.assertEqual(self.call(base + "/run-client", approval)[0], 400)
+            self.assertEqual(self.call(base + "/build-bg", approval)[0], 400)
+            self.assertEqual(self.call(other + "/prepare-assets", approval)[0], 400)
+            self.assertEqual(self.call(base + "/prepare-assets", approval | {"args": []})[0], 400)
+            self.assertEqual(self.call(base)[1]["release"]["client"]["phase"], "assets_required")
+            prepare.assert_not_called()
+            status, job = self.call(base + "/prepare-assets", approval)
+            self.assertEqual(status, 200, job)
+            self.assertIn("started_at", job)
+            self.assertEqual(self.call(base + "/prepare-assets", approval)[0], 400)
+            deadline = time.time() + 15
+            while (project := self.call(base)[1])["job"]["running"] and time.time() < deadline:
+                time.sleep(0.05)
+            self.assertEqual(project["job"]["result"]["status"], "ASSETS_READY")
+            self.assertEqual(project["release"]["revision"], view["revision"])
+            self.assertEqual(project["release"]["client"]["phase"], "idle")
+            self.assertTrue(project["release"]["test"]["enabled"])
+            prepare.assert_called_once()
+            client.assert_called_once()
+
+    def test_header_build_review_uses_current_revision_and_runs_only_on_explicit_start(self):
+        from mod_orchestra import build
+        base = self.generated_release("jade_header")
+        other = self.generated_release("other_header")
+        self.addCleanup(self.store.set_global, "provider", self.store.get_global("provider"))
+        self.store.set_global("provider", "antigravity-cli")
+        view = self.call(base)[1]["release"]["build"]
+        selection = {"revision": view["revision"]}
+        self.assertEqual(view["review"]["loader"], PROFILE["fabric_loader"])
+        self.assertEqual(view["review"]["jdk"], PROFILE["gradle_jdk_major"])
+        self.assertEqual(view["review"]["minecraft"], PROFILE["minecraft"])
+        self.assertTrue(selection["revision"])
+        self.assertEqual(self.call(other + "/request-build", selection)[0], 400)
+        for invalid in ("stale", None, 1):
+            self.assertEqual(self.call(base + "/request-build", {"revision": invalid})[0], 400)
+        started, finish = threading.Event(), threading.Event()
+        def failure(cmd, *, log, **kwargs):
+            started.set()
+            finish.wait(15)
+            log.parent.mkdir(parents=True, exist_ok=True)
+            log.write_text("Unsupported class file major version: synthetic")
+            return {"pid": 123, "exit_code": 1, "duration_s": 1, "killed": False, "timeout_s": 60}
+        with patch.object(build, "run_logged", side_effect=failure) as runner, patch.object(ui, "run_client") as client:
+            status, review = self.call(base + "/request-build", selection)
+            self.assertEqual(status, 200, review)
+            self.assertIn("\n\nJDK ", review["description"])
+            for field in ("root", "java", "gradle", "api", "loader", "loom"):
+                self.assertIn(view["review"][field], review["description"])
+            approval = {"approval_id": review["id"]}
+            self.assertEqual(self.call(base + "/build-bg", approval)[0], 400)
+            self.assertEqual(self.call(base + "/decide", approval | {"grant": True})[0], 200)
+            self.assertTrue(self.call(base)[1]["approvals"][0]["current"])
+            runner.assert_not_called()
+            try:
+                self.assertEqual(self.call(base + "/build-bg", approval)[0], 200)
+                self.assertTrue(started.wait(15))
+                project = self.call(base)[1]
+                self.assertTrue(project["job"]["running"])
+                self.assertEqual(project["release"]["operation"], "build")
+                self.assertFalse(project["release"]["build"]["enabled"])
+                self.assertEqual(self.call(base + "/build-bg", approval)[0], 400)
+            finally:
+                finish.set()
+            for _ in range(100):
+                project = self.call(base)[1]
+                if not project["dispatching"]:
+                    break
+                time.sleep(0.05)
+            self.assertTrue(project["release"]["build"]["enabled"])
+            self.assertIn("Java major", project["release"]["build"]["error"])
+            self.assertFalse(project["release"]["test"]["enabled"])
+            self.assertEqual(self.call(base + "/request-build", selection)[0], 400)
+            self.assertEqual(self.call(base + "/build-bg", approval)[0], 400)
+            runner.assert_called_once()
+            client.assert_not_called()
+
+    def test_release_requires_explicit_review_and_exact_selection(self):
+        from release_fixture import synthetic_build
+        pid = "review_mod"
+        base = self.generated_release(pid)
+        project = self.call(base)[1]
+        self.assertFalse(project["release"]["test"]["enabled"])
+        self.assertFalse(project["release"]["package"]["enabled"])
+        self.assertFalse(project["compatibility"]["compatible"])
+        self.assertNotIn("run-client", [s["action"] for s in project["guidance"]["steps"]])
+        for op in ("build-bg", "gametest", "server-smoke", "run-client", "request-client", "package"):
+            self.assertEqual(self.call(base + "/" + op, {})[0], 400, op)
+        for level in ("BUILD_PASS", "UPDATE_REHEARSAL", "GAMETEST_PASS"):
+            self.assertEqual(self.call(base + "/evidence", {"level": level, "compatible": True})[0], 400)
+        self.assertEqual(self.call(base + "/autopilot", {"build": True})[0], 400)
+        request = self.call(base + "/request-build", {})[1]
+        approval = {"approval_id": request["id"]}
+        for invalid in ({}, {"grant": 1}, {"grant": "false"}, {"grant": None}):
+            self.assertEqual(self.call(base + "/decide", approval | invalid)[0], 400)
+            self.assertEqual(self.call("/api/approval/" + request["id"], invalid)[0], 400)
+        self.assertEqual(self.call("/api/project/u_mod/decide", approval | {"grant": True})[0], 400)
+        self.assertEqual(self.call(base + "/decide", approval | {"grant": False})[0], 200)
+        self.assertEqual(self.call(base + "/build-bg", approval)[0], 400)
+        synthetic_build(self.store, pid)
+        project = self.call(base)[1]
+        self.assertFalse(project["compatibility"]["compatible"])
+        release = project["release"]
+        self.assertTrue(release["test"]["enabled"], release)
+        self.assertTrue(release["package"]["enabled"], release)
+        selection = {k: release[k] for k in ("version", "revision")}
+        observation = selection | {"level": "CLIENT_BOOT_PASS", "note": "Synthetic observation"}
+        self.assertEqual(self.call(base + "/evidence", observation | {"revision": "old"})[0], 400)
+        self.assertEqual(self.call(base + "/evidence", observation)[0], 200)
+        self.assertEqual(self.store.evidence(pid)[-1]["payload"]["revision"], selection["revision"])
+        self.assertEqual(self.call(base + "/evidence", observation | {"level": "CONTENT_VERIFIED"})[0], 200)
+        self.assertEqual(next(t["state"] for t in self.store.tasks(pid) if t["id"] == pid + ":GAME"), "DONE")
+        self.assertEqual(self.call(base + "/chat-launch", {})[0], 400)
+        for wrong in ({"revision": "old"}, {"version": "0.9"}):
+            for op in ("request-client", "package"):
+                self.assertEqual(self.call(base + "/" + op, selection | wrong)[0], 400)
+        req = urllib.request.Request(f"http://127.0.0.1:{self.port}{base}/package",
+                                     data=json.dumps(selection).encode(),
+                                     headers={"Origin": f"http://127.0.0.1:{self.port}",
+                                              "Authorization": "Bearer " + self.token_holder["t"]})
+        with urllib.request.urlopen(req) as r:
+            import hashlib
+            self.assertEqual(r.headers.get_filename(), pid + "-1.0.0.jar")
+            self.assertEqual(r.headers.get_content_type(), "application/java-archive")
+            self.assertEqual(hashlib.sha256(r.read()).hexdigest(), release["artifact_sha256"])
+        self.assertEqual(self.call(base + "/package", selection, origin=False)[0], 403)
+        code, request = self.call(base + "/request-client", selection)
+        self.assertEqual(code, 200, request)
+        approval = {"approval_id": request["id"]}
+        self.assertEqual(self.call(base + "/run-client", approval)[0], 400)
+        self.assertEqual(self.call(base + "/decide", approval | {"grant": True})[0], 200)
+        self.assertEqual(self.call(base + "/build-bg", approval)[0], 400)
+        jar = Path(project["root"]) / "build/libs" / (pid + "-1.0.0.jar")
+        jar.write_bytes(b"replaced after review")
+        with patch.object(ui, "run_client") as client:
+            self.assertEqual(self.call(base + "/run-client", approval)[0], 400)
+            client.assert_not_called()
+        self.assertEqual(self.call(base + "/package", selection)[0], 400)
+        self.assertFalse(self.call(base)[1]["release"]["package"]["enabled"])
+
+    def test_server_permissions_need_explicit_eula_and_cannot_launch_client(self):
+        from release_fixture import synthetic_build
+        pid = "server_mod"
+        base = self.generated_release(pid)
+        synthetic_build(self.store, pid)
+        for op in ("request-gametest", "request-smoke"):
+            code, request = self.call(base + "/" + op, {})
+            self.assertEqual(code, 200, request)
+            approval = {"approval_id": request["id"], "grant": True}
+            self.assertEqual(self.call(base + "/decide", approval)[0], 400)
+            self.assertEqual(self.call("/api/approval/" + request["id"], approval | {"eula": 1})[0], 400)
+            self.assertEqual(self.call(base + "/decide", approval | {"eula": True})[0], 200)
+            self.assertEqual(self.call(base + "/run-client", approval)[0], 400)
+
     def test_2_dispatch_runs_in_background_and_is_single_flight(self):
         code, out = self.call("/api/project/u_mod/dispatch", {})
         self.assertEqual((code, out["started"]), (200, True))
@@ -92,6 +298,8 @@ class UiApi(unittest.TestCase):
 
     def test_2b_agent_runtime_setting(self):
         code, out = self.call("/api/settings")
+        self.assertCountEqual(out["planning_only"], ["gemini-cli", "antigravity-cli"])
+        self.assertIsInstance(out["dispatch_blocked"], dict)
         self.assertEqual(code, 200); self.assertEqual(out["choices"], ["claude-code", "gemini-cli", "antigravity-cli"]); self.assertIn("available", out)
         code, out = self.call("/api/settings", {"provider": "gemini-cli"})
         self.assertEqual((code, out["provider"], out["saved"]), (200, "gemini-cli", "gemini-cli"))
@@ -109,6 +317,9 @@ class UiApi(unittest.TestCase):
 
     def test_2c_a_model_per_role_belongs_to_the_runtime_in_force(self):
         self.call("/api/settings", {"provider": None})
+        for entry in ({"model": "wrong"}, {"role_models": {"designer": "wrong"}}):
+            code, _ = self.call("/api/settings", entry | {"expected_provider": "antigravity-cli"})
+            self.assertEqual(code, 400)
         out = self.call("/api/settings")[1]
         self.assertEqual(out["provider"], "claude-code"); self.assertEqual(out["role_models"], {}); self.assertIn("coordinator", out["roles"]); self.assertIn("coder", out["roles"])
         code, out = self.call("/api/settings", {"role_models": {"coordinator": " light-one ", "coder": "strong[1m]", "designer": ""}})
@@ -141,7 +352,9 @@ class UiApi(unittest.TestCase):
                 self.assertEqual((r.status, r.headers["Content-Type"]), (200, ctype), path); self.assertGreater(len(r.read()), 1000, path)
         with urllib.request.urlopen(f"http://127.0.0.1:{self.port}/") as r:
             html = r.read().decode()
-        self.assertIn('<link rel="icon" type="image/png" sizes="64x64" href="/favicon.png">', html); self.assertIn('src="/blockminion.png" alt="BlockMinion"', html)
+        self.assertIn('<link rel="icon" type="image/png" sizes="64x64" href="/favicon.png">', html)
+        # The adjacent text names the mark once, including for screen readers.
+        self.assertRegex(html, r'<img [^>]*src="/blockminion.png" alt=""[^>]*>\s*<div class="brand-name">BlockMinion</div>')
 
     def test_gallery_entries_carry_what_the_mobs_tab_reads(self):
         """Regression: the Art button and the body plan heading read `identifier` and `body_plan`, which the gallery did not send (they showed undefined)."""
@@ -174,6 +387,464 @@ class UiApi(unittest.TestCase):
 
     def test_4_post_without_origin_is_refused(self):
         self.assertEqual(self.call("/api/project/u_mod/dispatch", {}, origin=False)[0], 403)
+
+    def test_send_once_binds_draft_and_generated_turns_and_never_runs_the_plan(self):
+        from mod_orchestra import chat
+        self.addCleanup(self.store.set_global, "provider", self.store.get_global("provider"))
+        self.store.set_global("provider", "claude-code")
+        self.enterContext(patch("mod_orchestra.provider.ClaudeCodeProvider.available", return_value=True))
+        dispatch = self.enterContext(patch.object(ui, "dispatch", return_value={"task_state": "FAILED"}))
+        for draft in (True, False):
+            pid = "send_draft" if draft else "send_generated"
+            base = "/api/project/" + pid
+            if draft:
+                workflow.start_from_idea(self.store, "Make a moon stone", name="Send Draft")
+            else:
+                workflow.new_project(self.store, name="Send Generated", mod_id=pid, package="com.x.send", idea="items: gem")
+                workflow.plan_project(self.store, pid)
+                workflow.approve_spec(self.store, pid)
+                workflow.generate_project(self.store, pid)
+            before = self.call(base + "/chat")[1]
+            request = {"provider": "claude-code", "revision": before["pending_revision"],
+                       "request_id": "single-message-1", "text": "Make it green"}
+            self.assertEqual(self.call(base + "/chat-send", request | {"provider": "antigravity-cli"})[0], 400)
+            self.assertEqual(self.call(base + "/chat-send", request | {"revision": "stale"})[0], 400)
+            self.assertEqual(self.call(base + "/chat")[1]["messages"], before["messages"])
+            dispatch.reset_mock()
+            code, reply = self.call(base + "/chat-send", request)
+            self.assertEqual(code, 200, reply)
+            self.assertTrue(reply["started"])
+            for _ in range(100):
+                if not self.call(base)[1]["dispatching"]:
+                    break
+                time.sleep(.02)
+            dispatch.assert_called_once()
+            self.assertEqual(dispatch.call_args.kwargs["task_id"], pid + (":SPEC" if draft else ":CHAT:1"))
+            updated = self.call(base + "/chat")[1]
+            self.assertEqual(updated["last_request_id"], request["request_id"])
+            code, repeated = self.call(base + "/chat-send", request | {"revision": updated["pending_revision"]})
+            self.assertEqual(code, 200)
+            self.assertTrue(repeated["already_saved"])
+            self.assertFalse(repeated["started"])
+            self.assertEqual(self.call(base + "/chat-send", request | {"text": "Another request"})[0], 400)
+            self.assertEqual(self.call(base + "/chat-send", request | {"request_id": "single-message-2"})[0], 400)
+            self.assertEqual(sum(m["text"] == request["text"] for m in chat.view(self.store, pid)["messages"]), 1)
+            self.assertFalse(self.store.approvals(pid))
+            dispatch.assert_called_once()
+
+    def test_restricted_send_and_launch_require_the_actual_capabilities(self):
+        from mod_orchestra import chat
+        from mod_orchestra.provider import AntigravityCliProvider
+        pid = "chat_design"
+        base = "/api/project/" + pid
+        workflow.new_project(self.store, name="Chat Design", mod_id=pid, package="com.x.chat", idea="mobs: moon beast")
+        workflow.plan_project(self.store, pid)
+        workflow.approve_spec(self.store, pid)
+        workflow.generate_project(self.store, pid)
+        self.addCleanup(self.store.set_global, "provider", self.store.get_global("provider"))
+        self.enterContext(patch.object(Path, "home", return_value=Path(self.tmp.name)))
+        self.enterContext(patch.object(AntigravityCliProvider, "available", return_value=True))
+        dispatch = self.enterContext(patch.object(ui, "dispatch", return_value={"task_state": "DONE"}))
+        self.store.set_global("provider", "claude-code")
+        upload = {"name": "notes.txt", "data_base64": "dGVzdA=="}
+        code, file = self.call(base + "/chat-attach", upload)
+        self.assertEqual(code, 200, file)
+        runtime = "antigravity-cli"
+        self.store.set_global("provider", runtime)
+        self.assertEqual(self.call(base + "/chat-attach", upload)[0], 400)
+        view = self.call(base + "/chat")[1]
+        request = {"provider": runtime, "revision": view["pending_revision"], "text": "Recolor only the skin green",
+                   "request_id": "restricted-text-1"}
+        self.assertEqual(self.call(base + "/chat-send", request | {"attachments": [file["id"]]})[0], 400)
+        self.assertEqual(self.call(base + "/chat-send", request)[0], 400)
+        dispatch.assert_not_called()
+        code, response = self.call(base + "/chat-send", request | {"text_only": True})
+        self.assertEqual(code, 200, response)
+        for _ in range(100):
+            if not self.call(base)[1]["dispatching"]:
+                break
+            time.sleep(.02)
+        dispatch.assert_called_once()
+        self.assertEqual(self.call(base + "/chat")[1]["waiting_files"], [file])
+        tid, mob = response["task"], pid + ":MODEL:moon_beast"
+        with self.store.tx() as con:
+            con.execute("UPDATE tasks SET state='DONE' WHERE id IN (?,?)", (tid, mob))
+        step = {"action": "modify_model", "target": "moon_beast", "text": request["text"], "may_change": []}
+        def plan(steps):
+            chat.receive(self.store, pid, tid, {"reply": "Ready", "plan": {"result": "Green", "steps": steps}})
+            return self.call(base + "/chat")[1]["plan"]["launch"]
+
+        self.assertEqual(plan([step])["mode"], "blocked")
+        fingerprint = self.enterContext(patch("mod_orchestra.design_assets.skin_revision", return_value="original"))
+        for steps in ([step, {"action": "feature", "text": "Add a mob"}], [step, step], [step | {"attachments": ["bad"]}]):
+            access = plan(steps)
+            self.assertEqual(access["mode"], "blocked")
+            self.assertEqual(self.call(base + "/chat-launch", {"turn": tid, "provider": runtime,
+                                                               "plan_revision": access["revision"]})[0], 400)
+        access = plan([step])
+        self.assertEqual(access["mode"], "mediated", access)
+        launch = {"turn": tid, "provider": runtime, "plan_revision": access["revision"]}
+        fingerprint.return_value = "changed"
+        self.assertEqual(self.call(base + "/chat-launch", launch)[0], 400)
+        self.assertFalse(self.store.events_of(pid, "MODEL_FEEDBACK"))
+        fingerprint.return_value = "original"
+        code, response = self.call(base + "/chat-launch", launch)
+        self.assertEqual(code, 200, response)
+        self.assertEqual(response["first"], mob)
+        self.assertEqual(dmod.design_request(self.store, pid, mob)["scope"], "skin")
+        self.assertEqual(dmod.design_request(self.store, pid, mob)["skin_revision"], "original")
+        self.assertEqual(dmod.design_provider(self.store, pid, mob), runtime)
+        self.store.set_global("provider", "claude-code")
+        with patch("mod_orchestra.provider.ClaudeCodeProvider.run") as runner:
+            with self.assertRaisesRegex(StateError, "original provider"):
+                dmod.dispatch(self.store, pid, task_id=mob)
+            runner.assert_not_called()
+        self.store.set_global("provider", runtime)
+        self.assertEqual(self.call(base + "/chat-launch", launch)[0], 400)
+        dispatch.assert_called_once()
+        self.assertFalse(self.store.approvals(pid))
+
+    def test_reopen_legacy_texture_plan_derives_review_without_reconsulting(self):
+        from mod_orchestra import chat, rigs, skin
+        pid = "legacy_visitor"
+        base = "/api/project/" + pid
+        ident = "cyborg_alien"
+        task = f"{pid}:MODEL:{ident}"
+        runtime = "antigravity-cli"
+        self.addCleanup(self.store.set_global, "provider", self.store.get_global("provider"))
+        self.store.set_global("provider", runtime)
+        self.enterContext(patch.object(Path, "home", return_value=Path(self.tmp.name)))
+        provider = self.enterContext(patch("mod_orchestra.provider.AntigravityCliProvider.run"))
+        root = Path(workflow.new_project(self.store, name="Legacy Visitor", mod_id=pid,
+                                         package="org.example.visitor", idea="mobs: cyborg alien")["root"])
+        workflow.plan_project(self.store, pid)
+        workflow.approve_spec(self.store, pid)
+        workflow.generate_project(self.store, pid)
+        with self.store.tx() as con:
+            con.execute("UPDATE tasks SET state='DONE' WHERE id=?", (task,))
+        models = root / "models"
+        models.mkdir(exist_ok=True)
+        source = rigs.rig_bbmodel_for(rigs.DEFAULT_BODY_PLAN, ident, pid)
+        (models / f"{ident}.bbmodel").write_text(json.dumps(source), encoding="utf8")
+        for ext in ("geo.json", "animation.json"):
+            (models / f"{ident}.{ext}").write_text("{}", encoding="utf8")
+        image = models / f"{ident}.png"
+        image.write_bytes(skin.encode_png(16, 16, bytes((150, 120, 92, 255)) * 256))
+        brief = ("Texture-only edit on cyborg_alien: inspect the existing texture in models/cyborg_alien.bbmodel "
+                 "and recolor only the exposed skin regions to a classic alien green while preserving the existing "
+                 "shading, highlights, and texture details. Leave all mechanical parts, armor, eyes, and other "
+                 "non-skin areas completely untouched. Keep the original geometry, bone hierarchy, UVs, animations, "
+                 "and names exactly as they are.")
+        step = {"action": "modify_model", "target": ident, "text": brief}
+        legacy = {"turn": pid + ":CHAT:9", "steps": [step]}
+        for ambiguous in (step | {"text": "Change the surface", "may_change": ["head"]},
+                          step | {"scope": "shape"}, step | {"scope": "unknown"}):
+            self.store.set_setting(pid, chat.PLAN_KEY, legacy | {"steps": [ambiguous]})
+            self.assertEqual(self.call(base + "/chat")[1]["plan"]["launch"]["mode"], "blocked")
+        self.store.set_setting(pid, chat.PLAN_KEY, legacy)
+        first = self.call(base + "/chat")[1]["plan"]["launch"]
+        reopened = self.call(base + "/chat")[1]["plan"]["launch"]
+        self.assertEqual(first, reopened)
+        self.assertEqual(reopened["mode"], "mediated")
+        self.assertTrue(reopened["revision"])
+        self.assertEqual(chat.current_plan(self.store, pid), legacy)
+        payload = {"provider": runtime, "turn": legacy["turn"], "plan_revision": reopened["revision"]}
+        previous = image.read_bytes()
+        image.write_bytes(skin.encode_png(16, 16, bytes((70, 50, 42, 255)) * 256))
+        self.assertEqual(self.call(base + "/chat-launch", payload)[0], 400)
+        image.write_bytes(previous)
+        code, result = self.call(base + "/chat-launch", payload)
+        self.assertEqual(code, 200, result)
+        self.assertEqual(result["first"], task)
+        envelope, _ = dmod._design_selection(self.store, pid, task)
+        self.assertEqual(envelope.extra_instructions, brief)
+        self.assertEqual(envelope.design_request["scope"], "skin")
+        self.assertTrue(envelope.design_request["skin_revision"])
+        self.assertFalse(self.store.runs(pid))
+        provider.assert_not_called()
+
+    def test_skin_scope_is_per_step_and_explicit_shape_wins(self):
+        from mod_orchestra.conversation import _skin
+        step = {"text": "Keep the antennae"}
+        plan = {"steps": [step], "result": "Texture-only recolor"}
+        self.assertTrue(_skin(step, plan))
+        self.assertFalse(_skin(step | {"scope": "shape"}, plan))
+        self.assertFalse(_skin(step, plan | {"steps": [step, step]}))
+
+    def test_design_switch_keeps_claude_independent_and_binds_review_to_the_brief(self):
+        from mod_orchestra import design_bridge, provider
+        from mod_orchestra.feedback import give_model_feedback
+        from test_design_bridge import DESIGN, FINISH, clip
+        if not design_bridge.available():
+            self.skipTest("Node and the bundled Blockbench MCP are required")
+        pid, mob = "sky_jewel", "moon_beast"
+        base = f"/api/project/{pid}"
+        task_id = f"{pid}:MODEL:{mob}"
+        root = Path(workflow.new_project(self.store, name="Sky Jewel", mod_id=pid, package="org.sky.jewel",
+                                         idea="mobs: moon beast")["root"])
+        workflow.plan_project(self.store, pid)
+        workflow.approve_spec(self.store, pid)
+        workflow.generate_project(self.store, pid)
+        self.addCleanup(self.store.set_global, "provider", self.store.get_global("provider"))
+        fake = Path(self.tmp.name) / "inert.exe"
+        fake.touch()
+        fake.chmod(0o700)
+        self.enterContext(patch.dict(os.environ, {k: str(fake) for k in
+            ("CRAFTCTL_GEMINI_BIN", "CRAFTCTL_AGY_BIN", "CRAFTCTL_CLAUDE_BIN")}))
+        self.enterContext(patch.object(Path, "home", return_value=Path(self.tmp.name)))
+        calls = []
+
+        def simulate(argv, *, log, stdin_text, **kwargs):
+            name = "antigravity-cli" if "--no-server" in argv else "gemini-cli"
+            self.assertEqual(argv[argv.index("--model") + 1], name + "-design")
+            calls.append(name)
+            design = DESIGN | {"clips": [clip("idle"), clip("walk")]}
+            answer = json.dumps(design if len(calls) % 2 else FINISH)
+            event = ({"type": "result", "status": "success", "response": answer} if name == "gemini-cli" else
+                     {"event": "result", "result": {"status": "SUCCESS", "response": answer}})
+            log.write_text(json.dumps(event), encoding="utf8")
+            return {"exit_code": 0, "duration_s": .1, "killed": False}
+
+        self.enterContext(patch.object(provider, "run_logged", side_effect=simulate))
+        for name in ("claude-code", "gemini-cli", "antigravity-cli"):
+            self.addCleanup(self.store.set_global, "role_models:" + name, self.store.get_global("role_models:" + name))
+            self.call("/api/settings", {"provider": name})
+            self.call("/api/settings", {"role_models": {"designer": name + "-design"}})
+        for name in ("gemini-cli", "antigravity-cli", "claude-code"):
+            self.call("/api/settings", {"provider": name})
+            settings = self.call("/api/settings")[1]
+            self.assertTrue(settings["available"][name])
+            self.assertEqual(settings["designer_model"], name + "-design")
+            if name == "claude-code":
+                self.assertNotIn(name, settings["planning_only"])
+                break
+            if calls:
+                give_model_feedback(self.store, pid, mob, "Try a second silhouette")
+
+            def current():
+                return next(t for t in self.call(base)[1]["tasks"] if t["id"] == task_id)
+
+            request = {"task": task_id, "designer_model": settings["designer_model"], "provider": name,
+                       "design_rounds": 4, "design_revision": current()["design_revision"]}
+            count = len(calls)
+            for change in ({"provider": "claude-code"}, {"designer_model": None}, {"design_rounds": 5}):
+                self.assertGreaterEqual(self.call(base + "/dispatch", request | change)[0], 400)
+            give_model_feedback(self.store, pid, mob, "Keep the wings light")
+            self.assertGreaterEqual(self.call(base + "/dispatch", request)[0], 400)
+            self.assertEqual(len(calls), count)
+            request["design_revision"] = current()["design_revision"]
+            self.assertEqual(self.call(base + "/dispatch", request)[0], 200)
+            deadline = time.monotonic() + 30
+            while (page := self.call(base)[1])["dispatching"] and time.monotonic() < deadline:
+                time.sleep(.05)
+            self.assertEqual(current()["state"], "DONE", page.get("job"))
+            self.assertEqual(calls[count:], [name, name])
+            self.assertIn("models/moon_beast_render.png", page["gallery"][0]["previews"])
+            self.assertTrue((root / "src/main/resources/assets/sky_jewel/geo/entity/moon_beast.geo.json").is_file())
+            self.assertFalse(page["release"]["test"]["enabled"])
+            self.assertFalse(page["release"]["package"]["enabled"])
+            self.assertEqual(self.store.approvals(pid), [])
+
+    def test_provider_changed_after_review_never_dispatches(self):
+        with patch.object(ui, "dispatch_with_retry") as worker, patch.object(ui, "orchestrate") as loop:
+            for op in ("dispatch", "orchestrate"):
+                code, reply = self.call("/api/project/u_mod/" + op, {"provider": "different-account"})
+                self.assertEqual(code, 400)
+                self.assertIn("provider changed", reply["error"])
+            worker.assert_not_called()
+            loop.assert_not_called()
+
+    def test_profile_is_authenticated_read_only_and_skips_diagnostics(self):
+        with self.assertRaises(urllib.error.HTTPError) as denied:
+            urllib.request.urlopen(f"http://127.0.0.1:{self.port}/api/profile")
+        self.assertEqual(denied.exception.code, 403)
+        denied.exception.close()
+        with patch.object(ui, "inspect") as doctor, patch.object(dmod, "provider_name_for") as provider:
+            self.assertEqual(self.call("/api/profile"), (200, {
+                "minecraft": PROFILE["minecraft"], "loader": PROFILE["loader"],
+                "loader_version": PROFILE["fabric_loader"],
+            }))
+            self.assertEqual(self.call("/api/profile", {})[0], 400)
+            doctor.assert_not_called()
+            provider.assert_not_called()
+
+    def test_preview_is_read_only_deterministic_and_portable(self):
+        endpoint = "/api/projects/preview"
+        self.assertEqual(self.call(endpoint, {"name": "Preview"}, origin=False)[0], 403)
+        before = self.store.projects(), set(workflow.PROJECTS.iterdir())
+        for name in (None, 4, "", "  ", "A\nB", "A\0B", "x" * 81, "\u200b"):
+            self.assertEqual(self.call(endpoint, {"name": name})[0], 400, name)
+        for name, expected in (("  Luz de Lúna  ", "luz_de_luna"), ("3 Dragones", "mod_3_dragones"),
+                               ("X", "mod_x"), ("class", "mod_class"), ("AuX", "mod_aux"),
+                               ("COM1", "mod_com1"), ("LPT²", "mod_lpt2"), ("Minecraft", "mod_minecraft"),
+                               ("Fabric", "mod_fabric"), ("A" * 80, "a" * 40)):
+            with self.subTest(name=name):
+                self.assertEqual(self.call(endpoint, {"name": name}),
+                                 (200, {"id": expected, "package": "local.blockminion." + expected}))
+        fox = self.call(endpoint, {"name": "¡🦊!"})[1]
+        self.assertRegex(fox["id"], r"^mod_[a-f0-9]{8}$")
+        self.assertEqual(self.call(endpoint, {"name": "¡🦊!"})[1], fox)
+        self.assertNotEqual(self.call(endpoint, {"name": "星"})[1]["id"], fox["id"])
+        self.assertEqual((self.store.projects(), set(workflow.PROJECTS.iterdir())), before)
+
+    def test_named_chat_uses_the_preview_and_never_parses_grammar_or_reuses_an_id(self):
+        from mod_orchestra.spec import read_spec
+        name = "Ópalo del Cielo"
+        idea = "items: gem"
+        request = {"name": name, "idea": idea}
+        preview = self.call("/api/projects/preview", {"name": name})[1]
+        pid = preview["id"]
+        for package in ("com.Java", "java.example", "com.example.int", "com.prn.fox", "com.true", "../bad", None):
+            self.assertEqual(self.call("/api/projects", request | {"package": package})[0], 400, package)
+        for bad_id in (None, "", "another_id"):
+            self.assertEqual(self.call("/api/projects", request | {"preview_id": bad_id})[0], 400)
+        with patch.object(ui, "dispatch_with_retry") as worker:
+            code, created = self.call("/api/projects", request | {"preview_id": pid})
+            self.assertEqual(code, 200, created)
+            self.assertEqual((created["id"], created["name"]), (pid, name))
+            project = Store(self.store.path).project(pid)
+            spec = read_spec(project["spec"])
+            self.assertEqual((spec.mod_id, spec.package, spec.idea), (pid, preview["package"], idea))
+            self.assertTrue(project["spec_pending"])
+            self.assertEqual(spec.features, [])
+            self.assertEqual([m["text"] for m in self.store.chat_messages(pid)], [idea])
+            self.assertFalse(Path(created["root"]).exists())
+            self.assertEqual(self.call("/api/project/" + pid + "/generate", {})[0], 400)
+            code, duplicate = self.call("/api/projects", request | {"preview_id": pid})
+            self.assertEqual(code, 400)
+            self.assertIn("Preview it again", duplicate["error"])
+            code, second = self.call("/api/projects", request | {"package": "custom.example.opal"})
+            self.assertEqual(code, 200)
+            self.assertEqual(second["id"], pid + "_2")
+            self.assertEqual(second["spec"]["package"], "custom.example.opal")
+            self.assertEqual(self.store.project(pid), project)
+            worker.assert_not_called()
+
+    def test_geckolib_name_cannot_shadow_the_required_dependency(self):
+        preview = self.call("/api/projects/preview", {"name": "GeckoLib"})[1]
+        self.assertEqual(preview, {"id": "mod_geckolib", "package": "local.blockminion.mod_geckolib"})
+        code, created = self.call("/api/projects", {"name": "GeckoLib", "idea": "A gecko", "preview_id": preview["id"]})
+        self.assertEqual(code, 200)
+        self.assertEqual(created["spec"]["mod_id"], "mod_geckolib")
+        self.assertEqual(created["spec"]["package"], preview["package"])
+
+    def test_preview_skips_existing_files_and_empty_workspaces_without_overwriting(self):
+        name = "t" * 38 + " Z"
+        project = {"name": name, "idea": "An opal"}
+        stale = self.call("/api/projects/preview", {"name": name})[1]
+        empty = workflow.PROJECTS / stale["id"]
+        empty.mkdir()
+        taken = workflow.PROJECTS / ("t" * 38 + "_2")
+        taken.write_text("untouched", encoding="utf8")
+        self.assertEqual(self.call("/api/projects", project | {"preview_id": stale["id"]})[0], 400)
+        preview = self.call("/api/projects/preview", {"name": name})[1]
+        self.assertEqual(preview["id"], "t" * 38 + "_3")
+        code, created = self.call("/api/projects", project | {"preview_id": preview["id"]})
+        self.assertEqual(code, 200)
+        self.assertEqual(created["id"], preview["id"])
+        self.assertEqual(list(empty.iterdir()), [])
+        self.assertEqual(taken.read_text(encoding="utf8"), "untouched")
+
+    def test_two_creations_with_the_same_preview_require_a_new_review(self):
+        from concurrent.futures import ThreadPoolExecutor
+        request = {"name": "Moonlight", "idea": "A magic moon", "preview_id": "moonlight"}
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            results = list(pool.map(lambda _: self.call("/api/projects", request), range(2)))
+        self.assertEqual(sorted(status for status, _ in results), [200, 400])
+        self.assertIn("Preview it again", next(body["error"] for status, body in results if status == 400))
+        self.assertEqual(self.call("/api/projects/preview", {"name": "Moonlight"})[1]["id"], "moonlight_2")
+        self.assertEqual(len(self.store.chat_messages("moonlight")), 1)
+
+    def test_conversational_start_round_trip_without_a_worker_or_source(self):
+        idea = "  3 dragones 🐉\ncon poderes de hielo  "
+        for value in (None, " ", 42, "x" * 4001):
+            self.assertEqual(self.call("/api/projects", {"idea": value})[0], 400)
+        self.assertEqual(self.call("/api/projects", {"idea": idea}, origin=False)[0], 403)
+        with patch.object(ui, "dispatch_with_retry") as worker:
+            code, first = self.call("/api/projects", {"idea": idea})
+            self.assertEqual(code, 200, first)
+            pid = first["id"]
+            self.assertRegex(pid, r"^bm_[a-z0-9_]{1,18}_[0-9a-f]{8}$")
+            self.assertTrue(first["spec"]["package"].endswith("." + pid))
+            other = self.call("/api/projects", {"idea": idea})[1]
+            self.assertNotEqual(pid, other["id"])
+            self.assertNotEqual(first["name"], other["name"])
+            base = f"/api/project/{pid}"
+            self.assertTrue(self.call(base)[1]["spec_pending"])
+            self.assertEqual(self.call(base + "/chat", {"text": "wrong route"})[0], 400)
+            self.assertEqual(self.call(base + "/answer", {"text": "Cuatro, mejor."})[1]["spec_task"], pid + ":SPEC")
+            self.assertEqual(self.call(base + "/approve", {})[0], 400)
+            self.assertEqual(self.call(base + "/generate", {})[0], 400)
+            listed = next(p for p in self.call("/api/projects")[1] if p["id"] == pid)
+            project = self.call(base)[1]
+            self.assertEqual((listed["name"], listed["version"]), (first["name"], "1.0.0"))
+            self.assertEqual((project["id"], project["version"], project["spec_state"]), (pid, listed["version"], "DRAFT"))
+            self.assertEqual(project["guidance"]["stage"], "idea")
+            self.assertFalse(any(":CHAT:" in t["id"] for t in project["tasks"]))
+            expected = [idea.strip(), "Cuatro, mejor."]
+            for _ in range(2):
+                self.assertEqual([m["text"] for m in self.call(base + "/chat")[1]["messages"]], expected)
+            self.assertEqual([m["text"] for m in Store(self.store.path).chat_messages(pid)], expected)
+            self.assertEqual(len(self.store.chat_messages(other["id"])), 1)
+            self.assertFalse(Path(first["root"]).exists())
+            worker.assert_not_called()
+
+    def test_only_the_draft_reviewed_in_this_tab_can_be_approved(self):
+        from mod_orchestra.interpreter import apply_interpretation
+        created = self.call("/api/projects", {"idea": "A magic gem"})[1]
+        pid = created["id"]
+        base = f"/api/project/{pid}"
+        other = Store(self.store.path)
+        proposal = {"spec": {"features": [{"kind": "item", "identifier": "gem", "label": "Gem"}]}}
+        apply_interpretation(other, pid, proposal, "first")
+        tab_a = self.call(base)[1]["spec_revision"]
+        self.assertEqual(self.call(base + "/answer", {"text": "Make it blue"})[0], 200)
+        proposal["spec"]["features"][0]["label"] = "Blue Gem"
+        apply_interpretation(other, pid, proposal, "second")
+        tab_b = self.call(base)[1]["spec_revision"]
+        self.assertNotEqual(tab_b, tab_a)
+        with patch.object(ui, "orchestrate") as start:
+            for payload in ({}, {"spec_revision": None}, {"spec_revision": tab_a},
+                            {"spec_revision": tab_a, "autopilot": True}, {"autopilot": True}):
+                self.assertEqual(self.call(base + "/approve", payload)[0], 400, payload)
+                self.assertEqual(other.project(pid)["spec_state"], "DRAFT")
+            self.assertEqual(self.call(base + "/approve", {"spec_revision": tab_b})[0], 200)
+            start.assert_not_called()
+        self.assertEqual(other.project(pid)["spec_state"], "APPROVED")
+        self.assertFalse(Path(created["root"]).exists())
+
+    def test_explicit_project_fields_keep_local_grammar_and_approval(self):
+        body = {"name": "Legacy", "id": "legacy_mod", "package": "com.x.legacy", "idea": "items: gem"}
+        code, created = self.call("/api/projects", body)
+        self.assertEqual((code, created["id"]), (200, body["id"]))
+        base = "/api/project/legacy_mod"
+        self.assertFalse(self.call(base)[1]["spec_pending"])
+        self.assertEqual(self.call(base + "/chat")[1]["messages"][0]["text"], body["idea"])
+        self.assertEqual(self.call(base + "/approve", {})[0], 200)
+        self.assertFalse(Path(created["root"]).exists())
+
+    def test_legacy_approval_requires_a_revision_after_even_a_reverted_manual_edit(self):
+        from mod_orchestra.specedit import set_tab, set_theme
+        for pid in ("manual_tab", "manual_theme"):
+            with self.subTest(project=pid):
+                def edit(value):
+                    if pid == "manual_tab":
+                        set_tab(self.store, pid, label=value or None, icon="gem" if value else None)
+                    else:
+                        set_theme(self.store, pid, value)
+                body = {"name": "Legacy", "id": pid, "package": "com.x.legacy", "idea": "items: gem"}
+                self.assertEqual(self.call("/api/projects", body)[0], 200)
+                base = f"/api/project/{pid}"
+                original = self.call(base)[1]["spec_revision"]
+                edit("Blue")
+                self.assertEqual(self.call(base + "/approve", {})[0], 400)
+                self.assertEqual(self.call(base + "/approve", {"spec_revision": original})[0], 400)
+                edit("")
+                current = self.call(base)[1]
+                self.assertEqual(current["spec_revision"], original)
+                self.assertEqual(current["spec_state"], "DRAFT")
+                self.assertEqual(self.call(base + "/approve", {})[0], 400)
+                self.assertEqual(self.call(base + "/approve", {"spec_revision": current["spec_revision"]})[0], 200)
 
 
 if __name__ == "__main__":
@@ -333,9 +1004,13 @@ class FrontendConsistency(unittest.TestCase):
         html = (static / "index.html").read_text(encoding="utf8"); js = (static / "app.js").read_text(encoding="utf8")
         ids = set(re.findall(r'id="([^"]+)"', html))
         used = set(re.findall(r'qs\("([a-zA-Z0-9_-]+)"\)', js))
-        missing = sorted(u for u in used if u not in ids)
+        dynamic = set(re.findall(r'\.id = "([a-zA-Z0-9_-]+)"', js))
+        self.assertTrue({"chat-ask", "chat-launch"} <= dynamic)
+        missing = sorted(used - ids - dynamic)
         self.assertEqual(missing, [], f"app.js references ids absent from index.html: {missing}")
-        for handler in ("sprites-btn", "sprites-go", "addmob-form", "addmat-form", "addfood-form", "del-go", "theme-save", "pol-all"):
+        self.assertNotIn("pol-all", ids, "No persistent grant-all switch for one-use approvals")
+        for handler in ("sprites-btn", "sprites-go", "addmob-form", "addmat-form", "addfood-form", "del-go", "theme-save",
+                        "test-mod", "package-mod", "tabs-more"):
             self.assertRegex(js, re.escape(f'qs("{handler}")') + r"\.(onclick|onsubmit)", f"{handler} has no handler")
         self.assertIn('const addForm = qs("addfeature-form");', js); self.assertIn("addForm.onsubmit", js)
         # The project menu sits among buttons with strong global styles: `button:active` moves a button (a three-dot button

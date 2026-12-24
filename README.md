@@ -78,7 +78,13 @@ craftctl footprint crystal_frontier
 
 ### Build the generated Fabric mod
 
-Building requires **JDK 25** (Gradle 9.7.1 + Loom 1.18 runtime; sources target Java 21); Gradle itself is fetched by the shipped, hash-verified official wrapper, Gradle or a reviewed Gradle wrapper, a network connection for initial dependency resolution, and your explicit one-time approval. The generated source currently **does not include a Gradle wrapper JAR**; see `docs/SETUP.md` for why and how to bootstrap one from trusted sources.
+Building requires **JDK 25** to run Gradle 9.7.1 and Loom 1.18. The mod targets Java 21. The shipped wrapper may download Gradle and dependencies on first use.
+
+In the project header, choose **Build** or **Rebuild**, review the project and toolchain, then choose **Approve and build** for one attempt. After a successful build, **Test** asks for a separate game launch decision. **Package** downloads the verified JAR. See the [setup guide](docs/SETUP.md#3-first-mod-from-the-ui-recommended) for details.
+
+If Loom reports a failed game asset download, choose **Prepare game files** to review a one-time online operation. Gradle runs project and plugin code without a sandbox and may contact dependency repositories. Preparation leaves the game closed. Return to **Test** to request a separate launch with offline Gradle.
+
+Developer commands for the same controller follow.
 
 ```powershell
 craftctl request-build crystal_frontier

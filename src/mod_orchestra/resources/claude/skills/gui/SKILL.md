@@ -99,4 +99,4 @@ public class StationScreen extends AbstractContainerScreen<StationMenu> {
 - Menu registered in `BuiltInRegistries.MENU`; screen registered client-side only (`ModClient`), never in `ModMain`.
 - `stillValid` and `quickMoveStack` implemented (shift-click must not crash).
 - Lang entry for `container.<mod>.<name>`; GUI texture (your own) at `assets/<mod>/textures/gui/`.
-- `./gradlew build` exits 0. Report in `card.files` every class you added and in `card.description` how the GUI opens and what it does.
+- The controller verifies compilation after user approval. Report in `card.files` every class you added and in `card.description` how the GUI opens and what it does.

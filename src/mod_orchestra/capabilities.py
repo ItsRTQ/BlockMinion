@@ -8,6 +8,8 @@ import json
 from .state import Store, StateError
 from .workflow import export_state_markdown
 
+IDEA_EXCERPT = 1800
+
 CAPABILITIES = {
     "coordinator": ["dispatch", "merge_decisions", "task_state", "approval_requests"],
     "interpreter": ["extract_spec", "clarify", "scope_change"],
@@ -50,7 +52,7 @@ def handoff(store: Store, pid: str, task_id: str) -> str:
         f"Task: {match['id']}", f"Title: {match['title']}",
         f"Assigned role: {match['role']}", f"Task state: {match['state']}",
         f"Minecraft profile: {profile}", f"Workspace: {proj['root']}",
-        "", "## User's original idea", proj["spec"]["idea"][:1800],
+        "", "## User's original idea", proj["spec"]["idea"][:IDEA_EXCERPT],
         "", __import__("mod_orchestra.modmap", fromlist=["map_text"]).map_text(store, pid),
         "", "## Constraints", "- No unapproved executable, dependency, file overwrite, world change or publication.",
         "- Fabric-first; check exact API signatures before proposing patches.",

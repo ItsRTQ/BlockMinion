@@ -10,10 +10,10 @@ New project idea, change request, or ambiguous user wish.
 
 ## Procedure
 1. Read the user's idea (and any `[user answer]` lines appended to it). Keep their wording for labels; derive snake_case identifiers.
-2. Map every wish onto what the generator supports: items, blocks, one creative tab, crafting (shaped/shapeless) and cooking recipes, block drops. Use the `recipes` skill for standard patterns and vanilla ids.
-3. Anything unsupported (mobs, biomes, dimensions, armor/tool stats, GUIs, commands) goes to `unknowns`, never faked as an item; ask about it only if it blocks the rest.
-4. Choose vanilla-like defaults and list them in `assumptions` (ore → gem with Fortune/Silk Touch, 9 gems ↔ 1 block, smelting 0.7 xp). Ask at most three questions, only when the answer changes files.
-5. Return the proposal under `spec` in the handoff (shape given in the task instructions) with status WAITING_USER. The controller validates it and stores it as DRAFT; the user answers or approves in the tool. You never edit files or the database.
+2. Explore material choices with the Coordinator procedure. Keep optional ideas in `reply` until the creator accepts them. A budget limits execution and spending only.
+3. Use the task schema for items, blocks, tabs, recipes, drops, gear, foods, mobs, sounds, enchantments, ores, structures, biomes and dimensions. Use the recipes skill for patterns and vanilla IDs. Describe custom gameplay such as armor abilities, GUI or commands under `behaviors` with observable acceptance criteria. Keep unresolved constraints in `unknowns`.
+4. Prefer vanilla defaults for minor details and list them in `assumptions`. Ask at most three material questions, preferably one or none. Ask first when the choice determines the design.
+5. Submit WAITING_USER with `reply`, `questions` and the structured draft `spec`. A blocking clarification can omit the draft. The controller validates and stores the proposal for user review and approval. Never edit files or the database.
 
 ## Critical safeguards
 - The Fabric MVP is pinned to Minecraft 1.21.1 (Mojang mappings, Loom 1.18.4). Static items/blocks are build- and game-verified (`examples/crystal_example/EVIDENCE.md`); anything beyond that is unverified until it passes the same gates.

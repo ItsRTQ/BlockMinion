@@ -1,68 +1,15 @@
-"""GeminiCliProvider: a fake `gemini` binary records what it was asked and prints Gemini CLI stream-json."""
+"""Retain historical provider logs and settings without launching unrestricted adapters."""
 import json
+import io
 import os
-import stat
-import sys
+from unittest.mock import Mock, patch
 import tempfile
 import unittest
 from pathlib import Path
 
-from mod_orchestra.provider import GeminiCliProvider, TaskEnvelope, parse_gemini_stream, live_summary, _role_prompt
-
-FAKE = r'''
-import json, os, sys
-from pathlib import Path
-prompt = sys.stdin.read()
-cfg = json.loads(Path(__file__).with_name("fake_gemini.config.json").read_text())   # the provider strips the env, so config travels by file
-cap = Path(cfg["capture"])
-settings = Path.cwd() / ".gemini" / "settings.json"
-mcp = Path.cwd() / ".agents" / "mcp_config.json"; task = Path.cwd() / ".agents" / "craftctl_task.md"
-cap.write_text(json.dumps({"argv": sys.argv[1:], "stdin": prompt, "cwd": str(Path.cwd()),
-                           "settings": settings.read_text() if settings.is_file() else None,
-                           "mcp_config": mcp.read_text() if mcp.is_file() else None, "task_file": task.read_text() if task.is_file() else None,
-                           "env_home": os.environ.get("HOME") or os.environ.get("USERPROFILE")}))
-mode = cfg.get("mode", "ok")
-if mode == "agy_events":   # agy 1.5.x: {"event": ...} lines and one result event that carries the whole answer
-    answer = "Proposed the spec.\n\n```handoff\n" + json.dumps(cfg.get("handoff", {})) + "\n```\n"
-    print(json.dumps({"input_tokens": 4058, "output_tokens": 6277, "thinking_tokens": 3991}) + "}}")   # stray tail of a previous record
-    print(json.dumps({"event": "result", "result": {"conversation_id": "conv-1", "status": "SUCCESS", "response": answer,
-                                                    "duration_seconds": 95.1, "num_turns": 1, "usage": {"input_tokens": 18380, "output_tokens": 8215}}}))
-    sys.exit(0)
-if mode == "agy_404":   # what the user hit: work happens, then the backend says the model is not available to the account
-    print(json.dumps({"event": "tool_call", "tool_call": {"name": "bbmodel_render", "status": "ok"}}))
-    print(json.dumps({"event": "result", "result": {"conversation_id": "conv-404", "status": "ERROR", "num_turns": 1,
-                                                    "error": "NOT_FOUND (code 404): Requested entity was not found.", "usage": {"input_tokens": 77089, "output_tokens": 17553}}}))
-    sys.exit(1)
-if mode == "plain":   # agy < 1.1.8 style: no JSON events, just the answer
-    print("Done.\n```handoff\n" + json.dumps(cfg.get("handoff", {})) + "\n```"); sys.exit(0)
-print(json.dumps({"type": "init", "session_id": "sess-1", "model": "gemini-test"}))
-print(json.dumps({"type": "tool_use", "tool_name": "run_shell_command", "tool_id": "t1", "parameters": {"command": "./gradlew build"}}))
-print(json.dumps({"type": "tool_result", "tool_id": "t1", "status": "success", "output": "BUILD SUCCESSFUL"}))
-if mode == "ok":
-    task = cfg.get("handoff", {})
-    print(json.dumps({"type": "message", "role": "assistant", "content": "Done. ", "delta": True}))
-    print(json.dumps({"type": "message", "role": "assistant", "content": "```handoff\n" + json.dumps(task) + "\n```", "delta": True}))
-    print(json.dumps({"type": "result", "status": "success", "stats": {"input_tokens": 10, "output_tokens": 5, "tool_calls": 1}}))
-    sys.exit(0)
-if mode == "turns":
-    print(json.dumps({"type": "message", "role": "assistant", "content": "still working"}))
-    print(json.dumps({"type": "error", "message": "turn limit"}))
-    sys.exit(53)
-'''
-
-
-def make_fake(dirpath: Path, name: str = "gemini") -> Path:
-    script = dirpath / "fake_gemini.py"
-    if not script.exists():
-        script.write_text(FAKE, encoding="utf8")
-    if os.name == "nt":
-        bat = dirpath / f"{name}.cmd"; bat.write_text(f'@"{sys.executable}" "{script}" %*\r\n', encoding="utf8"); return bat
-    sh = dirpath / name; sh.write_text(f'#!/bin/sh\nexec "{sys.executable}" "{script}" "$@"\n', encoding="utf8")
-    sh.chmod(sh.stat().st_mode | stat.S_IEXEC); return sh
-
-
-HANDOFF = {"task": "p:CODE:x", "status": "DONE", "scope": "s", "changed_files": ["src/A.java"], "checks_run": [{"command": "./gradlew build", "exit_code": 0}],
-           "evidence": {"level": "BUILD_PASS", "pointer": "build/libs"}, "risks": [], "unknowns": [], "needs_user": [], "next_agent": "none"}
+from mod_orchestra.provider import (GeminiCliProvider, AntigravityCliProvider, TaskEnvelope, parse_gemini_stream,
+                                    design_task, live_summary, _role_prompt, planning_blocked)
+from mod_orchestra.state import StateError
 
 
 class TestParser(unittest.TestCase):
@@ -115,137 +62,167 @@ class TestParser(unittest.TestCase):
             _role_prompt("nope")
 
 
-class TestRun(unittest.TestCase):
-    def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory(); self.addCleanup(self.tmp.cleanup)
-        base = Path(self.tmp.name); self.ws = base / "ws"; self.ws.mkdir()
-        (base / "bin").mkdir(); self.binary = make_fake(base / "bin")
-        self.capture = base / "capture.json"
-        self.cfg = base / "bin" / "fake_gemini.config.json"
-        self.configure()
-        self.log = base / "run.log"
+class TestRestrictedDispatch(unittest.TestCase):
+    def test_detector_requires_this_cli_and_respects_overrides(self):
+        with tempfile.TemporaryDirectory() as td:
+            folder = Path(td)
+            cli = folder / "custom.exe"
+            cli.touch()
+            cli.chmod(0o700)
+            for adapter, wrong in ((GeminiCliProvider, "agy"), (AntigravityCliProvider, "gemini")):
+                other = folder / (wrong + ".exe")
+                other.touch()
+                other.chmod(0o700)
+                with self.subTest(provider=adapter.name), patch("mod_orchestra.provider.shutil.which", return_value=str(cli)) as which:
+                    for override in (folder, folder / "absent.exe", other, cli):
+                        with patch.dict(os.environ, {adapter.binary_env: str(override)}):
+                            self.assertEqual(adapter().available(), override == cli)
+                    which.assert_not_called()
+                    with patch.dict(os.environ, {adapter.binary_env: "vendor-command"}):
+                        self.assertTrue(adapter().available())
+                    which.assert_called_once_with("vendor-command")
 
-    def configure(self, mode="ok"):
-        self.cfg.write_text(json.dumps({"capture": str(self.capture), "handoff": HANDOFF, "mode": mode}))
+    def test_only_the_assigned_3d_task_shapes_are_eligible(self):
+        for suffix in ("MODEL:wolf", "ITEM3D:sword:2", "BLOCK3D:desk", "PROJ3D:orb:10", "ARMOR3D:gem",
+                       "ANIMATE:mob:wolf", "ANIMATE:item:sword:3", "ANIMATE:projectile:orb", "ANIMATE:block:desk"):
+            self.assertTrue(design_task("test", "test:" + suffix, "designer"), suffix)
+            self.assertFalse(design_task("test", "test:" + suffix, "coder"))
+            self.assertFalse(design_task("test", "other:" + suffix, "designer"))
+        for suffix in ("MODEL:Bad", "MODEL:bad:2", "ITEM3D:bad:0", "ITEM3D:bad:1", "BLOCK3D:xx:2:3", "ITEM3D:../escape",
+                       "ITEM3DWIRE:sword", "ITEM3DANIM:orb", "PROJ3DWIRE:orb", "ANIMATE:player:orb", "ART:x", "SPRITES:1"):
+            self.assertFalse(design_task("test", "test:" + suffix, "designer"), suffix)
 
-    def envelope(self, role="coder"):
-        return TaskEnvelope(project_id="p", task_id="p:CODE:x", role=role, title="t", workspace=self.ws, packet="PACKET-TEXT", extra_instructions="EXTRA-TEXT")
+    def test_text_stream_with_tool_or_duplicate_result_is_rejected(self):
+        result = {"type": "result", "status": "success", "response": "ok"}
+        for event in ({"event": "tool_call"}, {"type": "tool_use"}, {"type": "tool_result"}, result):
+            raw = json.dumps(event) + "\n" + json.dumps(result)
+            self.assertTrue(parse_gemini_stream(raw)["errors"])
 
-    def test_runs_headless_with_prompt_on_stdin_and_settings_in_workspace(self):
-        prov = GeminiCliProvider(binary=str(self.binary), timeout=60)
-        self.assertTrue(prov.available())
-        res = prov.run(self.envelope(), self.log)
-        self.assertEqual(res.exit_code, 0, res.raw_output); self.assertEqual(res.errors, [])
-        self.assertEqual(res.handoff["status"], "DONE"); self.assertEqual(res.session_id, "sess-1"); self.assertEqual(res.turns, 1)
-        cap = json.loads(self.capture.read_text())
-        self.assertEqual(cap["argv"][:1], ["--prompt"]); self.assertIn("--output-format", cap["argv"]); self.assertIn("stream-json", cap["argv"])
-        self.assertIn("--approval-mode", cap["argv"]); self.assertIn("yolo", cap["argv"]); self.assertIn("--skip-trust", cap["argv"])
-        self.assertIn("# You are the `coder` worker", cap["stdin"]); self.assertIn("PACKET-TEXT", cap["stdin"]); self.assertIn("EXTRA-TEXT", cap["stdin"])
-        self.assertIn("```handoff", cap["stdin"]); self.assertLess(cap["stdin"].index("# You are"), cap["stdin"].index("PACKET-TEXT"))
-        self.assertEqual(Path(cap["cwd"]).resolve(), self.ws.resolve())
-        settings = json.loads(cap["settings"])
-        self.assertEqual(set(settings["mcpServers"]), {"minecraft-orchestra"}); self.assertEqual(settings["mcp"]["allowed"], ["minecraft-orchestra"])
-        self.assertTrue(settings["mcpServers"]["minecraft-orchestra"]["trust"]); self.assertIn("CRAFTCTL_HOME", settings["mcpServers"]["minecraft-orchestra"]["env"])
-        self.assertFalse((self.ws / ".gemini").exists(), "settings written for the run are removed afterwards")
-        self.assertTrue(cap["env_home"])
+    def test_broker_stops_oversized_responses_before_any_partial_answer_is_accepted(self):
+        from mod_orchestra import broker
+        with tempfile.TemporaryDirectory() as td:
+            log = Path(td) / "reply"
+            for size in (1024, 1025):
+                process = Mock(pid=7, stdout=io.BytesIO(b"x" * size), stdin=io.BytesIO())
+                process.wait.return_value = 0
+                with patch.object(broker.subprocess, "Popen", return_value=process), patch.object(broker, "_kill_tree") as stop:
+                    result = broker.run_logged(["mock"], cwd=Path(td), log=log, max_output_bytes=1024, stdin_text="prompt")
+                self.assertLessEqual(log.stat().st_size, 1024)
+                self.assertEqual(result["output_limit"], size > 1024)
+                self.assertEqual(stop.call_count, int(size > 1024))
+                if size == 1024:
+                    self.assertEqual(log.read_bytes(), b"x" * size)
 
-    def test_designer_gets_blockbench_and_existing_settings_are_merged_and_restored(self):
-        (self.ws / ".gemini").mkdir(); original = json.dumps({"theme": "dark", "mcpServers": {"mine": {"command": "x"}}})
-        (self.ws / ".gemini/settings.json").write_text(original)
-        GeminiCliProvider(binary=str(self.binary), timeout=60).run(self.envelope("designer"), self.log)
-        settings = json.loads(json.loads(self.capture.read_text())["settings"])
-        self.assertEqual(set(settings["mcpServers"]), {"mine", "minecraft-orchestra", "blockbench"})
-        self.assertEqual(settings["mcp"]["allowed"], ["blockbench", "minecraft-orchestra"]); self.assertEqual(settings["theme"], "dark")
-        self.assertEqual((self.ws / ".gemini/settings.json").read_text(), original)
+    def test_no_adapter_or_legacy_mode_can_bypass_the_controller(self):
+        with tempfile.TemporaryDirectory() as td, patch("mod_orchestra.provider.run_logged") as run:
+            workspace = Path(td)
+            for adapter in (GeminiCliProvider, AntigravityCliProvider):
+                for role in ("interpreter", "coordinator", "designer", "coder"):
+                    for approval in (None, "yolo"):
+                        with self.subTest(adapter=adapter.name, role=role, approval=approval):
+                            p = adapter(binary="fake", approval_mode=approval)
+                            task = TaskEnvelope("project", "task", role, "title", workspace, "packet")
+                            with self.assertRaisesRegex(StateError, "only plan"):
+                                p.run(task, workspace / "log")
+                            self.assertEqual(list(workspace.iterdir()), [])
+            run.assert_not_called()
 
-    def test_turn_limit_exit_is_reported(self):
-        self.configure("turns")
-        res = GeminiCliProvider(binary=str(self.binary), timeout=60).run(self.envelope(), self.log)
-        self.assertEqual(res.exit_code, 53); self.assertIsNone(res.handoff)
-        self.assertTrue(any("turn limit exceeded" in e for e in res.errors)); self.assertTrue(any("gemini error: turn limit" in e for e in res.errors))
-        self.assertTrue(any("no ```handoff block" in e for e in res.errors))
+    def test_restricted_runtime_leaves_draft_ready_and_preference_unchanged(self):
+        from mod_orchestra import workflow
+        from mod_orchestra.state import Store
+        from mod_orchestra.dispatch import dispatch
+        with tempfile.TemporaryDirectory() as td, patch.object(workflow, "PROJECTS", Path(td)):
+            store = Store(Path(td) / "state.sqlite")
+            p = workflow.start_from_idea(store, "four RPG classes")
+            for adapter in (GeminiCliProvider, AntigravityCliProvider):
+                store.set_global("provider", adapter.name)
+                with patch.object(adapter, "run") as run, patch("mod_orchestra.provider.planning_blocked",
+                        return_value={adapter.name: "cannot restrict"}), self.assertRaisesRegex(StateError, "cannot restrict"):
+                    dispatch(store, p["id"])
+                run.assert_not_called()
+                self.assertEqual(store.get_global("provider"), adapter.name)
+                self.assertEqual(store.runs(p["id"]), [])
+                self.assertEqual(store.lease_info(p["id"] + ":SPEC")["state"], "READY")
+                self.assertEqual(store.chat_messages(p["id"])[0]["text"], "four RPG classes")
 
-    def test_model_flag_and_missing_binary(self):
-        os.environ["CRAFTCTL_GEMINI_MODEL"] = "gemini-x"; self.addCleanup(lambda: os.environ.pop("CRAFTCTL_GEMINI_MODEL", None))
-        GeminiCliProvider(binary=str(self.binary), timeout=60).run(self.envelope(), self.log)
-        argv = json.loads(self.capture.read_text())["argv"]; self.assertEqual(argv[argv.index("--model") + 1], "gemini-x")
-        with self.assertRaises(Exception):
-            GeminiCliProvider(binary="", timeout=60).run(self.envelope(), self.log)
+    def test_legacy_mode_does_not_enable_tools_or_expose_the_workspace(self):
+        with tempfile.TemporaryDirectory() as td, patch.object(Path, "home", return_value=Path(td)):
+            workspace = Path(td) / "project"
+            workspace.mkdir()
+            binary = Path(td) / "mock.exe"
+            binary.touch()
+            binary.chmod(0o700)
+            for adapter in (GeminiCliProvider, AntigravityCliProvider):
+                for role, suffix in (("interpreter", "SPEC"), ("coordinator", "CHAT:1"), ("planner", "ASK:1")):
+                    task = TaskEnvelope("project", "project:" + suffix, role, "title", workspace,
+                                        f"Workspace: {workspace}\nIdea about a gemstone. token=Secret1234")
+                    def fake(cmd, *, cwd, log, timeout, env, stdin_text, max_output_bytes):
+                        self.assertEqual(max_output_bytes, 1024 * 1024)
+                        self.assertNotEqual(cwd, workspace)
+                        self.assertFalse((cwd / ".agents").exists())
+                        self.assertFalse((cwd / ".gemini").exists())
+                        self.assertNotIn(str(workspace), stdin_text)
+                        self.assertNotIn("Secret1234", stdin_text)
+                        self.assertNotIn("gemstone", " ".join(cmd))
+                        self.assertIn("gemstone", stdin_text)
+                        self.assertFalse({"yolo", "--skip-trust", "--dangerously-skip-permissions"} & set(cmd))
+                        handoff = {"task": task.task_id, "status": "WAITING_USER", "questions": ["Choose?"],
+                                   "scope": "plan", "changed_files": [], "checks_run": [], "evidence": {"level": "NONE"},
+                                   "risks": [], "unknowns": [], "needs_user": [], "next_agent": "none"}
+                        response = "```handoff\n" + json.dumps(handoff) + "\n```"
+                        if adapter is GeminiCliProvider:
+                            self.assertEqual(cmd[cmd.index("--approval-mode") + 1], "plan")
+                            config = json.loads(Path(env["GEMINI_CLI_SYSTEM_SETTINGS_PATH"]).read_text())
+                            self.assertFalse(config["hooksConfig"]["enabled"])
+                            for feature in ("mcp", "skills", "extensions"):
+                                self.assertFalse(config["admin"][feature]["enabled"])
+                            self.assertEqual(config["tools"]["core"], ["__no_tools__"])
+                            self.assertIn("run_shell_command", config["tools"]["exclude"])
+                            result = {"type": "result", "status": "success", "response": response}
+                        else:
+                            self.assertIn("--mode=plan", cmd)
+                            self.assertIn("--disable-slash-commands", cmd)
+                            self.assertIn("--no-server", cmd)
+                            self.assertEqual(json.loads(stdin_text)["event"], "user")
+                            config = json.loads(Path(cmd[cmd.index("--settings") + 1]).read_text())
+                            self.assertTrue({"command(*)", "write_file(*)", "read_file(*)", "mcp(*)",
+                                             "read_url(*)", "execute_url(*)"} <= set(config["permissions"]["deny"]))
+                            result = {"event": "result", "result": {"status": "SUCCESS", "response": response}}
+                        log.write_text(json.dumps(result))
+                        return {"exit_code": 0, "duration_s": 0.1, "killed": False}
+                    with self.subTest(adapter=adapter.name, role=role), patch("mod_orchestra.provider.run_logged", side_effect=fake) as run:
+                        result = adapter(binary=str(binary), approval_mode="yolo").run(task, Path(td) / "reply.log")
+                        self.assertEqual(result.errors, [])
+                        self.assertFalse(run.call_args.kwargs["cwd"].exists())
+                        self.assertEqual(list(workspace.iterdir()), [])
 
+    def test_legacy_flags_cannot_enable_an_implementation_role(self):
+        with tempfile.TemporaryDirectory() as td, patch("mod_orchestra.provider.run_logged") as run:
+            for adapter in (GeminiCliProvider, AntigravityCliProvider):
+                task = TaskEnvelope("p", "p:SPEC", "coder", "title", Path(td), "packet")
+                with self.assertRaisesRegex(StateError, "only plan"):
+                    adapter(binary="fake", approval_mode="yolo").run(task, Path(td) / "reply.log")
+            run.assert_not_called()
 
-class TestAntigravityRun(TestRun):
-    """Same fake binary under the agy name: Antigravity flags, .agents/mcp_config.json, task file, plain-text fallback."""
+    def test_unsafe_global_configuration_blocks_agy_without_reading_secrets(self):
+        with tempfile.TemporaryDirectory() as td, patch.object(Path, "home", return_value=Path(td)):
+            cfg = Path(td) / ".gemini" / "config"
+            cfg.mkdir(parents=True)
+            with patch.object(Path, "read_text", side_effect=AssertionError("never read user files")):
+                for name in ("hooks.json", "mcp_config.json"):
+                    f = cfg / name
+                    f.write_bytes(b"")
+                    self.assertFalse(planning_blocked())
+                    f.write_bytes(b"configuration")
+                    self.assertIn("antigravity-cli", planning_blocked())
+                    f.unlink()
+                (cfg / "plugins" / "example").mkdir(parents=True)
+                self.assertIn("antigravity-cli", planning_blocked())
 
-    def setUp(self):
-        super().setUp()
-        self.binary = make_fake(Path(self.tmp.name) / "bin", "agy")
-
-    def provider(self):
-        from mod_orchestra.provider import AntigravityCliProvider
-        return AntigravityCliProvider(binary=str(self.binary), timeout=60)
-
-    def test_runs_headless_with_prompt_on_stdin_and_settings_in_workspace(self):
-        res = self.provider().run(self.envelope(), self.log)
-        self.assertEqual(res.exit_code, 0, res.raw_output); self.assertEqual(res.errors, []); self.assertEqual(res.handoff["status"], "DONE")
-        cap = json.loads(self.capture.read_text())
-        self.assertIn("--dangerously-skip-permissions", cap["argv"]); self.assertNotIn("--approval-mode", cap["argv"]); self.assertNotIn("--skip-trust", cap["argv"])
-        self.assertEqual(cap["argv"][cap["argv"].index("--print-timeout") + 1], "60s")
-        self.assertIn(".agents/craftctl_task.md", cap["argv"][1])
-        self.assertIn("PACKET-TEXT", cap["stdin"]); self.assertEqual(cap["task_file"], cap["stdin"])
-        mcp = json.loads(cap["mcp_config"]); self.assertEqual(set(mcp["mcpServers"]), {"minecraft-orchestra"})
-        self.assertEqual(set(mcp["mcpServers"]["minecraft-orchestra"]), {"command", "args", "env"})   # no Gemini-only keys
-        self.assertIsNone(cap["settings"])
-        self.assertFalse((self.ws / ".agents").exists(), "task file and mcp config are removed afterwards")
-
-    def test_designer_gets_blockbench_and_existing_settings_are_merged_and_restored(self):
-        (self.ws / ".agents").mkdir(); original = json.dumps({"mcpServers": {"mine": {"command": "x"}}})
-        (self.ws / ".agents/mcp_config.json").write_text(original)
-        self.provider().run(self.envelope("designer"), self.log)
-        mcp = json.loads(json.loads(self.capture.read_text())["mcp_config"])
-        self.assertEqual(set(mcp["mcpServers"]), {"mine", "minecraft-orchestra", "blockbench"})
-        self.assertEqual((self.ws / ".agents/mcp_config.json").read_text(), original)
-        self.assertFalse((self.ws / ".agents/craftctl_task.md").exists())
-
-    def test_turn_limit_exit_is_reported(self):
-        self.configure("turns")
-        res = self.provider().run(self.envelope(), self.log)
-        self.assertEqual(res.exit_code, 53); self.assertIsNone(res.handoff); self.assertTrue(any("agy error: turn limit" in e for e in res.errors))
-
-    def test_model_flag_and_missing_binary(self):
-        with self.assertRaises(Exception):
-            from mod_orchestra.provider import AntigravityCliProvider
-            AntigravityCliProvider(binary="", timeout=60).run(self.envelope(), self.log)
-
-    def test_agy_1_5_event_stream_yields_the_handoff(self):
-        self.configure("agy_events")
-        res = self.provider().run(self.envelope(), self.log)
-        self.assertEqual(res.errors, []); self.assertEqual(res.handoff["status"], "DONE")
-        self.assertEqual((res.session_id, res.turns), ("conv-1", 1))
-
-    def test_model_is_opt_in_and_agy_specific(self):
-        self.provider().run(self.envelope(), self.log)
-        self.assertNotIn("--model", json.loads(self.capture.read_text())["argv"])           # default: agy chooses
-        from mod_orchestra.provider import AntigravityCliProvider
-        os.environ["CRAFTCTL_GEMINI_MODEL"] = "gemini-only"; os.environ["CRAFTCTL_AGY_MODEL"] = "Gemini 3.1 Pro (High)"
-        self.addCleanup(lambda: [os.environ.pop(k, None) for k in ("CRAFTCTL_GEMINI_MODEL", "CRAFTCTL_AGY_MODEL")])
-        AntigravityCliProvider(binary=str(self.binary), timeout=60).run(self.envelope(), self.log)
-        argv = json.loads(self.capture.read_text())["argv"]
-        self.assertEqual(argv[argv.index("--model") + 1], "Gemini 3.1 Pro (High)")          # one argv element, display string intact; the Gemini env var is not used
-
-    def test_404_not_found_explains_what_to_do_and_the_log_shows_the_work(self):
-        self.configure("agy_404")
-        res = self.provider().run(self.envelope(), self.log)
-        text = " ".join(res.errors)
-        self.assertIn("NOT_FOUND (code 404)", text); self.assertIn("agy models", text); self.assertIn("Environment", text)
-        self.assertEqual((res.session_id, res.exit_code), ("conv-404", 1))
-        lines = live_summary(res.raw_output)
-        self.assertTrue(any(l.startswith("· tool_call") for l in lines), lines)   # unknown events are no longer hidden
-        self.assertTrue(lines[-1].startswith("■ finished: error"), lines)
-
-    def test_plain_text_output_still_yields_the_handoff(self):
-        self.configure("plain")
-        res = self.provider().run(self.envelope(), self.log)
-        self.assertEqual(res.handoff["status"], "DONE"); self.assertEqual(res.errors, [])
+    def test_model_is_opt_in_and_runtime_specific(self):
+        with patch.dict(os.environ, {"CRAFTCTL_GEMINI_MODEL": "gemini-only", "CRAFTCTL_AGY_MODEL": "agy only"}):
+            self.assertEqual(AntigravityCliProvider().model, "agy only")
+            self.assertEqual(GeminiCliProvider().model, "gemini-only")
 
 
 class TestSelection(unittest.TestCase):

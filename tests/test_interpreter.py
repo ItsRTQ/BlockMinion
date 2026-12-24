@@ -44,6 +44,195 @@ class Base(unittest.TestCase):
 
 
 class FreeText(Base):
+    def test_unknown_cost_stops_before_a_retry_or_another_run(self):
+        from mod_orchestra.dispatch import dispatch_with_retry
+        class Unpriced(FakeProvider):
+            def run(self, envelope, log_path):
+                result = super().run(envelope, log_path)
+                result.cost_usd = None
+                return result
+        for call in (dispatch_with_retry, orchestrate):
+            pid = workflow.start_from_idea(self.store, "A crystal named " + call.__name__)["id"]
+            worker = Unpriced(handoff(task=pid + ":SPEC", spec=None))
+            out = call(self.store, pid, provider=worker)
+            self.assertTrue(out["cost_unknown"])
+            self.assertEqual(len(worker.envelopes), 1)
+            if call is orchestrate:
+                self.assertIsNone(out["total_cost_usd"])
+                self.assertIn("did not report the cost", out["stopped_because"])
+
+    def test_joint_turn_clarifies_before_content_without_accepting_extras(self):
+        from mod_orchestra.provider import _load_agent_definitions
+        idea = "RPG with Warrior, Rogue, Wizard and Priest. Powers depend on armor."
+        p = workflow.start_from_idea(self.store, idea)
+        pid, task = p["id"], p["id"] + ":SPEC"
+        self.assertEqual(self.store.runs(pid), [])
+        self.store.set_setting(pid, "autopilot", {"approve_spec": True, "generate": True, "build": True})
+        question = "Does armor select the class or enhance a permanent choice?"
+        reply = "Optional idea for later: a fifth class."
+        proposal = json.loads(handoff(task=task, spec=None, questions=[question]).split("\n")[1])
+        proposal["reply"] = reply
+        worker = FakeProvider("```handoff\n" + json.dumps(proposal) + "\n```")
+        out = dispatch(self.store, pid, provider=worker)
+        self.assertEqual(out["task_state"], "WAITING_USER", out)
+        self.assertEqual(len(worker.envelopes), 1)
+        prompt = _load_agent_definitions("interpreter")["interpreter"]["prompt"]
+        for skill in ("coordinator", "interpreter", "recipes"):
+            self.assertIn("# Preloaded skill: " + skill, prompt)
+        self.assertIn("Budget limits dispatches and spending only", worker.envelopes[0].extra_instructions)
+        reopened = Store(self.store.path)
+        self.assertEqual(reopened.chat_messages(pid)[-1]["text"], reply + "\n" + question)
+        self.assertNotIn("fifth", json.dumps(reopened.project(pid)["spec"]))
+        with self.assertRaises(StateError):
+            workflow.approve_spec(reopened, pid)
+        answer(reopened, pid, "Armor selects the class. Keep four.")
+        self.assertEqual(len(reopened.runs(pid)), 1)
+        classes = ("warrior", "rogue", "wizard", "priest")
+        spec = {"materials": [{"identifier": c, "label": c.title(), "ingredient": "minecraft:iron_ingot",
+                               "armor": ["helmet", "chestplate", "leggings", "boots"]} for c in classes],
+                "behaviors": [{"title": "Armor powers", "description": "A full set grants the class ability.",
+                               "acceptance": ["Removing a piece ends the active ability."]}]}
+        worker = FakeProvider(handoff(task=task, spec=spec))
+        out = orchestrate(reopened, pid, max_cost_usd=0.5, provider=worker)
+        self.assertEqual(out["gates"], [])
+        self.assertEqual(len(worker.envelopes), 1)
+        prompt = worker.envelopes[0].extra_instructions
+        self.assertLess(prompt.index(question), prompt.rindex("Keep four."))
+        self.assertIn(reply, prompt)
+        project = reopened.project(pid)
+        self.assertEqual(project["spec_state"], "DRAFT")
+        self.assertEqual([m["identifier"] for m in project["spec"]["materials"]], list(classes), out)
+        self.assertFalse((Path(p["root"]) / "src").exists())
+        self.assertEqual(reopened.approvals(pid), [])
+
+
+    def test_private_text_is_local_and_simultaneous_answers_cannot_overwrite_one_another(self):
+        idea = "token=testCredential12345 A sky crystal. " + "More detail. " * 150 + " api_key=testSecret56789"
+        created = workflow.start_from_idea(self.store, idea)
+        pid = created["id"]
+        worker = FakeProvider(handoff(task=pid + ":SPEC"))
+        dispatch(self.store, pid, provider=worker)
+        envelope = worker.envelopes[0]
+        published = created["name"] + pid + envelope.packet + envelope.extra_instructions
+        self.assertNotIn("testcredential", published.lower())
+        self.assertNotIn("testsecret", published.lower())
+        self.assertEqual(self.store.chat_messages(pid)[0]["text"], idea)
+
+        other = Store(self.store.path)
+        save = self.store.replace_spec
+        def answer_then_save(*args, **kwargs):
+            answer(other, pid, "Green only")
+            return save(*args, **kwargs)
+        with patch.object(self.store, "replace_spec", answer_then_save), self.assertRaisesRegex(StateError, "draft changed"):
+            answer(self.store, pid, "Blue only")
+        self.assertEqual(self.store.chat_messages(pid)[-1]["text"], "Green only")
+        self.assertNotIn("Blue only", self.store.project(pid)["spec"]["idea"])
+
+    def test_an_answer_racing_approval_or_generation_cannot_publish_a_stale_draft(self):
+        # A second UI/request opens the same database after the first read, before the write.
+        other = Store(self.store.path)
+        task = "i_mod:SPEC"
+        dispatch(self.store, "i_mod", provider=FakeProvider(handoff()))
+        save = self.store.set_tasks
+        def answer_then_save(*args, **kwargs):
+            answer(other, "i_mod", "Blue only")
+            return save(*args, **kwargs)
+        with patch.object(self.store, "set_tasks", answer_then_save), self.assertRaises(StateError):
+            workflow.approve_spec(self.store, "i_mod")
+        self.assertEqual(self.store.project("i_mod")["spec_state"], "DRAFT")
+        self.assertEqual(self.store.lease_info(task)["state"], "READY")
+
+        dispatch(self.store, "i_mod", provider=FakeProvider(handoff()))
+        workflow.approve_spec(self.store, "i_mod")
+        claim = self.store.claim
+        def answer_then_claim(*args, **kwargs):
+            answer(other, "i_mod", "Also yellow")
+            return claim(*args, **kwargs)
+        with patch.object(self.store, "claim", answer_then_claim), patch.object(workflow, "generate") as generator:
+            with self.assertRaisesRegex(StateError, "approval required"):
+                workflow.generate_project(self.store, "i_mod")
+            generator.assert_not_called()
+        self.assertTrue(self.store.project("i_mod")["spec_pending"])
+
+        dispatch(self.store, "i_mod", provider=FakeProvider(handoff()))
+        workflow.approve_spec(self.store, "i_mod")
+        def try_changes_while_generating(*args):
+            with self.assertRaisesRegex(StateError, "generation has started"):
+                answer(other, "i_mod", "And orange")
+            with self.assertRaisesRegex(StateError, "generation has started"):
+                workflow.plan_project(other, "i_mod")
+            raise OSError("test interruption")
+        with patch.object(workflow, "generate", try_changes_while_generating), self.assertRaises(OSError):
+            workflow.generate_project(self.store, "i_mod")
+        self.assertNotIn("orange", self.spec()["idea"])
+        answer(other, "i_mod", "After interruption")
+        self.assertEqual(self.store.project("i_mod")["spec_state"], "DRAFT")
+
+    def test_draft_conversation_resumes_through_interpretation_approval_and_generation(self):
+        from mod_orchestra import chat
+        idea = "A sky crystal. " + "More detail. " * 160 + "End of original idea."
+        created = workflow.start_from_idea(self.store, idea)
+        pid, root = created["id"], Path(created["root"])
+        task = pid + ":SPEC"
+        draft = Store(self.store.path)
+        with self.assertRaisesRegex(StateError, "Interpret the latest message"):
+            workflow.approve_spec(draft, pid)
+        worker = FakeProvider(handoff(task=task, questions=["How many crystals?"]))
+        dispatch(draft, pid, task_id=task, provider=worker)
+        self.assertIn(idea, worker.envelopes[0].extra_instructions)
+        self.assertFalse(draft.project(pid)["spec_pending"])
+        self.assertEqual(draft.chat_messages(pid)[-1]["text"], "How many crystals?")
+        with self.assertRaisesRegex(StateError, "Open questions"):
+            workflow.approve_spec(draft, pid)
+        answer(draft, pid, "Nine per block.")
+        reopened = Store(draft.path)
+        self.assertTrue(reopened.project(pid)["spec_pending"])
+        with self.assertRaisesRegex(StateError, "Interpret the latest message"):
+            workflow.approve_spec(reopened, pid)
+        worker = FakeProvider(handoff(task=task))
+        dispatch(reopened, pid, task_id=task, provider=worker)
+        self.assertIn("How many crystals?", worker.envelopes[0].extra_instructions)
+        self.assertIn("Nine per block.", worker.envelopes[0].extra_instructions)
+        self.assertEqual([m["role"] for m in reopened.chat_messages(pid)], ["user", "interpreter", "user", "system"])
+        self.assertIn("Sky Crystal", reopened.chat_messages(pid)[-1]["text"])
+        self.assertFalse((root / "src").exists())
+        workflow.approve_spec(reopened, pid)
+        answer(reopened, pid, "Make the crystals blue.")
+        self.assertEqual(reopened.project(pid)["spec_state"], "DRAFT")
+        with self.assertRaises(StateError):
+            workflow.generate_project(reopened, pid)
+        dispatch(reopened, pid, task_id=task, provider=FakeProvider(handoff(task=task)))
+        workflow.approve_spec(reopened, pid)
+        workflow.generate_project(reopened, pid)
+        self.assertEqual(workflow.summary(reopened, pid)["version"], created["version"])
+        self.assertEqual(chat.view(reopened, pid)["messages"][0]["text"], idea)
+        post = chat.send(reopened, pid, "Change the recipe.")
+        self.assertIn(":CHAT:", post["task"])
+        self.assertIn("Make the crystals blue.", reopened.task_instructions(post["task"]))
+        with self.assertRaises(StateError):
+            answer(reopened, pid, "too late")
+        (root / "gradle.properties").write_text("version=1.2.3\n", encoding="utf8")
+        self.assertEqual(workflow.summary(reopened, pid)["version"], "1.2.3")
+
+    def test_failure_and_busy_draft_keep_the_users_words(self):
+        created = workflow.start_from_idea(self.store, "星")
+        pid = created["id"]
+        task = pid + ":SPEC"
+        self.assertTrue(self.store.claim(task, "busy"))
+        with self.assertRaisesRegex(StateError, "running"):
+            answer(self.store, pid, "Do not race a worker.")
+        lease = self.store.lease_info(task)
+        self.store.release(task, "busy", lease["version"], "stopped")
+        dispatch(self.store, pid, task_id=task, provider=FakeProvider("invalid handoff"))
+        self.assertTrue(self.store.project(pid)["spec_pending"])
+        self.assertEqual([m["text"] for m in self.store.chat_messages(pid)], ["星"])
+        self.assertFalse((Path(created["root"]) / "src").exists())
+        with self.assertRaises(InputError):
+            answer(self.store, pid, "x" * 4001)
+        answer(self.store, pid, "A star made of sky crystals.")
+        self.assertEqual(next(t["state"] for t in self.store.tasks(pid) if t["id"] == task), "READY")
+        self.assertEqual(len(self.store.chat_messages(pid)), 2)
+
     def test_free_text_idea_is_accepted_with_an_open_question(self):
         self.assertEqual(self.spec()["features"], [])
         self.assertTrue(any("interpreter" in q for q in self.spec()["questions"]))
@@ -109,7 +298,7 @@ class Proposal(Base):
                 return super().run(envelope, log_path)
         out = orchestrate(self.store, "i_mod", max_runs=4, provider=Flaky(""))
         self.assertEqual([r["task_state"] for r in out["runs"]], ["FAILED", "WAITING_USER"])
-        self.assertIn("approve-spec", out["stopped_because"])
+        self.assertIn("approve the current draft", out["stopped_because"])
 
     def test_proposal_cannot_change_identity_fields(self):
         cur = self.spec()
@@ -138,7 +327,7 @@ class Proposal(Base):
     def test_orchestrate_runs_spec_first_and_stops_for_the_user(self):
         out = orchestrate(self.store, "i_mod", max_runs=3, provider=FakeProvider(handoff()))
         self.assertEqual(len(out["runs"]), 1); self.assertEqual(out["runs"][0]["task"], "i_mod:SPEC")
-        self.assertIn("craftctl approve-spec i_mod", out["stopped_because"])
+        self.assertIn("approve the current draft", out["stopped_because"])
 
 
 if __name__ == "__main__":

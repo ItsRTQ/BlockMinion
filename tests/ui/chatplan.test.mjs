@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {startServer, loadPage} from './harness.mjs';
 
-// A launched plan in the chat: each step says where it stands; the one that can run has Start, right there; the end offers Test in game.
+// A launched plan shows progress. Testing always uses the project's release control.
 // The chat view is scripted here (the server's own progress is covered by tests/test_chat_progress.py).
 let server, page;
 const posts = (suffix) => page.calls.filter((c) => c.method === 'POST' && c.path.endsWith(suffix));
@@ -37,7 +37,7 @@ test('a finished step is marked, the next one gets Start here, and the ones behi
   assert.match(plan().textContent, /1 of 3 steps finished · the next step waits for you: press Start\./);
   assert.match(page.toasts(), /Step 1 of 3 finished: 2 files changed/, 'the chat says it happened');
   const n = posts('/dispatch').length; page.click(btnOf(plan(), 'Start'));
-  await page.waitFor(() => posts('/dispatch').length === n + 1, 'the step started from the chat'); assert.deepEqual({...posts('/dispatch').at(-1).body}, {task: T(2)});
+  await page.waitFor(() => posts('/dispatch').length === n + 1, 'the step started from the chat'); assert.deepEqual({...posts('/dispatch').at(-1).body}, {task: T(2), provider: 'claude-code'});
 });
 
 test('the news marks the Chat tab when the user is elsewhere, and looking clears it', async () => {
@@ -63,8 +63,9 @@ test('Skip asks first and says what it risks; Ask the coordinator points the cha
   await page.idle(); page.click(btnOf(plan(), 'Ask the coordinator')); await page.idle();
   assert.equal(page.$('#chat-text').value, 'Step 2 stopped. What went wrong, and what do we do?'); assert.equal(page.$('#chat-points .task-chip').dataset.task, T(2));
   page.overrides['/api/project/infect/chat'] = (init) => (init && init.method === 'POST') ? {task: 'infect:CHAT:2', message: 9} : view([step(1, 'done'), step(2, 'stopped', {retry: T(2), error: 'x'}), step(3, 'waiting')], 'stopped');
-  const n = posts('/chat').length; page.click(page.$('#chat-send')); await page.waitFor(() => posts('/chat').length === n + 1, 'sent');
-  assert.deepEqual({...posts('/chat').at(-1).body}, {text: 'Step 2 stopped. What went wrong, and what do we do?', tasks: [T(2)]}); await page.idle();
+  page.overrides['/api/project/infect/chat-send'] = {started:true};
+  const n = posts('/chat-send').length; page.click(page.$('#chat-send')); await page.waitFor(() => posts('/chat-send').length === n + 1, 'sent');
+  assert.deepEqual({text:posts('/chat-send').at(-1).body.text,tasks:posts('/chat-send').at(-1).body.tasks}, {text: 'Step 2 stopped. What went wrong, and what do we do?', tasks: [T(2)]}); await page.idle();
   assert.equal(page.$$('#chat-points .task-chip').length, 0, 'the box is clean again');
 });
 
@@ -76,13 +77,34 @@ test('work an agent asked for is shown under the step that waits for it, with it
   assert.equal(btnOf(plan(), 'Start').disabled, true); assert.match(btnOf(plan(), 'Start').title, /one at a time/);
 });
 
-test('when every step is done the plan says so, says what that does not mean, and offers Test in game', async () => {
+test('plan completion is localized and only the primary Test action can start the game', async () => {
   await show(view([step(1, 'done'), step(2, 'done'), step(3, 'done')], 'done', [note(9, 'All 3 steps finished. The workers handed in their work; nothing has been tried in the game yet.', 'all', 0)]));
-  assert.match(plan().textContent, /Done: 3 of 3 steps finished\./); assert.match(plan().textContent, /Nothing has been tried in the game yet/);
+  assert.match(plan().textContent, /Done: 3 of 3 steps finished\./); assert.match(plan().textContent, /does not test it in game/);
+  page.eval('setLanguage("es")');
+  assert.match(plan().textContent, /Plan completado · 3 de 3 pasos.*no prueba los cambios/);
+  page.eval('setLanguage("en")');
   assert.match(page.toasts(), /All 3 steps finished/);
-  page.click(btnOf(plan(), 'Test in game')); await page.waitFor(() => !page.hidden('#dlg'), 'it asks first'); assert.match(page.$('#dlg').textContent, /Opens Minecraft with only this mod/);
+  assert.equal(btnOf(plan(), 'Test in game'), undefined);
+  const primary = page.$('#test-mod');
+  assert.ok(primary.disabled || !/^Test\b/.test(primary.textContent.trim()), 'finishing the plan cannot enable Test');
+  assert.ok(page.$('#package-mod').disabled);
+  assert.equal(posts('/request-client').length + posts('/run-client').length, 0);
+  const project = await page.eval('api("/api/project/infect")');
+  project.release = {version: project.version, revision: 'checked', artifact_sha256: 'a'.repeat(64), test: {enabled: true, reason: 'NONE'}};
+  page.overrides['/api/project/infect'] = project;
+  page.overrides['/api/project/infect/request-client'] = {id: 'client-1', kind: 'run_minecraft_client', description: 'Opens Minecraft with only this mod'};
+  page.overrides['/api/project/infect/decide'] = {id: 'client-1', status: 'GRANT'};
+  await page.eval('openProject("infect")');
+  assert.equal(btnOf(plan(), 'Test in game'), undefined);
+  assert.equal(page.$('#test-mod').textContent.trim(), 'Test ' + project.name);
+  assert.equal(page.$('#test-mod').disabled, false);
+  page.click(page.$('#test-mod')); await page.waitFor(() => !page.hidden('#dlg'), 'it asks first'); assert.match(page.$('#dlg').textContent, /Opens Minecraft with only this mod/);
   assert.equal(posts('/run-client').length, 0); page.click(btnOf(page.$('#dlg'), 'Open the game'));
-  await page.waitFor(() => posts('/run-client').length === 1, 'the client'); assert.equal(page.$('#chat-text').placeholder, 'What did you see in the game?');
+  await page.waitFor(() => posts('/run-client').length === 1, 'the client');
+  assert.notEqual(page.$('#chat-text').placeholder, 'What did you see in the game?', 'a request is not evidence that the game ran');
+  assert.deepEqual(posts('/decide')[0].body, {approval_id: 'client-1', grant: true});
+  assert.deepEqual(posts('/run-client')[0].body, {approval_id: 'client-1'});
+  await page.idle(); delete page.overrides['/api/project/infect'];
 });
 
 test('a plan launched by an older version (no progress) still reads as launched', async () => {

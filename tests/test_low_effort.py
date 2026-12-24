@@ -217,7 +217,6 @@ class Armor3D(unittest.TestCase):
         self.assertEqual(json.loads((self.root / "src/main/resources/assets/a3/geo/item/armor/ovis.geo.json").read_text())["minecraft:geometry"][0]["description"]["identifier"], "geometry.ovis_armor")
 
 
-@unittest.skipIf(__import__("os").name == "nt", "POSIX shell fixtures")
 class GameTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory(); self.addCleanup(self.tmp.cleanup)
@@ -247,25 +246,28 @@ class GameTests(unittest.TestCase):
         self.assertFalse(parse_junit(self.root / "nope.xml")["found"])
 
     def test_run_gametest_pass_and_fail(self):
-        import stat
-        from mod_orchestra import build as build_mod, gametest as gt
-        from mod_orchestra.evidence import record_evidence, levels_for_current_source
-        record_evidence(self.store, "g_mod", "BUILD_PASS", actor="controller", note="fake")
+        from mod_orchestra import gametest as gt
+        from mod_orchestra.evidence import levels_for_current_source
+        from release_fixture import fake_jdk, synthetic_build
+        self.enterContext(fake_jdk())
+        synthetic_build(self.store, "g_mod")
         with self.assertRaisesRegex(Exception, "required"):
             gt.run_gametest(self.store, "g_mod", "bogus")
         def fake_gradle(xml: str, code: int):
-            f = Path(self.tmp.name) / f"gradle_{code}.sh"
-            f.write_text(f"#!/bin/sh\nmkdir -p build/gametest\ncat > build/gametest/junit.xml <<'XML'\n{xml}\nXML\necho 'BUILD SUCCESSFUL'\nexit {code}\n")
-            f.chmod(f.stat().st_mode | stat.S_IEXEC); return f
+            def run(cmd, *, log, **options):
+                (log.parent / "junit.xml").write_text(xml)
+                log.write_text("Synthetic GameTests")
+                return {"exit_code": code, "duration_s": 0.1}
+            return run
         good = '<testsuite tests="4" failures="0" errors="0"><testcase name="a"/><testcase name="b"/><testcase name="c"/><testcase name="d"/></testsuite>'
         bad = '<testsuite tests="4" failures="1" errors="0"><testcase name="a"/><testcase name="g_mod.mobsspawn"><failure message="Expected entity gem_golem">x</failure></testcase></testsuite>'
-        a = gt.request_gametest(self.store, "g_mod"); self.store.decide_approval(a["id"], True)
-        with patch.object(gt, "_gradle_launcher", return_value=fake_gradle(good, 0)):
+        a = gt.request_gametest(self.store, "g_mod"); self.store.decide_approval(a["id"], True, eula=True)
+        with patch.object(gt, "run_watch", side_effect=fake_gradle(good, 0)):
             res = gt.run_gametest(self.store, "g_mod", a["id"])
         self.assertEqual(res["status"], "GAMETEST_PASS"); self.assertEqual(res["junit"]["tests"], 4)
         self.assertIn("GAMETEST_PASS", levels_for_current_source(self.store, "g_mod", self.root))
-        a = gt.request_gametest(self.store, "g_mod"); self.store.decide_approval(a["id"], True)
-        with patch.object(gt, "_gradle_launcher", return_value=fake_gradle(bad, 1)):
+        a = gt.request_gametest(self.store, "g_mod"); self.store.decide_approval(a["id"], True, eula=True)
+        with patch.object(gt, "run_watch", side_effect=fake_gradle(bad, 1)):
             res = gt.run_gametest(self.store, "g_mod", a["id"])
         self.assertEqual(res["status"], "GAMETEST_FAILED"); self.assertTrue(res["repair"]["task"].startswith("g_mod:REPAIR:"))
         self.assertIn("mobsspawn", self.store.task_instructions(res["repair"]["task"]) if hasattr(self.store, "task_instructions") else "mobsspawn")

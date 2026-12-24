@@ -297,7 +297,7 @@ def add_feature(store: Store, pid: str, *, kind: str, label: str, identifier: st
                     "2. In onInitialize(), add the vanilla creative-tab line:",
                     f"   ItemGroupEvents.modifyEntriesEvent(CreativeModeTabs.{group}).register(entries -> entries.accept({accept_const}));",
                     "3. If the mod has its own creative tab (a TAB field with displayItems), also add inside displayItems:", "   " + tab_line.strip(),
-                    "4. Run ./gradlew build (or gradlew.bat build) and report BUILD_PASS only if it exits 0."]
+                    "4. Report only static checks. Leave the build to the controller after user review."]
     task_id = f"{pid}:ADD_{kind.upper()}:{ident}"
     store.add_task(pid, task_id, "coder", f"Register new {kind} {feature.label} in ModMain")
     with store.tx() as con:
@@ -407,7 +407,7 @@ def _gear_task(store: Store, pid: str, ws: Path, package: str, new_spec, only_sp
                     "2. Add the static fields next to the other content fields (order matters: keep them after the plain items/blocks):"] + ["   " + l for l in fields] + [
                     "3. In onInitialize(), add:"] + ["   " + l.strip() for l in init] + [
                     "4. If the mod has its own creative tab (TAB with displayItems), also add inside displayItems:"] + [f"   output.accept({i.upper()});" for i in gear_item_ids(only_spec)] + [
-                    "5. Run ./gradlew build (or gradlew.bat build) and report BUILD_PASS only if it exits 0."]
+                    "5. Report only static checks. Leave the build to the controller after user review."]
     task_id = f"{pid}:ADD_{kind_label.upper()}:{ident}"
     store.add_task(pid, task_id, "coder", f"Register new {kind_label} {ident} in ModMain")
     with store.tx() as con:
@@ -630,7 +630,7 @@ def add_ore_any(store: Store, pid: str, **kw) -> dict:
     task_id = f"{pid}:ADD_ORE:{ore.block}"
     instructions = [f"Register the ore worldgen for `{ore.block}` in src/main/java/{spec.package.replace('.', '/')}/ModMain.java (the datapack JSON is already written):",
                     "1. Add these imports if missing:"] + ["   import " + i + ";" for i in imports] + ["2. In onInitialize(), add:"] + ["   " + l.strip() for l in lines] + [
-                    "3. Run ./gradlew build (or gradlew.bat build) and report BUILD_PASS only if it exits 0."]
+                    "3. Report only static checks. Leave the build to the controller after user review."]
     store.add_task(pid, task_id, "coder", f"Register ore worldgen for {ore.block}")
     with store.tx() as con:
         con.execute("INSERT OR IGNORE INTO task_instructions(task_id, text) VALUES(?,?)", (task_id, "\n".join(instructions)))

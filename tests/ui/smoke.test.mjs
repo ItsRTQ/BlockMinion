@@ -150,7 +150,9 @@ test('backups from the project menu: make one, see it, restore it, delete it (ag
   assert.match(page.$('#bk-list').textContent, /before restoring/); assert.match(page.$('#bk-list').textContent, /made automatically/);
   for (let left = 2; left > 0; left--) {
     await page.waitFor(() => button('Delete'), 'the row is drawn'); page.click(button('Delete')); page.click(button('Yes, delete'));
-    await page.waitFor(() => page.$$('#bk-list .bk-row').length === left - 1, 'one fewer');
+    // drawBackups empties the list while the GET is in flight, before drawing the empty state.
+    await page.waitFor(() => page.$$('#bk-list .bk-row').length === left - 1 &&
+      (left > 1 || page.$('#bk-list > .muted')), 'one fewer backup after the list reloads');
   }
   assert.match(page.$('#bk-list').textContent, /No backups yet/);
   await page.eval('closeModal("modal-backups")');

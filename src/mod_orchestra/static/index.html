@@ -14,82 +14,166 @@
 <div class="shell">
   <aside class="sidebar">
     <div class="brand">
-      <img class="logo logo-img" src="/blockminion.png" alt="BlockMinion" width="40" height="40">
-      <div><div class="brand-name">BlockMinion</div><div class="brand-sub">local controller · evidence over claims</div></div>
+      <img class="logo logo-img" src="/blockminion.png" alt="" width="40" height="40">
+      <div class="brand-name">BlockMinion</div>
     </div>
-    <button id="nav-new" class="nav-btn primary">＋ New mod</button>
-    <div class="nav-section">Projects</div>
-    <div id="project-list" class="project-list"></div>
-    <div class="nav-section">System</div>
-    <button id="nav-env" class="nav-btn">Environment</button>
-    <div class="sidebar-foot" id="sidebar-foot"></div>
+    <button id="nav-new" class="nav-btn" data-es="＋ Nuevo mod">＋ New mod</button>
+    <button id="nav-toggle" aria-expanded="false" aria-controls="project-panel" data-es="Proyectos">Projects</button>
+    <div id="project-panel">
+      <div class="nav-section" data-es="Proyectos">Projects</div>
+      <div id="project-list" class="project-list"></div>
+      <button id="nav-env" class="nav-btn" data-es="Opciones y entorno">Settings &amp; environment</button>
+      <label class="language-picker" for="language-projects"><span data-es="Idioma">Language</span>
+        <select id="language-projects" class="language-select"><option value="en" lang="en">English</option><option value="es" lang="es">Español</option></select>
+      </label>
+      <div class="sidebar-foot" id="sidebar-foot">Minecraft 1.21.1 · Fabric</div>
+    </div>
   </aside>
 
   <main class="main">
-    <section id="view-new" class="view hidden">
-      <header class="page-head"><h1>New mod</h1><p>Describe what you want in plain words. An interpreter agent turns it into a spec you approve; nothing is generated before that.</p></header>
-      <form id="new-form" class="card form">
-        <label>Mod name <input id="new-name" required placeholder="Sky Critters"></label>
-        <div class="row">
-          <label>Mod id <input id="new-id" required pattern="[a-z][a-z0-9_]{1,39}" placeholder="sky_critters"><small>lowercase, underscores</small></label>
-          <label>Java package <input id="new-package" required placeholder="com.yourname.skycritters"></label>
+    <section id="view-new" class="view hidden" aria-labelledby="idea-title">
+      <label class="language-picker" for="language-home"><span data-es="Idioma">Language</span>
+        <select id="language-home" class="language-select"><option value="en" lang="en">English</option><option value="es" lang="es">Español</option></select>
+      </label>
+      <div class="idea-start">
+        <div class="idea-orbit" aria-hidden="true">
+          <svg viewBox="0 0 420 176" fill="none">
+            <ellipse cx="210" cy="91" rx="176" ry="46" stroke="#1f5778" transform="rotate(-11 210 91)"/>
+            <ellipse cx="210" cy="91" rx="150" ry="62" stroke="#1f466c" stroke-dasharray="3 7" transform="rotate(10 210 91)"/>
+            <path fill="#9aeaff" d="M54 46l2 7 7 2-7 2-2 7-2-7-7-2 7-2zM289 126l2 7 7 2-7 2-2 7-2-7-7-2 7-2zM372 102h3v3h-3zM135 34h3v3h-3zM111 148h3v3h-3zM315 24h3v3h-3z"/>
+            <g transform="translate(74 93)">
+              <path d="M0 11 21 0 42 11 21 22Z" fill="#8cf3ac"/>
+              <path d="M0 11 21 22V45L0 34Z" fill="#318e87"/>
+              <path d="M21 22 42 11V34L21 45Z" fill="#14516b"/>
+              <path d="M0 11 21 22V32L15 29V25L9 22V26L0 21Z" fill="#52cf92"/>
+              <path d="M21 22 42 11V19L35 23V27L29 30V26L21 30Z" fill="#29a685"/>
+            </g>
+            <g transform="translate(319 35) rotate(15 14 22)">
+              <path d="M0 14 13 0 27 12 14 43Z" fill="#cbbaff"/>
+              <path d="M0 14 11 17 14 43Z" fill="#8c73eb"/>
+              <path d="M11 17 27 12 14 43Z" fill="#644dc2"/>
+              <path d="M0 14 13 0 11 17Z" fill="#efeaff"/>
+            </g>
+          </svg>
+          <img src="/mascot-planning.png" alt="">
         </div>
-        <label>Your idea
-          <textarea id="new-idea" rows="5" required placeholder="A sky crystal ore that drops crystals, a crystal block made of 9 crystals, a small bird-like passive mob that drops a feather, and a creative tab called Sky."></textarea>
-          <small>Free text in English or Spanish. Or the exact grammar: <code>items: a, b; blocks: c; mobs: d; hostile mobs: e; tab: Label</code></small>
-        </label>
-        <div class="actions"><button class="primary" type="submit">Create project</button></div>
-      </form>
+        <h1 id="idea-title" data-es="¿Qué quieres crear?">What do you want to create?</h1>
+        <p id="idea-hint" data-es="Cuéntame tu idea para Minecraft. Puedes añadir detalles después.">Tell me your idea for Minecraft. You can add details later.</p>
+        <form id="new-form" novalidate>
+          <div class="idea-composer">
+            <div class="mod-identity">
+              <label for="new-name" data-es="Nombre del mod">Mod Name</label>
+              <input id="new-name" type="text" required autocomplete="off" aria-describedby="new-error" placeholder="Sky Crystals" data-es-placeholder="Cristales del cielo">
+              <label for="new-id" data-es="ID del mod">Mod ID</label>
+              <input id="new-id" readonly placeholder="Automatic" data-es-placeholder="Automático">
+              <span id="new-id-status" role="status"></span>
+            </div>
+            <textarea id="new-idea" rows="3" required maxlength="4000" aria-labelledby="idea-title" aria-describedby="idea-hint" placeholder="A crystal that glows when a dragon is nearby…" data-es-placeholder="Un cristal que brilla cuando se acerca un dragón…"></textarea>
+            <div class="idea-actions">
+              <span class="save-hint"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><rect x="3" y="4" width="18" height="13" rx="2"/><path d="M8 21h8M12 17v4"/></svg><span data-es="Guardado local">Saved locally</span></span>
+              <button class="primary" id="new-send" type="submit"><span data-es="Empezar chat">Start chat</span><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M4 12h16M13 5l7 7-7 7"/></svg></button>
+            </div>
+          </div>
+          <p id="new-error" role="alert"></p>
+          <details id="new-advanced">
+            <summary data-es="Opciones avanzadas">Advanced options</summary>
+            <fieldset class="form" id="new-custom">
+              <dl id="new-profile" aria-live="polite">
+                <div><dt data-es="Versión de Minecraft">Minecraft Version</dt><dd id="new-minecraft"></dd></div>
+                <div><dt data-es="Cargador de mods">Mod Loader</dt><dd id="new-loader"></dd></div>
+              </dl>
+              <label for="new-package"><span data-es="Paquete Java (opcional)">Java Package (optional)</span>
+                <input id="new-package" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="Automatic" data-es-placeholder="Automático" aria-describedby="new-package-hint">
+                <small id="new-package-hint" data-es="Déjalo vacío para usar el paquete automático.">Leave blank to use the automatic package.</small>
+              </label>
+            </fieldset>
+          </details>
+        </form>
+      </div>
     </section>
 
     <section id="view-env" class="view hidden">
-      <header class="page-head"><h1>Environment</h1><p>What this machine can do. Nothing here changes your system.</p></header>
+      <button id="env-back" type="button"><span aria-hidden="true">←</span><span data-es="Volver al inicio">Back to home</span></button>
+      <header class="page-head"><h1 data-es="Opciones y entorno">Settings &amp; environment</h1><p data-es="Elige el idioma y el proveedor de IA. También puedes consultar qué herramientas están disponibles.">Choose the language and AI provider, and see which tools are available.</p></header>
+      <label class="language-picker" for="language-env"><span data-es="Idioma">Language</span>
+        <select id="language-env" class="language-select"><option value="en" lang="en">English</option><option value="es" lang="es">Español</option></select>
+      </label>
       <div class="card" id="runtime-card">
-        <div class="card-head"><h3>Agent runtime</h3><p>Which installed CLI runs every agent (coordinator, interpreter, coder, designer, debugger, researcher), and on which model. Saved on this machine; <code>--provider</code> on the command line overrides it for one call.</p></div>
-        <div class="form inline"><select id="env-provider"></select><span id="env-provider-note" class="muted"></span></div>
-        <div class="form inline hidden" id="env-model-row"><input id="env-model" type="text" maxlength="80" spellcheck="false" placeholder="Model (optional) — leave empty to let the CLI choose; list yours with: agy models"><button id="env-model-save" class="mini">Save model</button></div>
-        <details id="env-roles"><summary>A model per role (optional)</summary>
-          <p class="muted">Each role can run on its own model: a lighter one where the work is talking and planning, a stronger one where it is building. An empty box uses the model above. Write the name the way this runtime's CLI accepts it.</p>
+        <p class="muted hidden" id="env-unsaved" role="status" data-es="Cambios de modelo sin guardar. Se conservarán para este proveedor hasta que recargues la página.">Unsaved model changes stay here for this provider until you reload the page.</p>
+        <div class="card-head"><h3 id="provider-title" data-es="Proveedor de IA">AI provider</h3><p data-es="Todos los agentes utilizan el mismo proveedor instalado en este equipo. Puedes elegir un modelo para todos o uno para cada función.">All agents use the same provider installed on this computer. You can choose a shared model or one model per role.</p></div>
+        <div class="form inline"><select id="env-provider" aria-labelledby="provider-title" aria-describedby="env-provider-note"></select><span id="env-provider-note" class="muted"></span></div>
+        <div class="form inline hidden" id="env-model-row"><input id="env-model" type="text" maxlength="80" spellcheck="false" aria-label="Default model" data-es-aria="Modelo predeterminado" placeholder="Default model (optional)" data-es-placeholder="Modelo predeterminado (opcional)"><button id="env-model-save" class="mini" data-es="Guardar modelo">Save model</button></div>
+        <details id="env-roles"><summary data-es="Un modelo por función (opcional)">A model per role (optional)</summary>
+          <p class="muted" data-es="Puedes elegir un modelo distinto para cada función. Escribe el nombre tal como lo acepta tu proveedor. Si dejas el campo vacío, se usará el modelo de arriba.">Each role can use a different model. Enter the name your provider accepts. A blank field uses the model above.</p>
           <div id="env-role-rows" class="role-models"></div>
-          <div class="form inline"><button id="env-roles-save" class="mini">Save role models</button><span id="env-roles-note" class="muted"></span></div>
+          <div class="form inline"><button id="env-roles-save" class="mini" data-es="Guardar modelos por función">Save role models</button><span id="env-roles-note" class="muted"></span></div>
         </details>
       </div>
+      <h2 data-es="Herramientas y diagnóstico">Tools and diagnostics</h2>
       <div id="env-grid" class="grid"></div>
     </section>
 
     <section id="view-project" class="view hidden">
       <header class="page-head project-head">
-        <div><div class="eyebrow" id="p-id"></div><h1 id="p-name"></h1></div>
-        <div class="head-meta"><span class="pill" id="p-status"></span><span class="muted" id="p-cost"></span></div>
+        <div class="project-identity">
+          <button type="button" id="project-settings" aria-label="Settings" data-es-aria="Opciones" title="Settings" data-es-title="Opciones">
+            <svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M3 6h5m4 0h9M3 12h11m4 0h3M3 18h3m4 0h11"/><circle cx="10" cy="6" r="2"/><circle cx="16" cy="12" r="2"/><circle cx="8" cy="18" r="2"/>
+            </svg>
+          </button>
+          <div class="head-meta"><span class="eyebrow" id="p-id"></span><span class="pill" id="p-status"></span></div>
+          <h1 id="p-name" tabindex="-1"></h1>
+        </div>
+        <div id="release-mascot" aria-hidden="true"></div>
+        <div class="release-tools">
+          <button type="button" class="primary" id="test-mod" disabled aria-describedby="release-reason">
+            <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M5 3 17 10 5 17Z" fill="currentColor"/></svg><span></span>
+          </button>
+          <button type="button" id="package-mod" disabled aria-describedby="release-reason">
+            <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M10 2v11m-5-5 5 5 5-5M3 13v4h14v-4"/></svg><span data-es="Empaquetar">Package</span>
+          </button>
+          <p id="release-reason" role="status"></p>
+          <p id="release-error" role="alert"></p>
+        </div>
       </header>
 
       <div class="tabs" id="tabs">
-        <button data-tab="chat" class="tab active">Chat</button>
-        <button data-tab="map" class="tab">Map</button>
-        <button data-tab="features" class="tab">Features</button>
-        <button data-tab="spec" class="tab">Spec</button>
-        <button data-tab="activity" class="tab">Activity</button>
-        <button data-tab="verify" class="tab">Verification</button>
-        <button data-tab="tasks" class="tab">Tasks</button>
+        <button data-tab="chat" class="tab active" aria-pressed="true">Chat</button>
+        <button data-tab="spec" class="tab" data-es="Plan">Plan</button>
+        <button data-tab="activity" class="tab" data-es="Actividad">Activity</button>
+        <button type="button" id="tabs-more" aria-expanded="false" aria-controls="advanced-tabs" title="Advanced tools" data-es-title="Herramientas avanzadas" data-es="Más">More</button>
+        <div id="advanced-tabs" class="hidden">
+          <button data-tab="map" class="tab" data-es="Mapa">Map</button>
+          <button data-tab="features" class="tab" data-es="Contenido">Features</button>
+          <button data-tab="verify" class="tab" data-es="Verificación">Verification</button>
+          <button data-tab="tasks" class="tab" data-es="Tareas">Tasks</button>
+        </div>
       </div>
+      <div id="project-recovery" role="alert" class="hidden"></div>
 
       <div id="tab-chat" class="tabpane">
         <div class="chat-layout">
           <section class="chat-left">
-            <div class="eyebrow">Talk to the coordinator</div>
-            <p class="muted">Say what you want in your own words, and attach what helps: a picture of how something should look, a log, a list of values. The coordinator asks what it needs, explains how things usually work in the game, and writes the plan on the right. Nothing runs until you press Launch.</p>
-            <div id="chat-messages" class="chat-messages"></div>
+            <ol id="project-progress" aria-label="Project progress" data-es-aria="Progreso del proyecto">
+              <li data-es="Diseño">Design</li><li data-es="Creación">Create</li><li data-es="Compilación">Build</li><li data-es="Pruebas">Test</li>
+            </ol>
+            <div id="project-next" class="hidden"></div>
+            <div id="chat-messages" class="chat-messages" role="log" tabindex="0" aria-label="Chat"></div>
+            <div id="idea-next" class="hidden"></div>
             <div id="chat-drop" class="chat-drop">
-              <div id="chat-mention" class="chat-mention hidden" role="listbox" aria-label="Cards to point at"></div>
+              <div id="chat-mention" class="chat-mention hidden" role="listbox" aria-label="Cards to point at" data-es-aria="Tarjetas para mencionar"></div>
               <div id="chat-points" class="chat-points" aria-live="polite"></div>
               <div id="chat-files" class="chat-files" aria-live="polite"></div>
-              <div class="chat-compose"><textarea id="chat-text" rows="3" placeholder="What do you want next? Type @ to point at a card; drop or paste files here." aria-label="Message"></textarea>
-                <div class="chat-buttons"><button type="button" class="primary" id="chat-send">Send</button><button type="button" class="secondary" id="chat-attach" title="Pictures (PNG, JPEG, WebP, GIF), PDFs and text files. You can also drop or paste them.">Attach</button></div>
-                <input type="file" id="chat-file-input" class="hidden" multiple aria-label="Files to attach"></div>
+              <div id="chat-help" hidden data-es="Usa @ para mencionar una tarjeta.">Type @ to mention a card.</div>
+              <div id="chat-consent" class="chat-consent" role="status"></div>
+              <div id="chat-warning" class="bad" role="alert"></div>
+              <div class="chat-compose"><textarea id="chat-text" rows="3" maxlength="4000" placeholder="Describe a change…" aria-label="Message"></textarea>
+                <div class="chat-buttons"><button type="button" class="primary" id="chat-send" aria-describedby="chat-consent chat-warning" disabled>Send</button><button type="button" class="secondary hidden" id="chat-save" data-es="Guardar borrador">Save draft</button><button type="button" class="secondary" id="chat-attach" title="Pictures (PNG, JPEG, WebP, GIF), PDFs and text files. You can also drop or paste them." data-es-title="Imágenes (PNG, JPEG, WebP, GIF), PDF y archivos de texto. También puedes arrastrarlos o pegarlos." data-es="Adjuntar">Attach</button></div>
+                <input type="file" id="chat-file-input" class="hidden" multiple aria-label="Files to attach" data-es-aria="Archivos para adjuntar"></div>
             </div>
           </section>
-          <aside class="chat-right">
-            <div class="eyebrow">The plan</div>
+          <aside class="chat-right hidden">
+            <div class="eyebrow" data-es="Plan de cambios">Change plan</div>
             <div id="chat-plan"></div>
           </aside>
         </div>
@@ -138,7 +222,7 @@
           <button data-sub="made" class="subtab">Other content</button>
         </div>
         <div id="sub-mobs" class="subpane">
-          <div class="card"><div class="card-head"><h3>Mobs</h3><p class="muted">Each mob starts as a placeholder. A designer agent authors the real model with the Blockbench MCP and renders previews here. Tell it what to change; your note goes into its next run.</p></div>
+          <div class="card"><div class="card-head"><h3>Mobs</h3><p class="muted" data-es="Cada criatura empieza con un modelo provisional. Describe los cambios para el próximo diseño. Aquí verás las vistas previas cuando estén disponibles.">Each mob starts with a temporary model. Describe the changes you want for the next design. Previews appear here when available.</p></div>
             <div id="gallery"></div>
             <div class="add-bar"><button type="button" class="primary" data-modal="modal-mob">＋ Add a mob</button></div>
           </div>
@@ -178,11 +262,11 @@
       </div>
 
       <div id="tab-spec" class="tabpane hidden">
-        <div class="card"><div class="card-head"><h3>Visual theme</h3><p class="muted">The brief every designer run receives: era, palette, materials, motifs, mood. The interpreter proposes one from your idea; edit it any time (it changes future art only).</p></div>
-          <textarea id="theme-text" rows="3" placeholder="e.g. Egyptian royal: gold #e3b341 with lapis #2b4fa3 bands, falcon and sun motifs, polished stone; heavy, ceremonial"></textarea>
-          <div class="actions"><button class="secondary" id="theme-save" type="button">Save theme</button></div>
+        <div class="card"><div class="card-head"><h3 id="theme-title" data-es="Estilo visual">Visual theme</h3><p class="muted" data-es="El intérprete propone una época, colores, materiales y motivos para el diseño a partir de tu idea. Puedes modificarlos cuando quieras. Los cambios solo afectan a los diseños futuros.">The brief every designer run receives: era, palette, materials, motifs, mood. The interpreter proposes one from your idea; edit it any time (it changes future art only).</p></div>
+          <textarea id="theme-text" rows="3" aria-labelledby="theme-title" placeholder="e.g. Egyptian royal: gold #e3b341 with lapis #2b4fa3 bands, falcon and sun motifs, polished stone; heavy, ceremonial" data-es-placeholder="Por ejemplo, estilo egipcio con oro #e3b341, franjas de lapislázuli #2b4fa3 y motivos de halcones y soles."></textarea>
+          <div class="actions"><button class="secondary" id="theme-save" type="button" data-es="Guardar estilo">Save theme</button></div>
         </div>
-        <div class="card"><div class="card-head"><h3>Spec</h3><p class="muted" id="spec-state"></p></div><div id="spec-body"></div><div id="spec-questions"></div></div>
+        <div class="card"><div class="card-head"><h3 data-es="Plan">Plan</h3><p class="muted" id="spec-state"></p></div><div id="spec-body"></div><div id="spec-questions"></div></div>
       </div>
 
       <div id="tab-activity" class="tabpane hidden">
@@ -190,20 +274,12 @@
 
       <div class="card now" id="now">
         <div class="now-head">
-          <div><div class="eyebrow">Now</div><h2 id="now-headline"></h2><p id="now-detail" class="muted"></p></div>
-          <div id="now-busy" class="busy hidden"><span class="spinner"></span><span id="now-busy-text">Working…</span></div>
+          <div><div class="eyebrow" data-es="Ahora">Now</div><h2 id="now-headline"></h2><p id="now-detail" class="muted"></p></div>
+          <div id="now-busy" class="busy hidden"><span class="spinner"></span><span id="now-busy-text" data-es="Trabajando…">Working…</span></div>
         </div>
         <details class="policy" id="policy">
-          <summary>Autopilot permissions for this project <span id="policy-summary" class="muted"></span></summary>
-          <p class="muted">What Autopilot may do on its own. Agents never set these. It always stops for interpreter questions, exhausted repairs, the budget, and before the game client.</p>
-          <div class="policy-grid">
-            <label class="check"><input type="checkbox" id="pol-approve_spec"><span>Approve the spec</span><small>Only when the interpreter has no questions.</small></label>
-            <label class="check"><input type="checkbox" id="pol-generate"><span>Generate the source</span><small>Deterministic generator, never overwrites.</small></label>
-            <label class="check"><input type="checkbox" id="pol-build"><span>Run trusted builds</span><small>Requests, grants and runs Gradle through the broker; failures go to the repair loop.</small></label>
-            <label class="check"><input type="checkbox" id="pol-gametest"><span>Run the GameTests</span><small>Headless test server after a passing build; failures go to the repair loop.</small></label>
-            <label class="check"><input type="checkbox" id="pol-server_smoke"><span>Run the dedicated-server smoke</span><small>Accepts the Minecraft EULA in the isolated run/ folder, boots, checks, stops.</small></label>
-          </div>
-          <div class="actions"><button type="button" class="secondary mini" id="pol-all">Allow everything up to the client</button><button type="button" class="secondary mini" id="pol-none">Ask me for every gate</button></div>
+          <summary data-es="Permisos de Autopilot para este proyecto">Autopilot permissions for this project</summary>
+          <p data-es="Tú revisas y apruebas el plan. Cada compilación, prueba de servidor y apertura del juego requiere un permiso de un solo uso. El presupuesto de los agentes no concede estos permisos.">You review and approve the plan. Each build, server test and game launch needs a separate one-use approval. An agent budget grants no execution permissions.</p>
         </details>
         <div id="now-steps" class="steps"></div>
         <div id="now-job" class="job-result hidden"></div>
@@ -220,19 +296,22 @@
         </div>
       </details>
 
-        <div class="card"><div class="card-head"><h3>Agent runs</h3><p class="muted">One bounded agent worker per task (the runtime you picked under Environment), started by the controller. It cannot approve, decide, build or claim in-game results.</p></div><div id="runs-list"></div></div>
+        <div class="card"><div class="card-head"><h3 data-es="Ejecuciones de agentes">Agent runs</h3><p class="muted" id="p-cost"></p></div><div id="runs-list"></div></div>
         <div class="card"><div class="card-head"><h3>Event log</h3></div><div id="events-list" class="events"></div></div>
       </div>
 
       <div id="tab-verify" class="tabpane hidden">
+        <p class="muted" id="project-technical"></p>
+        <p id="compatibility"></p>
         <div class="card"><div class="card-head"><h3>Evidence on this exact source</h3><p class="muted">Static generation is not verification. Levels are tied to the current manifest; a code change resets them.</p></div>
           <div id="levels" class="levels"></div>
           <div id="evidence-list"></div>
           <form id="evidence-form" class="form inline">
-            <select id="evidence-level"><option value="CLIENT_BOOT_PASS">CLIENT_BOOT_PASS — the game loaded the mod</option><option value="CONTENT_VERIFIED">CONTENT_VERIFIED — I saw the behaviour</option><option value="BUILD_PASS">BUILD_PASS — I built it by hand</option><option value="SERVER_BOOT_PASS">SERVER_BOOT_PASS — I ran the server by hand</option></select>
-            <input id="evidence-note" placeholder="Exactly what you observed (tab, item, mob, behaviour, log line)" required>
-            <button class="secondary" type="submit">Record</button>
+            <select id="evidence-level" aria-label="Observation type" data-es-aria="Tipo de observación"><option value="CLIENT_BOOT_PASS" data-es="El juego cargó el mod">The game loaded the mod</option><option value="CONTENT_VERIFIED" data-es="Observé el comportamiento">I saw the behaviour</option><option value="SERVER_BOOT_PASS" data-es="Inicié el servidor manualmente">I ran the server by hand</option></select>
+            <input id="evidence-note" aria-label="What you observed" data-es-aria="Qué observaste" aria-describedby="evidence-context" placeholder="Exactly what you observed (tab, item, mob, behaviour, log line)" data-es-placeholder="Describe qué observaste en el juego o el servidor" required>
+            <button class="secondary" type="submit" data-es="Registrar" disabled>Record</button>
           </form>
+          <p id="evidence-context" role="status" class="muted"></p>
         </div>
         <div class="card"><div class="card-head"><h3>Build &amp; checks</h3></div>
           <div class="actions" id="verify-actions"></div>
@@ -247,10 +326,10 @@
         <div class="card"><div class="card-head"><h3>Approvals</h3></div><div id="approvals-list"></div></div>
       </div>
       <!-- The chat, at hand from every tab: the button opens a small panel that holds the same conversation and message box as the Chat tab. -->
-      <button type="button" id="chat-fab" class="chat-fab hidden" title="Talk to the coordinator without leaving this tab" aria-label="Open the chat"><img src="/blockminion.png" alt="" width="26" height="26"><span>Chat</span></button>
+      <button type="button" id="chat-fab" class="chat-fab hidden" title="Talk to the coordinator without leaving this tab" data-es-title="Habla con el coordinador sin salir de esta pestaña" aria-label="Open the chat" data-es-aria="Abrir el chat"><img src="/blockminion.png" alt="" width="26" height="26"><span>Chat</span></button>
       <div id="chat-bubble" class="chat-bubble hidden" role="status" aria-live="polite"></div>
       <aside id="chat-dock" class="chat-dock hidden" aria-label="Chat">
-        <div class="chat-dock-head"><b>Coordinator</b><span id="chat-dock-status" class="muted"></span><span class="chat-dock-btns"><button type="button" class="mini secondary" id="chat-dock-open" title="Go to the Chat tab (the plan is there)">Open chat</button><button type="button" class="mini secondary" id="chat-dock-close" aria-label="Close the chat panel" title="Close">✕</button></span></div>
+        <div class="chat-dock-head"><b data-es="Coordinador">Coordinator</b><span id="chat-dock-status" class="muted"></span><span class="chat-dock-btns"><button type="button" class="mini secondary" id="chat-dock-open" title="Go to the Chat tab (the plan is there)" data-es-title="Ver el plan en la pestaña de chat" data-es="Abrir chat">Open chat</button><button type="button" class="mini secondary" id="chat-dock-close" aria-label="Close the chat panel" title="Close" data-es-aria="Cerrar el panel de chat" data-es-title="Cerrar">✕</button></span></div>
         <div id="chat-dock-slot" class="chat-dock-slot"></div>
       </aside>
     </section>
@@ -447,16 +526,16 @@
   </form>
 </div></div>
 <div id="modal-delete" class="lightbox hidden"><div class="modal">
-  <div class="modal-head"><h3>Delete project</h3><button type="button" class="secondary mini modal-close">✕</button></div>
-  <p class="muted">Removes <b id="del-name"></b> (<span id="del-id" class="mono"></span>) from the controller: spec, tasks, runs, approvals and evidence. This cannot be undone.</p>
-  <label class="check"><input type="checkbox" id="del-workspace" checked><span>Also delete the workspace folder on disk</span><small id="del-path" class="mono"></small></label>
-  <label>Type <code>DELETE</code> to confirm <input id="del-confirm" placeholder="DELETE" autocomplete="off"></label>
-  <div class="actions"><button type="button" id="del-go" class="danger">Delete</button></div>
+  <div class="modal-head"><h3 data-es="Eliminar proyecto">Delete project</h3><button type="button" class="secondary mini modal-close" aria-label="Close" data-es-aria="Cerrar">✕</button></div>
+  <p class="muted"><span data-es="Se eliminará">Removes</span> <b id="del-name"></b> (<span id="del-id" class="mono"></span>) <span data-es="junto con su plan, tareas, ejecuciones, aprobaciones y evidencias. Esta acción no se puede deshacer.">from the controller: spec, tasks, runs, approvals and evidence. This cannot be undone.</span></p>
+  <label class="check"><input type="checkbox" id="del-workspace" checked><span data-es="Eliminar también la carpeta de trabajo del disco">Also delete the workspace folder on disk</span><small id="del-path" class="mono"></small></label>
+  <label><span data-es="Escribe">Type</span> <code>DELETE</code> <span data-es="para confirmar">to confirm</span> <input id="del-confirm" placeholder="DELETE" autocomplete="off"></label>
+  <div class="actions"><button type="button" id="del-go" class="danger" data-es="Eliminar">Delete</button></div>
 </div></div>
 <div id="modal-backups" class="lightbox hidden"><div class="modal">
-  <div class="modal-head"><h3>Backups of <span id="bk-name"></span></h3><button type="button" class="secondary mini modal-close">✕</button></div>
-  <p class="muted">A backup keeps the project as it is now: its files and its record (spec, cards, tasks, chat, evidence). Make one before a change you are not sure about, and restore it if the change goes wrong. Build caches and the worlds you played in are not part of a backup and are never touched.</p>
-  <div class="form inline"><input id="bk-note" maxlength="200" placeholder="What this backup is (optional)" autocomplete="off"><button type="button" id="bk-make">Make a backup</button></div>
+  <div class="modal-head"><h3><span data-es="Copias de seguridad de">Backups of</span> <span id="bk-name"></span></h3><button type="button" class="secondary mini modal-close" aria-label="Close" data-es-aria="Cerrar">✕</button></div>
+  <p class="muted" data-es="Una copia guarda los archivos del proyecto, el plan, las tarjetas, las tareas, el chat y las evidencias. Crea una antes de un cambio para poder volver atrás. Los mundos de juego y las cachés de compilación quedan fuera de la copia y no se modifican.">A backup keeps the project as it is now: its files and its record (spec, cards, tasks, chat, evidence). Make one before a change you are not sure about, and restore it if the change goes wrong. Build caches and the worlds you played in are not part of a backup and are never touched.</p>
+  <div class="form inline"><input id="bk-note" maxlength="200" placeholder="What this backup is (optional)" data-es-placeholder="Descripción de la copia (opcional)" aria-label="Backup description" data-es-aria="Descripción de la copia" autocomplete="off"><button type="button" id="bk-make" data-es="Crear una copia">Make a backup</button></div>
   <div id="bk-list" class="bk-list"></div>
 </div></div>
 <div id="picker" class="lightbox hidden"><div class="picker-inner">

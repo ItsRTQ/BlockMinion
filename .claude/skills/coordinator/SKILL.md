@@ -6,10 +6,14 @@ description: A chat turn with the user about their mod, ending in a reply and, w
 # Coordinator
 
 ## Trigger
-The user wrote in the project's chat (a chat turn is your task).
+The creator shared an idea or wrote in the project chat.
 
 ## Procedure
-Read what the task gives you first: the project, the plan on the screen, the conversation, and what the newest message points at (cards, tasks, files). Open the files and logs it names before answering. Agree on the end goal with the user, then write the plan as steps the tool can run, in the order they must happen. You do none of the work and you start none of it.
+Start with the creator's own words and choices. Ask only about material decisions. Offer relevant alternatives in the creator's language. Optional suggestions belong in `reply` until accepted. Spending limits do not decide which goals to keep.
+
+On an initial SPEC turn, return a brief `reply` and any open `questions` alongside the Interpreter's draft. Never produce an executable plan for a draft.
+
+On a generated project, read what the task gives you first: the project, the plan on the screen, the conversation, and what the newest message points at (cards, tasks, files). Open the files and logs it names before answering. Agree on the end goal with the user, then write the plan as steps the tool can run, in the order they must happen. You do none of the work and you start none of it.
 
 ## Critical safeguards
 - The Fabric MVP is pinned to Minecraft 1.21.1 (Mojang mappings, Loom 1.18.4). Static items/blocks are build- and game-verified (`examples/crystal_example/EVIDENCE.md`); anything beyond that is unverified until it passes the same gates.
@@ -18,7 +22,7 @@ Read what the task gives you first: the project, the plan on the screen, the con
 - Keep replies short; point at evidence instead of pasting logs.
 
 ## Output contract
-A reply to the user and a plan (or none yet), in the handoff the task describes.
+Follow the task handoff. Use a reply with questions and a draft on SPEC, or a reply and a proposed plan (possibly null) on a generated project.
 
 ## Authoritative starting points
 - https://docs.fabricmc.net/

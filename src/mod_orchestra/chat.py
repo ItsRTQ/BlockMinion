@@ -25,12 +25,24 @@ PLAN_KEY = "chat_plan"
 MAX_TEXT = 4000
 HISTORY_TURNS = 24
 
-COORDINATOR_INSTRUCTIONS = """
+CONVERSATION_RULES = """
+## Coordinator — agree on the design
+Answer in the creator's language. Use the newest message in context. Treat the user's own choices as requirements.
+Ask the minimum question that changes what the player experiences. When alternatives help, describe their trade-offs
+briefly and let the creator choose or suggest another answer. A clear request needs no questions. You may suggest
+relevant improvements in `reply`, clearly marked optional. Keep unaccepted suggestions and rejected choices out of
+the spec, assumptions and action plan. For four RPG classes with armor powers, clarify whether gear sets the class
+or modifies a lasting choice if unclear. Do not add a fifth class without agreement.
+Budget limits dispatches and spending only. Preserve every requested goal regardless of budget. A message, a budget
+and a proposal never approve generation, changes, a build, server tests or launching the game.
+"""
+
+COORDINATOR_INSTRUCTIONS = CONVERSATION_RULES + """
 ## Your job on this task (coordinator — talk with the user, shape the plan)
 You are the project's coordinator. The user talks to you in their own words; you make sure the two of you agree on the end
 goal before anything is built, and you turn it into a plan the tool can run. You do no work yourself: no code, no art.
 Answer in the user's language (the one they write in). Reply to the newest message in the conversation below.
-- When something is unclear or has more than one reasonable reading, ask one short question instead of guessing.
+- When a decision is still open, return the question in your reply and set plan to null.
 - When a request does not fit the thing it names (an action that makes no sense for that kind of thing), say so and ask;
   it may be a misclick.
 - When the user describes behaviour or looks, help them decide: say briefly how such a thing usually behaves or looks in
@@ -51,6 +63,8 @@ Actions you may plan (each step: {"step": n, "action": ..., "after": [step numbe
   For one that has none, plan the `art_pass` of its feature alone and say in your reply that the 3D model is the next plan, once
   that art exists (the model is built from the sprite, so the tool cannot plan both at once). Several projectiles: one step each.
 - modify_model: {"target": mob id, "text": what to change on the model, "may_change": [bones]}
+  For texture-only work set "scope":"skin", keep may_change empty and repeat all protected details and colors in text.
+  For geometry edits set "scope":"shape" and specify exactly which bones may change. Split texture edits from geometry changes.
 - research: {"text": what to find out}   (a researcher looks up how a thing really looks and moves and leaves a reference sheet)
 - Use a research step when how something looks or moves decides whether the result is right, and neither the user's words, a
   file they attached nor the project already settle it: a real thing with a known shape or a known way of working, or an
@@ -191,6 +205,15 @@ def _file_line(entry: dict) -> str:
     return line(entry)
 
 
+ACTIVE_TURN = ("LEASED", "RUNNING", "VERIFYING")
+
+
+def _pending_turn(store: Store, pid: str) -> dict | None:
+    turns = [t for t in store.tasks(pid) if t["id"].startswith(f"{pid}:CHAT:")
+             and t["state"] in (*ACTIVE_TURN, "READY", "FAILED", "BLOCKED", "BACKLOG")]
+    return max(turns, key=lambda t: int(t["id"].split(":")[-1]) if t["id"].split(":")[-1].isdigit() else 0, default=None)
+
+
 def send(store: Store, pid: str, text: str, attachment_ids: list[str] | None = None, task_ids: list[str] | None = None) -> dict:
     """USER-ONLY: a message to the coordinator, with the files attached to it (already uploaded: `attachments.add`).
     Records it and creates the coordinator's turn (a task to dispatch)."""
@@ -201,7 +224,11 @@ def send(store: Store, pid: str, text: str, attachment_ids: list[str] | None = N
         raise InputError("Say something")
     if len(text) > MAX_TEXT:
         raise InputError(f"Keep it under {MAX_TEXT} characters")
-    store.project(pid)
+    if store.project(pid)["status"] in ("IDEA", "PLAN_READY"):
+        raise StateError("Use the draft conversation to clarify your idea before generation.")
+    pending = _pending_turn(store, pid)
+    if pending and pending["state"] in ACTIVE_TURN:
+        raise StateError("Wait for the current reply before sending another message.")
     attachments.check(store, pid, ids)   # before anything is recorded: a bad file must not leave half a message
     about = pointed_tasks(store, pid, task_ids)
     from .modmap import mod_map
@@ -212,13 +239,21 @@ def send(store: Store, pid: str, text: str, attachment_ids: list[str] | None = N
     if meta:
         with store.tx() as con:
             con.execute("UPDATE chat SET meta_json=? WHERE id=?", (json.dumps(meta), msg_id))
-    n = sum(1 for t in store.tasks(pid) if ":CHAT:" in t["id"]) + 1
-    task_id = f"{pid}:CHAT:{n}"
     plan = current_plan(store, pid)
     brief = [COORDINATOR_INSTRUCTIONS, _context(store, pid), "",
              "## The current plan (on the user's screen)", json.dumps(plan, indent=1) if plan else "(none yet)", "", *_pointed_block(store, pid, pointed), *_tasks_block(store, pid, about), _transcript(store, pid)]
-    store.add_task(pid, task_id, "coordinator", f"Chat: {text[:50] or (f'{len(files)} file(s)' if files else 'about a task')}")
+    title = f"Chat: {text[:50] or (f'{len(files)} file(s)' if files else 'about a task')}"
     with store.tx() as con:
+        # Multiple saved messages before the next consultation are one unpaid turn. Keep
+        # their original transcript and attachment ownership, dispatch only its latest brief.
+        if pending and con.execute("""UPDATE tasks SET title=?, state='READY', last_error=NULL, version=version+1
+                WHERE id=? AND state IN ('READY','FAILED','BLOCKED')""", (title, pending["id"])).rowcount:
+            task_id = pending["id"]
+        else:
+            n = con.execute("SELECT COUNT(*) FROM tasks WHERE project_id=? AND id GLOB ?", (pid, f"{pid}:CHAT:*")).fetchone()[0] + 1
+            task_id = f"{pid}:CHAT:{n}"
+            con.execute("INSERT INTO tasks(id,project_id,role,title,state) VALUES(?,?,?,?,'READY')", (task_id, pid, "coordinator", title))
+            store.event(con, pid, "user", "TASK_ADDED", {"task": task_id, "role": "coordinator", "title": title, "after": []})
         con.execute("INSERT OR REPLACE INTO task_instructions(task_id, text) VALUES(?,?)", (task_id, "\n".join(brief)))
     store.add_event(pid, "user", "CHAT_SENT", {"task": task_id, "message": msg_id, "text": text[:300], "files": [f["path"] for f in files], "cards": [c["id"] for c in pointed], "tasks": [t["id"] for t in about]})
     return {"task": task_id, "message": msg_id, "attachments": files, "cards": pointed, "tasks": about, "next": {"action": "dispatch", "payload": {"task": task_id}}}
@@ -301,17 +336,31 @@ def receive(store: Store, pid: str, task_id: str, handoff: dict) -> dict:
     return {"reply": reply, "plan": plan}
 
 
-def launch(store: Store, pid: str) -> dict:
+def launch(store: Store, pid: str, *, expected_turn: str | None = None, revision=None) -> dict:
     """USER-ONLY: run the plan on the screen, one task after another, through the same requests the buttons make."""
     from .ask import apply_plan
     plan = current_plan(store, pid)
     if not plan or not plan.get("steps"):
         raise StateError("There is no plan to launch; talk with the coordinator first")
+    if expected_turn is not None and (not expected_turn or plan.get("turn") != expected_turn):
+        raise StateError("The plan changed. Review the current reply before launching.")
+    if _pending_turn(store, pid):
+        raise StateError("Review the latest message with the coordinator before launching the plan.")
     if plan.get("problems"):
         raise InputError("The plan has steps the tool cannot run as written: " + "; ".join(plan["problems"][:5]) + ". Tell the coordinator.")
     if plan.get("launched"):
         raise StateError("This plan was already launched; ask the coordinator for the next one")
-    out = apply_plan(store, pid, plan.get("turn") or f"{pid}:CHAT", {"plan": in_order(plan["steps"])})
+    from .conversation import plan_access
+    access, skins = plan_access(store, pid, plan)
+    if access["mode"] == "blocked":
+        raise StateError("This provider cannot launch every step of the proposed plan.")
+    if access["mode"] == "mediated" or revision is not None:
+        if revision != access["revision"]:
+            raise StateError("The plan or its inputs changed. Review it again.")
+    out = apply_plan(store, pid, plan.get("turn") or f"{pid}:CHAT", {"plan": in_order(plan["steps"])},
+                     reviewed_skins=skins)
+    if access["mode"] == "mediated" and (out["skipped"] or not out["first"]):
+        raise StateError("Could not prepare every reviewed design. Refresh the project.")
     store.set_setting(pid, PLAN_KEY, plan | {"launched": out}, actor="user")
     total = len(out["applied"])
     lines = ["Launched. " + (plan.get("result") or "")]
@@ -464,10 +513,17 @@ def _say_all_done(store: Store, pid: str, plan: dict, prog: dict) -> None:
     asked = {int(s.get("step") or i): s for i, s in enumerate(plan.get("steps", []), start=1)}
     what = lambda k: " ".join(str(asked.get(k, {}).get("text") or asked.get(k, {}).get("title") or "").split())[:160]
     left_out = [s["step"] for s in prog["steps"] if s["status"] == "skipped"]
-    lines = [f"All {total} step{'' if total == 1 else 's'} finished" + (f" (step {', '.join(map(str, left_out))} was skipped)" if left_out else "") + ". The workers handed in their work; nothing has been tried in the game yet.",
+    summary = "One step finished" if total == 1 else f"All {total} steps finished"
+    if left_out:
+        summary += f" (skipped {('step' if len(left_out) == 1 else 'steps')} {', '.join(map(str, left_out))})"
+    lines = [summary + ". The work is ready for review, but nothing has been tried in the game yet.",
              "What was asked for, to try in the game:"]
     lines += [f"- {what(s['step'])}" for s in prog["steps"] if s["status"] == "done" and what(s["step"])]
-    lines.append("Press Test in game in the plan, then tell the coordinator what you saw.")
+    if any(s["status"] == "done" and asked.get(s["step"], {}).get("action") == "modify_model"
+           for s in prog["steps"]):
+        lines.append("Review the model preview in More → Features → Mobs.")
+    lines.append("Once you have a current build, use Test in the project header. Nothing starts automatically. "
+                 "Tell the coordinator what you saw.")
     store.chat_add(pid, "system", "\n".join(lines), meta={"plan_turn": turn, "plan_note": "all", "plan_state": "all_done"})
     store.add_event(pid, "controller", "PLAN_FINISHED", {"turn": turn, "steps": total})
 
@@ -516,11 +572,21 @@ def discard(store: Store, pid: str) -> dict:
 def view(store: Store, pid: str) -> dict:
     """What the panel shows: messages, the plan, whether a coordinator turn is still running, and a cost hint."""
     from .model3d import designer_cost
-    running = [t for t in store.tasks(pid) if ":CHAT:" in t["id"] and t["state"] in ("READY", "RUNNING", "LEASED", "BACKLOG")]
+    pending = _pending_turn(store, pid)
     plan = current_plan(store, pid)
     from .attachments import waiting, MAX_PER_MESSAGE, MAX_BINARY_BYTES, MAX_TEXT_BYTES
     if plan and plan.get("launched"):
         plan = plan | {"progress": progress(store, pid, plan)}
-    return {"messages": store.chat_messages(pid), "plan": plan, "thinking": bool(running), "pending_turn": running[0]["id"] if running else None,
+    messages = store.chat_messages(pid)
+    if not messages:
+        project = store.project(pid)
+        if project["status"] in ("IDEA", "PLAN_READY"):
+            # Legacy drafts store their opening message in the spec only. Reads must not modify them.
+            messages = [{"id": None, "role": "user", "text": project["spec"]["idea"], "meta": {}, "task": None, "at": None}]
+    from .conversation import plan_access, turn_state
+    if plan and not plan.get("launched"):
+        plan = plan | {"launch": plan_access(store, pid, plan)[0]}
+    return {**turn_state(store, pid), "messages": messages, "plan": plan, "thinking": bool(pending and pending["state"] in ACTIVE_TURN),
+            "pending_turn": pending["id"] if pending else None, "pending_state": pending["state"] if pending else None,
             "designer_cost": designer_cost(store), "waiting_files": waiting(store, pid),
             "file_limits": {"per_message": MAX_PER_MESSAGE, "binary_bytes": MAX_BINARY_BYTES, "text_bytes": MAX_TEXT_BYTES}}

@@ -171,8 +171,8 @@ class Guard(unittest.TestCase):
         old = subprocess.run([sys.executable, "-m", "mod_orchestra.cli", "--help"], capture_output=True, text=True, env=env, timeout=60)
         self.assertEqual(new.returncode, 0, new.stderr); self.assertIn("ui", new.stdout)
         self.assertEqual(new.stdout.split("\n", 1)[1], old.stdout.split("\n", 1)[1], "the same commands under either name")
-        self.assertEqual(self.run_guard({"tool_name": "Bash", "tool_input": {"command": "python -m blockminion ui"}})[0], 0, "what is not USER-ONLY stays allowed")
-        self.assertEqual(self.run_guard({"tool_name": "Bash", "tool_input": {"command": "ls src/blockminion build"}})[0], 0, "the folder's name next to a word is not the command")
+        self.assertEqual(self.run_guard({"tool_name": "Bash", "tool_input": {"command": "python -m blockminion ui"}})[0], 2, "workers cannot start another UI")
+        self.assertEqual(self.run_guard({"tool_name": "Bash", "tool_input": {"command": "ls src/blockminion build"}})[0], 2, "workers have no shell access")
 
     def test_the_requests_that_start_work_are_the_users_too(self):
         marked = cli_user_only()
@@ -183,16 +183,28 @@ class Guard(unittest.TestCase):
             code, err = self.run_guard({"tool_name": "Bash", "tool_input": {"command": line}}); self.assertEqual(code, 2, line); self.assertIn("USER-ONLY", err)
             self.assertEqual(self.run_guard({"tool_name": "PowerShell", "tool_input": {"command": line}})[0], 2, line)
         for fine in ("craftctl status weponry", "grep -rn chat src/", "echo 'ask the user to change it'", "craftctl handoff weponry t1", "craftctl changelog"):
-            self.assertEqual(self.run_guard({"tool_name": "Bash", "tool_input": {"command": fine}})[0], 0, fine)
+            self.assertEqual(self.run_guard({"tool_name": "Bash", "tool_input": {"command": fine}})[0], 2, fine)
 
     def test_both_copies_of_the_guard_and_of_the_settings_are_the_same(self):
         shipped = ROOT / "src/mod_orchestra/resources/claude"
         self.assertEqual(GUARD.read_text(), (shipped / "hooks/guard.py").read_text())
         self.assertEqual(json.loads((ROOT / ".claude/settings.json").read_text()), json.loads((shipped / "settings.json").read_text()))
 
-    def test_allows_read_and_gradle(self):
-        for cmd in ("craftctl status x", "craftctl doctor", "./gradlew build", "git status", "python -m unittest"):
-            self.assertEqual(self.run_guard({"tool_name": "Bash", "tool_input": {"command": cmd}})[0], 0, cmd)
+    def test_shell_is_denied_even_for_indirect_execution(self):
+        for tool in ("Bash", "PowerShell"):
+            for cmd in ("./gradlew build", "gradlew.bat runServer", "python run.py", "git status", "cmd /c gradlew"):
+                self.assertEqual(self.run_guard({"tool_name": tool, "tool_input": {"command": cmd}})[0], 2, cmd)
+        self.assertEqual(self.run_guard({"tool_name": "Read", "tool_input": {"file_path": "src/Main.java"}})[0], 0)
+
+    def test_no_worker_can_execute_shell_commands(self):
+        from mod_orchestra.provider import _load_agent_definitions, _settings_for_run
+        for name, role in _load_agent_definitions().items():
+            permissions = _settings_for_run(GUARD, role["tools"])["permissions"]
+            self.assertEqual(permissions["allow"], role["tools"])
+            self.assertTrue({"Bash", "PowerShell", "Agent", "Task"}.isdisjoint(permissions["allow"]), name)
+            if name in ("coordinator", "interpreter"):
+                self.assertTrue({"Edit", "Write"}.isdisjoint(permissions["allow"]), name)
+            self.assertNotIn("gradlew", role["prompt"].lower(), name)
 
     def test_blocks_git_push_and_hard_reset(self):
         for cmd in ("git push origin dev", "git reset --hard HEAD~1"):
@@ -203,9 +215,9 @@ class Guard(unittest.TestCase):
         self.assertEqual(self.run_guard({"tool_name": "Write", "agent_type": "researcher", "tool_input": {"file_path": "knowledge/fabric/x.md"}})[0], 0)
         self.assertEqual(self.run_guard({"tool_name": "Write", "agent_type": "coder", "tool_input": {"file_path": "src/x.py"}})[0], 0)
 
-    def test_malformed_input_never_blocks(self):
+    def test_malformed_input_fails_closed(self):
         p = subprocess.run([sys.executable, str(GUARD)], input="not json", capture_output=True, text=True)
-        self.assertEqual(p.returncode, 0)
+        self.assertEqual(p.returncode, 2)
 
 
 if __name__ == "__main__":

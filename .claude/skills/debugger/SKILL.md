@@ -9,7 +9,7 @@ description: Build/game exception, crash, warning or runtime failure.
 Build/game exception, crash, warning or runtime failure.
 
 ## Procedure
-Gather bounded live log tail, stacktrace, Gradle output, versions and diff; classify; hypothesize; change minimally; retest; escalate persistent failures.
+Review bounded log excerpts, versions and diff. Apply one minimal fix. Request a fresh user-reviewed build to verify it.
 
 ## Critical safeguards
 - The Fabric MVP is pinned to Minecraft 1.21.1 (Mojang mappings, Loom 1.18.4). Static items/blocks are build- and game-verified (`examples/crystal_example/EVIDENCE.md`); anything beyond that is unverified until it passes the same gates.

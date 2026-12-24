@@ -18,6 +18,7 @@ from __future__ import annotations
 import copy
 import json
 import math
+import os
 import subprocess
 import uuid
 from pathlib import Path
@@ -142,8 +143,15 @@ def compose(rig: dict, item: dict, display: dict, *, context: str = "thirdperson
 
 def render(bbmodel_path: Path, out_png: Path, views: list[str] = ("front", "right", "iso"), size: int = 200) -> dict:
     """PNG contact sheet of a .bbmodel with the vendored renderer."""
+    from .design_bridge import _node
+    node = _node()
+    if not node:
+        raise InputError("Node.js is needed to render the preview")
+    env = {k: os.environ[k] for k in ("SystemRoot", "SystemDrive", "TEMP", "TMP") if k in os.environ}
     try:
-        r = subprocess.run(["node", str(RENDER_SCRIPT), str(bbmodel_path), str(out_png), ",".join(views), str(size)], capture_output=True, text=True, timeout=90)
+        r = subprocess.run([node, str(RENDER_SCRIPT), str(bbmodel_path.absolute()), str(out_png.absolute()),
+                            ",".join(views), str(size)], cwd=RENDER_SCRIPT.parent, env=env,
+                           capture_output=True, text=True, timeout=90)
     except FileNotFoundError:
         raise InputError("Node.js is needed to render the preview") from None
     if r.returncode != 0:
