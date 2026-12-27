@@ -2,6 +2,33 @@
 
 ## Unreleased
 
+- **Test from chat.** Choose Test after an edit to review the required build and then confirm opening the game. Build and Rebuild remain available separately.
+- **Features and Mobs.** Items includes tracked additions such as shields and blocks. Appearance shows the current mob, Animations lists installed clips, and Design history holds older previews. Softer chat and plan backgrounds reveal the constellation.
+- **Plan review.** Instructions to preserve an existing energy cost are less likely to trigger a warning about a new cost.
+
+- **Review a plan while you type.** On desktop the project chat stays centered until a plan arrives. The plan then opens beside the conversation in a distinct purple panel. Revisions put the proposed changes first.
+
+- **Quieter workspace.** Removed the background grid behind projects. The feature map keeps its existing layout and controls.
+
+- **See what changes in play.** Chat plans can group several development steps under one short explanation. A double jump can be a single sentence. For larger changes, expand **Details** for gameplay specifics or inspect the full steps before choosing a revision or launching.
+
+- **Decide how a feature plays before planning it.** When an ability could use a cooldown, energy or both, the Coordinator can ask with two ships and an editable answer. Drafts and existing mods share this behavior. A focused request such as changing a particle color can go straight to the plan.
+- **Compare a revision without losing your plan.** While you clarify an unlaunched plan, the original stays available. Expand either version to see its steps, then choose **Keep current plan** or **Use revised plan**. Launch stays separate.
+
+- **Retry a stopped Antigravity coding step.** BlockMinion accepts a single JSON response with common Markdown formatting. If parsing fails, the diagnostic identifies the affected document and gives a line and column when available, without copying private code into the error.
+
+- **Resume a stopped coding step.** BlockMinion accepts longer, formatted explanations for special Minecraft changes. Use **Retry and continue** on the saved plan to request a fresh explanation without rerunning completed steps.
+
+- **See what your provider can run.** Chat explains a blocked Launch or Resume before a coding call. Antigravity can propose adding items, blocks and enchantments to supported Minecraft tags. BlockMinion checks and merges those entries locally, preserving existing values. For example, a shield can join the durability enchantment tag.
+- **Review special changes only when needed.** When a step requires changing Minecraft at startup, review the gameplay reason and allow that change for one attempt or pause. BlockMinion handles the technical scope. Test compatibility in isolation.
+
+- **Launch an Antigravity coding plan in one click.** Review what Google receives and the maximum number of CLI runs directly on the plan. Ordinary coding steps continue automatically after validated edits, up to 12 per approval. Stop after the current step or resume later. Retries, builds and game launches require separate decisions. Claude Code keeps its existing workflow.
+
+- **Choose creative scope.** Minimal asks only for essentials. Medium allows one optional improvement per proposal. Custom explores alternatives one decision at a time. When a choice matters, pick Scout, Orbiter, both when compatible, or write another idea. Edit the answer before sending it. Picking an option costs nothing.
+- **Point to one piece.** Type `@` in chat to select an individual tool, armor piece or block variant. The map still shows the set together. The coordinator can trace shared settings, relationships and reported mechanics before planning a change.
+- **Run a reviewed plan.** Chat keeps up to 32 steps and asks for a split above that limit. With a provider that can implement the plan directly, Launch reviews the spending threshold before proceeding through dependent tasks. Resume plan asks again. Mediated designs keep their individual reviews. Builds and game sessions still need separate approval.
+- **Try an update safely.** Choose **New update** on a project with a current build. The draft has its own working files and build state. Reopening continues your draft. **Discard draft** asks before removing its changes and returning to the saved version.
+
 - **Recover missing game files and Fabric launch libraries.** If an offline launch fails because game assets or required Fabric libraries are missing, **Prepare game files** offers a new one-use download review. It also recognizes this failure on reopening a project. Preparation keeps the current build and leaves the game closed. **Test** asks separately before opening Minecraft.
 
 - **Rebuild after editing a previously built project.** An ordinary `.gradle` cache directory no longer counts as a new Gradle script. The project header shows the planning mascot before a build. If a real discrepancy blocks execution, **Review changes** explains the issue and lets you check again without granting permission.

@@ -88,7 +88,13 @@ def finished_entry(store: Store, pid: str, entry: dict) -> dict:
     result = entry.get("result") if isinstance(entry.get("result"), dict) else {}
     task_state = result.get("task_state")
     expected = {"run-client": "CLIENT_CLOSED", "prepare-assets": "ASSETS_READY"}.get(entry["job"])
-    failed = (bool(entry.get("error")) or task_state == "FAILED" or (run is not None and run.get("state") == "FAILED")
+    # A declined tool scope leaves a retryable task, not a failed CLI job.
+    paused = entry["job"] == "orchestrate" and result.get("plan_paused") is True
+    if paused:
+        step["target"] = {"tab": "chat"}
+    permission = paused and run is not None and result.get("hook_request_run") == run["id"]
+    failed = (bool(entry.get("error")) or task_state == "FAILED"
+              or (run is not None and run.get("state") == "FAILED" and not permission)
               or (expected is not None and result.get("status") != expected)
               or (entry["job"] == "build" and result.get("status") == "BUILD_FAILED"))
     reason = result.get("reason")

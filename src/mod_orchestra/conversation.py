@@ -5,8 +5,8 @@ from contextlib import contextmanager
 from pathlib import Path
 import re
 
-from . import chat
-from .provider import TEXT_ONLY_PROVIDERS, planning_blocked, require_provider_task
+from . import chat, creative
+from .provider import CODE_ACTIONS, DESIGN_ACTIONS, capabilities_for, planning_blocked, require_provider_task
 from .state import Store, StateError
 from .validation import InputError
 
@@ -42,10 +42,24 @@ def turn_state(store, pid):
         if message["meta"].get("attachments"):
             files = True
             break
-    revision = Store.digest("consult", {"pid": pid, "status": store.project(pid)["status"],
+    scope = creative.scope(store, pid)
+    revision = Store.digest("consult", {"pid": pid, "status": store.project(pid)["status"], "scope": scope,
                                          "pending": pending, "last": messages[-1]["id"] if messages else None})
-    return {"pending_revision": revision, "pending_attachments": files,
+    return {"pending_revision": revision, "pending_attachments": files, "creative_scope": scope,
             "last_request_id": store.get_setting(pid, "last_chat_request")}
+
+
+def change_scope(store, pid, payload):
+    """Change only the next conversation's creative latitude, never launch a worker."""
+    if set(payload) != {"creative_scope", "revision"}:
+        raise InputError("Choose one creative scope.")
+    level = creative.validate_scope(payload["creative_scope"])
+    if payload["revision"] != turn_state(store, pid)["pending_revision"]:
+        raise StateError("The conversation changed. Review the latest message before changing scope.")
+    if (_pending(store, pid) or {}).get("state") in chat.ACTIVE_TURN:
+        raise StateError("Wait for the current reply before changing scope.")
+    store.set_setting(pid, creative.KEY, level, actor="user")
+    return turn_state(store, pid)
 
 
 def prepare_send(store, pid, payload, provider):
@@ -68,7 +82,7 @@ def prepare_send(store, pid, payload, provider):
     if payload.get("revision") != state["pending_revision"]:
         raise StateError("The conversation changed. Review the latest message before sending.")
     draft = is_draft(store, pid)
-    restricted = provider.name in TEXT_ONLY_PROVIDERS
+    restricted = not capabilities_for(provider.name).attachments
     text, files, tasks = (payload.get("text", ""), payload.get("attachments", []), payload.get("tasks", []))
     if not isinstance(text, str) or not all(isinstance(ids, list) and all(isinstance(i, str) for i in ids)
                                             for ids in (files, tasks)):
@@ -109,20 +123,53 @@ def _skin(step, plan):
                           r"\brecolou?r\b|\b(?:solo|únicamente) (?:la )?(?:piel|textura)\b", text, re.I))
 
 
-def plan_access(store, pid, plan):
+def coding_access(project, plan, provider):
+    """Return a source revision or a non-sensitive reason before creating or resuming tasks."""
+    from . import code_bridge
+    from .spec import read_spec
+
+    def blocked(reason):
+        return {"mode": "blocked", "reason": reason}
+
+    cap = capabilities_for(provider.name)
+    steps = plan.get("steps") or []
+    actions = {step.get("action") for step in steps}
+    if (cap.coding != "reviewed" or not steps or plan.get("problems") or not actions.issubset(cap.actions)
+            or any(s.get("attachments") or s.get("references") for s in steps)):
+        return blocked("unsupported")
+    if not actions.issubset(CODE_ACTIONS):
+        return blocked("mixed" if actions.intersection(CODE_ACTIONS) else "unsupported")
+    if project["spec_state"] != "APPROVED" or provider.name in planning_blocked():
+        return blocked("blocked")
+    if not getattr(provider, "available", lambda: False)():
+        return blocked("unavailable")
+    try:
+        source = code_bridge.revision(Path(project["root"]), read_spec(project["spec"]))
+    except (InputError, StateError, OSError, ValueError) as exc:
+        reason = getattr(exc, "reason", None)
+        return blocked(reason if reason in ("source_limit", "source_changed", "source_sensitive") else "source_unsafe")
+    digest = Store.digest("chat-code", {"pid": project["id"], "plan": plan, "provider": provider.name,
+                                        "model": provider.model_for("coder"), "source": source, "spec": project["spec"]})
+    return {"mode": "coding", "reason": "", "revision": digest, "source_revision": source}
+
+
+def plan_access(store, pid, plan, provider=None):
     """Preflight the entire ordered plan. No model staging, task creation or agent calls here."""
     from . import animate, blocks3d, escalate, model3d, modeledit
     from .design_assets import skin_revision
     from .dispatch import provider_for
     from .spec import read_spec
 
-    provider = provider_for(store)
-    mediated = provider.name in TEXT_ONLY_PROVIDERS
+    provider = provider or provider_for(store)
+    cap = capabilities_for(provider.name)
+    mediated = cap.design == "reviewed"
     project = store.project(pid)
     sources, skins, seen = {}, {}, set()
+    revision = chat._revision(store, pid, plan)
 
     def result(reason=""):
-        digest = Store.digest("chat-plan", {"pid": pid, "plan": plan, "provider": provider.name,
+        domain = "chat-plan-blocked" if reason else "chat-plan"
+        digest = Store.digest(domain, {"pid": pid, "revision": revision, "provider": provider.name,
                                             "model": provider.model_for("designer") if mediated else None,
                                             "spec": project["spec"], "sources": sources})
         return {"mode": "blocked" if reason else "mediated" if mediated else "direct",
@@ -130,11 +177,19 @@ def plan_access(store, pid, plan):
 
     if plan.get("problems") or not plan.get("turn") or plan.get("launched") or not plan.get("steps"):
         return result("unsupported")
-    if chat._pending_turn(store, pid):
+    if chat._pending_turn(store, pid) or store.get_setting(pid, chat.REVIEW_KEY):
         return result("pending")
-    if not mediated:
+    if cap.execution == "none" or any(s.get("action") not in cap.actions for s in plan["steps"]):
+        return result("unsupported")
+    if cap.execution == "direct":
         return result()
-    if provider.name in planning_blocked() or project["spec_state"] != "APPROVED":
+    if any(s["action"] in CODE_ACTIONS for s in plan["steps"]):
+        access = coding_access(project, plan, provider)
+        if access.get("revision"):
+            access["revision"] = Store.digest("launch-code", [revision, access["revision"]])
+        return result(access["reason"]) if access["mode"] == "blocked" else (access, skins)
+    if (not mediated or any(s["action"] not in DESIGN_ACTIONS for s in plan["steps"])
+            or provider.name in planning_blocked() or project["spec_state"] != "APPROVED"):
         return result("blocked")
     tasks = {t["id"]: t for t in store.tasks(pid)}
     spec = read_spec(project["spec"])

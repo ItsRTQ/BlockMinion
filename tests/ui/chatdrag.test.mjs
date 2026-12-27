@@ -18,6 +18,28 @@ test.before(async () => {
 });
 test.after(async () => { if (page) await page.close(); if (server) server.stop(); });
 
+test('mob gallery separates current render, installed clips and historical stills', () => {
+  const card = page.doc.createElement('div');
+  const mob = {mob:'runner', previews:['rest','render','walk','blockout'].map(s => 'models/runner_'+s+'.png'),
+    texture:'models/runner.png',installed_texture:'assets/runner.png',
+    installed_clips:['animation.runner.idle','animation.runner.walk','special_<img>'],
+    versions:[{run:'old',previews:['old.png']}]};
+  page.w.mobAppearance('infect',mob,card);
+  const paths = [...card.querySelectorAll('.mob-appearance img')].map(img => new URL(img.src).searchParams.get('path'));
+  assert.deepEqual(paths,['models/runner_render.png','assets/runner.png']);
+  const clips = [...card.querySelectorAll('.mob-clips .drop-chip')];
+  assert.deepEqual(clips.map(tag=>tag.title),mob.installed_clips);
+  assert.deepEqual(clips.map(tag=>tag.textContent),['Idle','Walk','Special_<img>']);
+  assert.equal(card.querySelector('.mob-clips img'),null);
+  const history = card.querySelector('.design-history');
+  assert.equal(history.open,false);
+  assert.equal(history.querySelectorAll('img').length,4);
+  card.replaceChildren();
+  page.w.mobAppearance('infect',{mob:'runner',previews:['models/runner_walk.png']},card);
+  assert.equal(card.querySelector('.mob-appearance img'),null);
+  assert.match(card.querySelector('.mob-clips').textContent,/Unavailable/);
+});
+
 test('a mob in Features can be dragged onto the chat button: it is pointed at, the panel opens, nothing is sent', async () => {
   tab('features'); await page.idle(); const handle = page.$('#gallery .mob-head h4.to-chat'); assert.ok(handle, 'the mob\'s name is a handle'); assert.equal(handle.draggable, true); assert.match(handle.title, /Drag onto the chat/);
   const dt = transfer(); fire(handle, 'dragstart', dt); assert.ok(page.w.document.body.classList.contains('dragging-to-chat'), 'the button shows it takes the drop');

@@ -242,6 +242,8 @@ def delete_project(store: Store, pid: str, *, remove_workspace: bool) -> dict:
     project = store.project(pid)
     if store.get_setting(pid, "execution_lock"):
         raise StateError("Finish or reconcile the current execution before deleting the project.")
+    if store.get_setting(pid, "update_draft"):
+        raise StateError("Discard the update draft before deleting this project.")
     root = Path(project["root"]).resolve()
     existed = root.is_dir()
     removed = False

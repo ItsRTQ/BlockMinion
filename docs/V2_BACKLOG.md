@@ -2,14 +2,33 @@
 
 ## Conversational start follow-ups
 
-- The creator confirmed successful asset preparation on a previously built mod. Offline startup then stopped before loading the mod because two Fabric launch libraries were missing. Retest the expanded preparation, separate offline launch and first render. Confirm the edited skin, mechanical details and animations in Minecraft. Local simulations cannot verify live repository access, gameplay or appearance.
+- Evaluate a dedicated development client path that can compile changed inputs under explicit approval. Today Test uses the reviewed build and a separate client decision. Keep live animation playback and management of archived mob previews for later.
+
+- Consider adjustable chat and plan widths if desktop playtests show the default split needs more room for long proposals. User-defined pane layouts remain deferred.
+
+- Keep the desktop background passive. Live effects, customization controls and additional project queries for decoration are outside the MVP.
+
+- Evaluate whether creators understand a proposal without opening its development steps. Track missing trade-offs and misleading summaries across languages and providers. Retain access to the original steps for older plans without requiring another paid call.
+
+- Extend the English and Spanish clarification checks as real playtests reveal missed decisions or unnecessary questions. Keep the current Minecraft 1.21.1 planning references versioned. Additional loader profiles and broader reference coverage need their own verification.
+
+- Keep coding response recovery local and deterministic. Cross-provider response formats and automatic repair calls remain out of scope. An invalid response must not silently authorize another paid request.
+
+- Keep bounded coding approval scoped to Antigravity. Mixed coding and design automation, additional providers and cost forecasts need separate evidence. Validate proposed Minecraft changes against a real client, dedicated server and representative mod combinations before claiming compatibility.
+
+- Use the provider registry when evaluating Codex or other adapters. Verify per-role actions and approval behavior before enabling an adapter. Reviewed coding can now request supported vanilla tag additions and optional Fabric hooks for a single step. Retest the hook behavior and mod compatibility in an isolated client and server. Direct repair and research through Antigravity, additional tag families and arbitrary changes to other namespaces remain outside that route.
+
+- The current update flow keeps a single working draft alongside a saved build. A branch browser, multiple simultaneous drafts, comparisons across arbitrary versions and importing unrelated JARs remain outside the first release. The MVP still needs world migration and recovery evidence before claiming compatibility.
+- Keep creative scope independent of provider spending. Evaluate richer choice artwork and provider selection by stage after testing the existing two-ship interaction. Cross-provider automatic implementation needs its own approval design. Keep unsupported stages explicit.
+
+- The creator confirmed that Ovis-Moon opened and closed in Minecraft after preparation and that the Cyborg Alien recolor affected only the requested areas. Keep the separate download and launch reviews when extending this flow to other environments.
 
 - Retest the compact Settings return path, one-step Send, pending attachments and a skin recolor from an existing project with real accounts. Semantic selection of exposed skin, shading and shared UVs needs visual review. Unsupported mixed plans and stages requiring code still need an explicitly chosen capable provider.
 
 - Advanced options displays the active Minecraft and loader versions. Selecting a different profile remains deferred.
 
 - Retest the shared chat view on existing projects. Version history with independently editable copies remains future work. Package downloads the current JAR. Installation guides, dependency bundles and a clean installation rehearsal remain open.
-- Continue the [role review](CONVERSATION_ROLES.md) with scope choices, editable summaries and sample checkpoints. Keep each [execution approval](EXECUTION_APPROVALS.md) separate from the agent budget. Gemini and Antigravity support restricted planning and manual controller-mediated 3D design. General coding, coupled player animation and direct file attachments remain outside these adapters. Verify live design quality, provider flag support and authentication separately.
+- Continue the [role review](CONVERSATION_ROLES.md) with scope choices, editable summaries and sample checkpoints. Keep each [execution approval](EXECUTION_APPROVALS.md) separate from the agent budget. Gemini and Antigravity support restricted planning and manual controller-mediated 3D design. Antigravity also supports reviewed coding steps in feature and change plans. Retest the nine-step Ovis-Moon plan with a real account. Mixed coding and design runs, coupled player animation and direct file attachments remain deferred for these adapters.
 - Exercise the [update contract](UPDATE_COMPATIBILITY.md) with real isolated saves and multiplayer rollback. The compatibility check now requires a trusted rehearsal for the selected pair. It cannot produce that evidence itself.
 
 ## Other deferred work

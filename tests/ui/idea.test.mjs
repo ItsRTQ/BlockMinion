@@ -141,16 +141,23 @@ test('failed saves keep typed text and late responses cannot replace another con
   page.click(page.$('#chat-save'));
   await page.waitFor(() => page.toasts().includes('Connection failed'));
   assert.equal(page.$('#chat-text').value, 'With night vision');
-  let finish;
-  page.overrides['/api/project/' + pid + '/chat'] = () => new Promise(resolve => { finish = resolve; });
-  const late = page.eval(`chatRefresh("${pid}")`);
-  await page.waitFor(() => finish);
-  await page.eval('openProject("quiet")');
-  assert.equal(page.$('#chat-text').value, '');
-  finish({messages: [{role: 'user', text: 'stale'}]});
+  // A polling refresh can overlap the manual one. Release every waiter together.
+  let finish, requested = false;
+  const delayed = new Promise(resolve => { finish = resolve; });
+  const chat = '/api/project/' + pid + '/chat';
+  page.overrides[chat] = () => { requested = true; return delayed; };
+  let late;
+  try {
+    late = page.eval(`chatRefresh("${pid}")`);
+    await page.waitFor(() => requested, 'the delayed chat request');
+    await page.eval('openProject("quiet")');
+    assert.equal(page.$('#chat-text').value, '');
+  } finally {
+    delete page.overrides[chat];
+    finish({messages: [{role: 'user', text: 'stale'}]});
+  }
   await late;
   assert.ok(!messages(page).includes('stale'));
-  delete page.overrides['/api/project/' + pid + '/chat'];
   await page.eval(`openProject("${pid}")`);
   assert.equal(page.$('#chat-text').value, 'With night vision');
   assert.deepEqual(page.popups, []);

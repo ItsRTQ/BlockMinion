@@ -1,0 +1,93 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {startServer, loadPage} from './harness.mjs';
+
+test('new update and discard both require confirmation and follow the active workspace', async t => {
+  const server = await startServer();
+  const page = await loadPage(server);
+  t.after(async () => { await page.close(); server.stop(); });
+  const path = '/api/project/quiet';
+  const seed = await page.eval('api("/api/project/quiet")');
+  const gate = {enabled:true, reason:'NONE'};
+  const stable = {...seed, version:'1.0.0', status:'BUILD_PASSED_GAME_UNTESTED', update:{next_version:'1.0.1'},
+    release:{version:'1.0.0', revision:'stable', artifact_sha256:'a'.repeat(64), package:gate, test:gate}};
+  const draft = {...seed, version:'1.0.1', update:{key:'random-workspace', base_version:'1.0.0', version:'1.0.1', revision:'first'}};
+  const show = async project => {
+    page.overrides[path] = project;
+    await page.eval('openProject("quiet", true)');
+  };
+  const action = () => page.$('#update-draft');
+  async function ask() {
+    page.click(action());
+    await page.waitFor(() => !page.hidden('#dlg'), 'update dialog');
+  }
+  const posts = () => page.calls.filter(c => c.method === 'POST');
+  await show(seed);
+  assert.ok(page.hidden('#update-draft'));
+  await show(stable);
+  assert.equal(action().textContent, 'New update');
+  assert.ok(!action().disabled);
+  await ask();
+  assert.match(page.$('#dlg-body').textContent, /test worlds/);
+  page.click(page.$('#dlg-actions .secondary'));
+  await page.idle();
+  assert.equal(posts().length, 0);
+  page.$('#chat-text').value = 'Keep typing while starting the update';
+  page.eval('chatState.busy = 1');
+  page.overrides[path + '/start-update'] = () => { page.overrides[path] = draft; return {}; };
+  await ask();
+  page.click(page.$('#dlg-actions .primary'));
+  await page.idle();
+  assert.deepEqual(posts()[0].body, {version:'1.0.0', revision:'stable', confirmed:true});
+  assert.match(page.$('#update-status').textContent, /v1.0.0 saved/);
+  assert.equal(page.$('#chat-text').value, 'Keep typing while starting the update');
+  assert.equal(page.eval('chatState.busy'), 0);
+  assert.equal(action().textContent, 'Discard draft');
+  await show({...draft, dispatching:true});
+  assert.ok(action().disabled);
+  await show(draft);
+  page.eval('setLanguage("es")');
+  assert.equal(action().textContent, 'Descartar borrador');
+  page.$('#chat-text').value = 'draft-only changes';
+  await ask();
+  assert.match(page.$('#dlg-body').textContent, /mundos de prueba/);
+  page.click(page.$('#dlg-actions .secondary'));
+  await page.idle();
+  assert.equal(posts().length, 1);
+  let headers;
+  page.overrides[path + '/discard-update'] = init => { headers = init.headers; page.overrides[path] = stable; return {needs_rebuild:true}; };
+  await ask();
+  page.click(page.$('#dlg-actions .danger'));
+  await page.idle();
+  assert.equal(headers['X-BlockMinion-Workspace'], draft.update.key);
+  assert.deepEqual(posts()[1].body, {key:draft.update.key, revision:'first', confirmed:true});
+  assert.equal(action().textContent, 'Nueva actualización');
+  assert.match(page.toasts(), /Vuelve a compilar/);
+  assert.ok(page.hidden('#update-status'));
+  assert.equal(page.$('#chat-text').value, '');
+  assert.deepEqual(page.popups, []);
+
+  // A second tab can discard while the first tab is viewing another project.
+  await show(draft);
+  page.$('#chat-text').value = 'draft text and tasks';
+  page.eval('chatPointTask({id:"quiet:MODEL:draft", title:"Draft task"})');
+  page.$('#evidence-note').value = 'draft observation';
+  page.$('#evidence-note').dispatchEvent(new page.w.Event('input'));
+  page.eval('uncertainTurns.set("quiet", {id:"draft-only"}); chatIssues.set("quiet", ["draft warning", "draft warning"])');
+  await page.eval('openProject("infect", true)');
+  await show(draft);
+  assert.equal(page.$('#chat-text').value, 'draft text and tasks');
+  assert.equal(page.$$('#chat-points .task-chip').length, 1);
+  assert.equal(page.$('#evidence-note').value, 'draft observation');
+  await page.eval('openProject("infect", true)');
+  page.$('#chat-text').value = 'another project';
+  await show(stable);
+  assert.equal(page.$('#chat-text').value, '');
+  assert.equal(page.$$('#chat-points .task-chip').length, 0);
+  assert.equal(page.$('#evidence-note').value, '');
+  assert.equal(page.eval('uncertainTurns.has("quiet") || chatIssues.has("quiet")'), false);
+  page.click(page.$('#chat-send'));
+  assert.equal(posts().length, 2);
+  await page.eval('openProject("infect", true)');
+  assert.equal(page.$('#chat-text').value, 'another project');
+});

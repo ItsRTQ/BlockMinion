@@ -77,6 +77,16 @@ def list_features(store: Store, pid: str) -> list[dict]:
             row["hold"] = holds.get(row["identifier"])
             row["hold_previews"] = [f"{_ITEMS3D}/{row['identifier']}_{tag}_preview.png" for tag in ("hand", "firstperson")
                                     if (ws / _ITEMS3D / f"{row['identifier']}_{tag}_preview.png").is_file()]
+    if proj["status"] in GENERATED_STATUSES:
+        from . import made
+        known = {row["identifier"] for row in out}
+        for key, kind in made.view(store, pid)["items"].items():
+            if key in known:
+                continue
+            tex = f"src/main/resources/assets/{pid}/textures/{kind}/{key}.png"
+            out.append({"kind": kind, "identifier": key, "label": key.replace("_", " ").title(),
+                        "texture": tex if (ws / tex).is_file() else None, "made": True,
+                        "can3d": False, "model3d": False, "recipes": [], "drop": None})
     return out
 
 

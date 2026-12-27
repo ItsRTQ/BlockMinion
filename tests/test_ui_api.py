@@ -56,8 +56,10 @@ class UiApi(unittest.TestCase):
         for p in (cls.p1, cls.p2, cls.p3, cls.p4): p.stop()
         cls.tmp.cleanup()
 
-    def call(self, path, payload=None, origin=True):
+    def call(self, path, payload=None, origin=True, *, workspace=None):
         headers = {"Authorization": "Bearer " + self.token_holder["t"]}
+        if workspace:
+            headers["X-BlockMinion-Workspace"] = workspace
         data = None
         if payload is not None:
             headers["Content-Type"] = "application/json"; data = json.dumps(payload).encode()
@@ -70,6 +72,11 @@ class UiApi(unittest.TestCase):
             return e.code, json.loads(e.read())
 
     def test_1_verification_endpoints_before_source(self):
+        code, world = self.call("/api/project/u_mod/worldgen")
+        self.assertEqual(code, 200)
+        self.assertFalse(world["generated"])
+        self.assertEqual(world["blocks"], [])
+        self.assertEqual(self.call("/api/project/u_mod/worldgen", {}), (200, world))
         self.assertEqual(self.call("/api/project/u_mod/validate")[1]["status"], "NO_SOURCE")
         self.assertEqual(self.call("/api/project/u_mod/diagnose")[1]["status"], "NO_LOG")
         self.assertEqual(self.call("/api/project/u_mod/runs")[1], [])
@@ -83,6 +90,28 @@ class UiApi(unittest.TestCase):
         workflow.approve_spec(self.store, pid)
         workflow.generate_project(self.store, pid)
         return "/api/project/" + pid
+
+    def test_update_draft_api_rejects_stale_project_and_task_actions(self):
+        from release_fixture import synthetic_build
+        pid = "update_mod"
+        path = self.generated_release(pid)
+        synthetic_build(self.store, pid)
+        stable = self.call(path)[1]
+        self.assertEqual(stable["update"]["next_version"], "1.0.1")
+        request = {name: stable["release"][name] for name in ("version", "revision")}
+        self.assertEqual(self.call(path + "/start-update", request)[0], 400)
+        self.assertEqual(self.call(path + "/start-update", {**request, "confirmed": True})[0], 200)
+        draft = self.call(path)[1]["update"]
+        discard = {"key": draft["key"], "revision": draft["revision"], "confirmed": True}
+        for op in (path + "/discard-update", f"/api/task/{pid}%3ABUILD/answer"):
+            code, error = self.call(op, discard)
+            self.assertEqual(code, 400)
+            self.assertIn("active version changed", error["error"])
+        self.assertEqual(self.call(path + "/discard-update", discard, workspace=draft["key"])[0], 200)
+        code, error = self.call(path + "/delete", {"confirm": pid}, workspace=draft["key"])
+        self.assertEqual(code, 400)
+        self.assertIn("active version changed", error["error"])
+        self.assertEqual(self.call(path)[1]["release"]["revision"], request["revision"])
 
     def test_mascot_assets_are_packaged_and_served_with_exact_types(self):
         from importlib.resources import files
@@ -299,6 +328,18 @@ class UiApi(unittest.TestCase):
     def test_2b_agent_runtime_setting(self):
         code, out = self.call("/api/settings")
         self.assertCountEqual(out["planning_only"], ["gemini-cli", "antigravity-cli"])
+        policies = out["capabilities"]
+        self.assertTrue(policies["claude-code"]["attachments"])
+        self.assertEqual(policies["claude-code"]["coding"], "direct")
+        self.assertEqual(policies["antigravity-cli"], {
+            "execution": "reviewed", "coding": "reviewed", "design": "reviewed",
+            "attachments": False, "actions": ["feature", "change", "animate", "make_3d", "modify_model"],
+            "fabric_hooks": True})
+        self.assertEqual(policies["gemini-cli"]["coding"], "none")
+        self.assertNotIn("feature", policies["gemini-cli"]["actions"])
+        self.assertNotIn("codex", policies)
+        for endpoint in ("dispatch", "chat-launch", "orchestrate"):
+            self.assertEqual(self.call("/api/project/u_mod/" + endpoint, {"hook_side": "both"})[0], 400)
         self.assertIsInstance(out["dispatch_blocked"], dict)
         self.assertEqual(code, 200); self.assertEqual(out["choices"], ["claude-code", "gemini-cli", "antigravity-cli"]); self.assertIn("available", out)
         code, out = self.call("/api/settings", {"provider": "gemini-cli"})
@@ -432,6 +473,28 @@ class UiApi(unittest.TestCase):
             self.assertFalse(self.store.approvals(pid))
             dispatch.assert_called_once()
 
+    def test_plan_review_requires_current_choice_and_never_runs_work(self):
+        from mod_orchestra import chat
+        pid = "review_plan"
+        base = self.generated_release(pid)
+        for i in (1, 2):
+            chat.receive(self.store, pid, f"{pid}:CHAT:{i}", {"reply": "Review", "plan": {"steps": [
+                {"action": "change", "card": "gem", "text": f"Color {i}"}]}})
+            if i == 1:
+                previous = self.call(base + "/chat")[1]["plan"]["discard_revision"]
+        current = self.call(base + "/chat")[1]
+        self.assertNotIn("launch", current["plan"])
+        decision = {"revision": current["review"]["revision"], "decision": "replace"}
+        self.assertEqual(self.call(base + "/chat-review", decision | {"automatic": True})[0], 400)
+        self.assertEqual(self.call(base + "/chat-review", decision), (200, {"reviewed": True}))
+        self.assertEqual(self.call(base + "/chat-review", decision)[0], 400)
+        self.assertEqual(self.call(base + "/chat-discard", {"revision": previous})[0], 400)
+        updated = self.call(base + "/chat")[1]["plan"]
+        self.assertEqual(updated["steps"][0]["text"], "Color 2")
+        self.assertEqual(self.call(base + "/chat-discard", {"revision": updated["discard_revision"]})[0], 200)
+        self.assertEqual(self.store.runs(pid), [])
+        self.assertEqual(self.store.events_of(pid, "PLAN_LAUNCHED"), [])
+
     def test_restricted_send_and_launch_require_the_actual_capabilities(self):
         from mod_orchestra import chat
         from mod_orchestra.provider import AntigravityCliProvider
@@ -471,6 +534,8 @@ class UiApi(unittest.TestCase):
             con.execute("UPDATE tasks SET state='DONE' WHERE id IN (?,?)", (tid, mob))
         step = {"action": "modify_model", "target": "moon_beast", "text": request["text"], "may_change": []}
         def plan(steps):
+            if chat.current_plan(self.store, pid):
+                chat.discard(self.store, pid)
             chat.receive(self.store, pid, tid, {"reply": "Ready", "plan": {"result": "Green", "steps": steps}})
             return self.call(base + "/chat")[1]["plan"]["launch"]
 
@@ -503,6 +568,75 @@ class UiApi(unittest.TestCase):
         self.assertEqual(self.call(base + "/chat-launch", launch)[0], 400)
         dispatch.assert_called_once()
         self.assertFalse(self.store.approvals(pid))
+
+    def test_stop_targets_only_the_reviewed_active_plan(self):
+        from mod_orchestra import plan_run
+        base = self.generated_release("stop_plan")
+        started = threading.Event()
+        release = threading.Event()
+
+        def wait_for_stop(store, pid, *, stop):
+            started.set()
+            release.wait(5)
+            return {"stopped_because": "Paused" if stop.is_set() else "Timeout"}
+
+        with patch.object(plan_run, "prepare", return_value=()), patch.object(plan_run, "run", side_effect=wait_for_stop):
+            payload = {"automatic": True, "turn": "test", "bounded": True, "run_revision": "current"}
+            try:
+                self.assertEqual(self.call(base + "/chat-launch", payload)[0], 200)
+                self.assertTrue(started.wait(3))
+                self.assertEqual(self.call(base + "/job")[1]["run_revision"], "current")
+                self.assertEqual(self.call(base + "/chat-stop", {"run_revision": "other"})[0], 400)
+                self.assertFalse(self.call(base + "/job")[1]["stop_requested"])
+                self.assertEqual(self.call(base + "/chat-stop", {"run_revision": "current"}),
+                                 (200, {"stop_requested": True}))
+                self.assertTrue(self.call(base + "/job")[1]["stop_requested"])
+            finally:
+                release.set()
+            deadline = time.monotonic() + 5
+            while (job := self.call(base + "/job")[1])["running"] and time.monotonic() < deadline:
+                time.sleep(0.05)
+            self.assertEqual(job["result"]["stopped_because"], "Paused")
+            self.assertEqual(self.call(base + "/chat-stop", {"run_revision": "current"})[0], 400)
+
+    def test_budgeted_chat_launch_and_resume_never_dispatch_unrelated_work(self):
+        from mod_orchestra import chat
+        from test_art_requests import handoff
+        pid = "batch_plan"
+        base = self.generated_release(pid)
+        chat.receive(self.store, pid, f"{pid}:CHAT:1", {"reply": "Gem details", "plan": {"steps": [
+            {"action": "change", "card": "gem", "text": text} for text in ("Sparkle", "Darker gem")]}})
+        self.store.add_task(pid, f"{pid}:A", "coder", "unrelated")
+
+        class PaidFake(FakeProvider):
+            def run(self, envelope, log_path):
+                self.reply = handoff(envelope.task_id, card=False)
+                out = super().run(envelope, log_path)
+                out.cost_usd = 0.5
+                return out
+
+        provider = PaidFake("")
+        with patch.object(dmod, "provider_from_env", return_value=provider):
+            for op in ("chat-launch", "chat-resume"):
+                plan = self.call(base + "/chat")[1]["plan"]
+                payload = {"automatic": True, "provider": provider.name, "turn": plan["turn"],
+                           "run_revision": plan["run"]["revision"], "max_cost_usd": 0.5,
+                           "max_runs": plan["run"]["max_runs"]}
+                if op == "chat-launch":
+                    payload["plan_revision"] = plan["launch"]["revision"]
+                self.assertEqual(self.call(base + "/" + op, payload | {"run_revision": "stale"})[0], 400)
+                code, result = self.call(base + "/" + op, payload)
+                self.assertEqual(code, 200, result)
+                self.assertTrue(result["started"])
+                deadline = time.monotonic() + 20
+                while (page := self.call(base)[1])["dispatching"] and time.monotonic() < deadline:
+                    time.sleep(0.05)
+                self.assertIsNone(page["job"]["error"])
+                self.assertEqual(len(page["job"]["result"]["runs"]), 1)
+                self.assertEqual(self.call(base + "/" + op, payload)[0], 400)
+        self.assertEqual(len(provider.envelopes), 2)
+        self.assertTrue(all(":CHANGE:gem:" in e.task_id for e in provider.envelopes))
+        self.assertEqual(chat.view(self.store, pid)["plan"]["progress"]["state"], "done")
 
     def test_reopen_legacy_texture_plan_derives_review_without_reconsulting(self):
         from mod_orchestra import chat, rigs, skin
@@ -894,6 +1028,13 @@ class GuidanceGalleryFeedback(unittest.TestCase):
         self.assertTrue(gal["placeholder"]); self.assertEqual(gal["task_state"], "READY"); self.assertEqual(gal["previews"], [])
         root = Path(self.proj["root"]); (root / "models").mkdir(); (root / "models/sky_critter_rest.png").write_bytes(b"\x89PNG\r\n\x1a\n")
         self.assertEqual(model_gallery(self.store, "g_mod")[0]["previews"], ["models/sky_critter_rest.png"])
+        installed = root / "src/main/resources/assets/g_mod/animations/entity/sky_critter.animation.json"
+        clips = ["animation.sky_critter.idle", "animation.sky_critter.walk", "look_up"]
+        installed.write_text(json.dumps({"animations": dict.fromkeys(clips, {})}), encoding="utf8")
+        (root / "models/sky_critter.animation.json").write_text('{"animations":{"other":{}}}', encoding="utf8")
+        self.assertEqual(model_gallery(self.store, "g_mod")[0]["installed_clips"], clips)
+        installed.write_text("{", encoding="utf8")
+        self.assertIsNone(model_gallery(self.store, "g_mod")[0]["installed_clips"])
         path, ctype = file_for_ui(self.store, "g_mod", "models/sky_critter_rest.png"); self.assertEqual(ctype, "image/png")
         for bad in ("../../state.sqlite", "src/main/java/com/x/g/ModMain.java", "build.gradle", "models/../build.gradle"):
             with self.assertRaises(InputError):

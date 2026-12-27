@@ -12,6 +12,29 @@ from pathlib import Path
 from typing import Any, Iterator
 from .config import ensure_home, HOME
 
+_REJECTION = "PREVIOUS ATTEMPT REJECTED BY THE CONTROLLER: "
+_OLD_HINT = "\nFix exactly that. The `spec` object goes INSIDE the ```handoff JSON block."
+_RETRY_HINT = "\nCorrect that issue in the handoff. Ask one question or offer a choice if a decision is open. Only include a spec when ready."
+
+
+def spec_retry_hint(con, pid, reason=None):
+    """Replace or consume only the controller's correction, preserving other SPEC instructions."""
+    task = f"{pid}:SPEC"
+    row = con.execute("SELECT text FROM task_instructions WHERE task_id=?", (task,)).fetchone()
+    original = row["text"] if row else ""
+    text = original
+    if text.endswith((_RETRY_HINT, _OLD_HINT)):
+        prefix, marker, _ = text.rpartition("\n\n" + _REJECTION)
+        if marker or text.startswith(_REJECTION):
+            text = prefix
+    if reason is not None:
+        text = "\n\n".join(filter(None, (text, _REJECTION + " ".join(reason.split()) + _RETRY_HINT)))
+    if text != original:
+        if text:
+            con.execute("INSERT OR REPLACE INTO task_instructions(task_id,text) VALUES(?,?)", (task, text))
+        else:
+            con.execute("DELETE FROM task_instructions WHERE task_id=?", (task,))
+
 # Schema migrations (STA-001). Append only; never edit a shipped step. Each step runs in its own
 # transaction and bumps PRAGMA user_version, so a DB opened by a newer craftctl is upgraded in
 # place (after a backup) and a DB from a *newer* craftctl is refused rather than misread.
@@ -221,7 +244,8 @@ class Store:
             return [dict(row) for row in con.execute("SELECT id,name,root,status,spec_state,created_at FROM projects ORDER BY created_at DESC")]
 
     def replace_spec(self, pid: str, spec: dict, *, actor: str, reason: str,
-                     turn: tuple[str, str] | None = None, expected_spec: dict | None = None) -> None:
+                     turn: tuple[str, str] | None = None, expected_spec: dict | None = None,
+                     turn_meta: dict | None = None) -> None:
         """Invalidate approval and commit the associated conversation turn in the same transaction."""
         with self.tx() as con:
             row = con.execute("SELECT status,spec_json FROM projects WHERE id=?", (pid,)).fetchone()
@@ -238,6 +262,7 @@ class Store:
             previous = json.loads(row["spec_json"])
             if expected_spec is not None and expected_spec != previous:
                 raise StateError("The draft changed. Reopen it before continuing.")
+            spec_retry_hint(con, pid)
             if turn:
                 role, text = turn
                 tid = f"{pid}:SPEC"
@@ -249,7 +274,7 @@ class Store:
                 if not con.execute("SELECT 1 FROM chat WHERE project_id=? LIMIT 1", (pid,)).fetchone():
                     # Projects created before conversational start only have an idea in their spec.
                     self._chat_add(con, pid, "user", previous["idea"])
-                self._chat_add(con, pid, role, text, task_id=tid)
+                self._chat_add(con, pid, role, text, meta=turn_meta, task_id=tid)
             con.execute("UPDATE projects SET spec_json=?, spec_state='DRAFT' WHERE id=?", (json.dumps(spec, sort_keys=True), pid))
             self.event(con, pid, actor, "SPEC_CHANGED", {"reason": reason[:200]})
 
@@ -385,6 +410,8 @@ class Store:
         """USER-ONLY (the UI and CLI are the user; MCP never calls this)."""
         if key == "execution_lock":
             raise StateError("Execution locks are managed by the controller.")
+        if key in ("update_draft", "update_snapshot"):
+            raise StateError("Update workspaces are managed by the controller.")
         with self.tx() as con:
             if con.execute("SELECT 1 FROM projects WHERE id=?", (pid,)).fetchone() is None:
                 raise StateError(f"Project not found: {pid}")
@@ -407,7 +434,12 @@ class Store:
     def task_instructions(self, task_id: str) -> str:
         with self.tx() as con:
             row = con.execute("SELECT text FROM task_instructions WHERE task_id=?", (task_id,)).fetchone()
-        return row["text"] if row else ""
+        text = row["text"] if row else ""
+        # Old databases can retain a correction across many accepted turns.
+        # Those legacy rows contain only the old hint, never a scoped retry.
+        if task_id.endswith(":SPEC") and text.startswith(_REJECTION) and text.endswith(_OLD_HINT):
+            return ""
+        return text
 
     def lease_info(self, task_id: str) -> dict | None:
         with self.tx() as con:
@@ -436,6 +468,8 @@ class Store:
                 raise StateError(f"Project not found: {pid}")
             if con.execute("SELECT 1 FROM project_settings WHERE project_id=? AND key='execution_lock'", (pid,)).fetchone():
                 raise StateError("Execution in progress or awaiting recovery.")
+            if con.execute("SELECT 1 FROM project_settings WHERE project_id=? AND key='update_draft'", (pid,)).fetchone():
+                raise StateError("Discard the update draft before deleting this project.")
             counts = {}
             # every table that references the project or its tasks (schema v1-v4); children first
             counts["project_settings"] = con.execute("DELETE FROM project_settings WHERE project_id=?", (pid,)).rowcount

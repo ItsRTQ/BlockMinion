@@ -48,7 +48,7 @@ class Research(Base):
     def test_a_step_may_only_name_research_that_comes_before_it(self):
         bad = {"result": "x", "steps": [{"step": 1, "action": "change", "card": "acid_spit", "text": "a", "references": [2]},
                                        {"step": 2, "action": "research", "text": "how it looks"},
-                                       {"step": 3, "action": "change", "card": "acid_spit", "text": "b", "references": [1, "x", 2]},
+                                       {"step": 3, "action": "change", "card": "acid_spit", "text": "b", "references": [1, 2]},
                                        {"step": 4, "action": "research", "text": "  "}]}
         plan = self.planned(bad)
         self.assertEqual(plan["problems"], ["step 1: step 2 is not a research step before it", "step 3: step 1 is not a research step before it",

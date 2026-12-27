@@ -140,6 +140,7 @@ def validate_behaviors(spec: "Spec") -> None:
     if len(spec.behaviors) > 12:
         raise InputError("At most 12 behaviors: group related mechanics into one card")
     entity_ids = {f.identifier for f in spec.features} | {m.identifier for m in spec.mobs} | {f.identifier for f in spec.foods}
+    entity_ids.update(f"{f.identifier}_{v}" for f in spec.features for v in f.variants)
     for mat in spec.materials:
         entity_ids |= {mat.identifier} | {f"{mat.identifier}_{k}" for k in tuple(mat.tools) + tuple(mat.armor)}
     ids: dict[str, Behavior] = {}

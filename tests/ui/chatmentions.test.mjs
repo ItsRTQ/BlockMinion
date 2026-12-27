@@ -82,4 +82,13 @@ test('a folder of the map is a shortcut for its cards: picking it writes them, a
   await type('');
 });
 
+test('a single piece of a set is selectable from chat', async () => {
+  await page.eval('openProject("quiet")'); await page.idle();
+  await type('rebalance @ruby_steel_swo');
+  assert.deepEqual(options(), ['@ruby_steel_sword']);
+  key('Enter'); await page.idle();
+  assert.equal(ta().value, 'rebalance @ruby_steel_sword ');
+  assert.deepEqual(points(), ['Ruby Steel Sword']);
+});
+
 test('no native popup was used', () => assert.deepEqual(page.popups, []));

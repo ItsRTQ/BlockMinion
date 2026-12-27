@@ -127,7 +127,7 @@ def _retry_ticket(store: Store, pid: str, tasks: list[dict]) -> str | None:
 
 def _source(store: Store, pid: str, *, held=False) -> dict:
     """Read only the controller workspace, including files a worker omitted from its handoff."""
-    from .workflow import PROJECTS
+    from .update_drafts import workspace_root
     proj = store.project(pid)
     if proj["status"] not in BUILDABLE_STATUSES:
         raise Blocked("NO_SOURCE", f"Nothing to build in status {proj['status']}; generate source first")
@@ -137,7 +137,7 @@ def _source(store: Store, pid: str, *, held=False) -> dict:
     if any(t["state"] in ("LEASED", "RUNNING", "VERIFYING") for t in tasks):
         raise Blocked("BUSY", "Wait for the active project task to finish.")
     root = Path(proj["root"])
-    if (root != PROJECTS.resolve() / pid or root.name != pid or proj["spec"]["mod_id"] != pid
+    if (root != workspace_root(store, pid) or root.name != pid or proj["spec"]["mod_id"] != pid
             or any(p.casefold() in (".minecraft", "saves") for p in root.parts)):
         raise Blocked("UNSAFE", "The workspace is outside the managed project directory.")
     manifest = safe_path(root, ".mod-orchestra/generation-manifest.json")
@@ -289,6 +289,21 @@ def _last_pass(store: Store, pid: str) -> dict | None:
 def _verified(store: Store, pid: str, *, held=False) -> tuple[dict, dict]:
     source = _source(store, pid, held=held)
     return source, _verified_outputs(store, pid, _build_args(source), _last_attempt(store, pid), _last_pass(store, pid))
+
+
+def saved_build_needs_rebuild(store: Store, pid: str, revision: str) -> bool:
+    """Only for returning from a draft. Validate the saved files against their
+    original approval, then separately decide if the installed tools changed.
+    This check never authorizes packaging or launching the restored version.
+    """
+    source = _source(store, pid, held=True)
+    args = _build_args(source)
+    evidence = _last_pass(store, pid)
+    reviewed = evidence and evidence["payload"].get("toolchain")
+    outputs = _verified_outputs(store, pid, {**args, "toolchain": reviewed}, _last_attempt(store, pid), evidence)
+    if outputs["revision"] != revision:
+        raise StateError("The saved build changed. The draft has been kept.")
+    return args["toolchain"] != reviewed
 
 
 def _verified_outputs(store: Store, pid: str, args: dict, approval: dict | None, evidence: dict | None) -> dict:

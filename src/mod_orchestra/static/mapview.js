@@ -30,10 +30,54 @@ const MapView = (() => {
   const local = (ev) => { const r = wrap.getBoundingClientRect(); return { x: (ev.clientX || 0) - r.left, y: (ev.clientY || 0) - r.top }; };
   const camNow = () => (S.focus ? S.focus.cam : S.cam);
 
+  // A decorative trace of this project's growth, independent of map layout and filters.
+  // The index deduplicates cards and omits creative tabs. Planned cards earn no stars.
+  let skyKey = "", mapRequest = 0;
+  function paintSky(pid) {
+    const sky = qs("project-sky");
+    if (!sky) return;
+    let count = 0;
+    if (pid && pid === S.pid && S.index) {
+      for (const c of S.index.cards.values()) {
+        if (c.kind !== "vanilla" && (c.status === "generated" || c.status === "verified")) count++;
+        if (count === 36) break;
+      }
+    }
+    const key = count ? pid + ":" + count : "";
+    if (key === skyKey) return;
+    skyKey = key;
+    sky.replaceChildren();
+    // A seeded golden-angle spiral keeps existing stars fixed as new ones appear.
+    if (!count) return;
+    const points = [], phase = C.hash(pid) * 2 * Math.PI;
+    const cx = 150 + Math.cos(phase) * 9, cy = 360 + Math.sin(phase) * 23;
+    for (let i = 0; i < count; i++) {
+      const angle = phase + i * 2.4 + C.hash(pid + "/angle/" + i) * .4;
+      const radius = Math.sqrt(i / 35);
+      const x = cx + Math.cos(angle) * radius * 132;
+      const y = cy + Math.sin(angle) * radius * 326;
+      if (i) {
+        const distance = p => (x - p.x) ** 2 + (y - p.y) ** 2;
+        const near = points.reduce((a, b) => distance(a) < distance(b) ? a : b);
+        sky.prepend(svgEl("line", {x1: near.x, y1: near.y, x2: x, y2: y}));
+      }
+      sky.append(svgEl("circle", {cx: x, cy: y, r: i ? 1.3 + C.hash(pid + "/size/" + i) * 1.6 : 3.4}));
+      points.push({x, y});
+    }
+  }
+
   // ---------- data ----------
   async function render(p) {
+    if (selected !== p.id || !sameWorkspace(p)) return;
     wrap = qs("map-wrap"); if (!wrap) return;
-    let data; try { data = await api(`/api/project/${p.id}/map`); } catch (e) { toast("map: " + e.message, "bad"); return; }
+    const request = ++mapRequest;
+    let data;
+    try { data = await api(`/api/project/${p.id}/map`); }
+    catch (e) {
+      if (request === mapRequest && onProject(p) && sameWorkspace(p)) toast("map: " + e.message, "bad");
+      return;
+    }
+    if (request !== mapRequest || selected !== p.id || !sameWorkspace(p)) return;
     const fresh = S.pid !== p.id; if (fresh) flushSave();
     S.project = p; S.data = data;
     if (fresh || !unsaved) S.meta = C.normMeta(data.meta);            // an organisation change still on its way to the server is newer than what just came back
@@ -47,6 +91,7 @@ const MapView = (() => {
     if (S.insp && !qs("map-inspector").contains(document.activeElement)) buildInspector();
     if (S.focus) { if (S.index.cards.has(S.focus.id)) refocus(S.focus.id, true); else exitFocus(true); }
     buildChrome(); invalidate();
+    paintSky(isProjectView() ? p.id : null);
   }
   function rebuild() {
     S.index = C.buildIndex(S.data); S.inferred = C.inferTags(S.index);
@@ -798,7 +843,7 @@ const MapView = (() => {
     if (!S.index || !S.index.cards.has(cid)) return; if (S.focus) exitFocus(true);
     reveal(cid, { instant: true }); S.insp = { type: "card", id: cid, full: true }; buildInspector(); buildChrome(); invalidate();
   }
-  return { render, openCard, reveal, enterFolder, enterFocus, exitFocus, selectFolder, invalidate, setMeta, frame: () => frame(performance.now()) };
+  return { render, paintSky, openCard, reveal, enterFolder, enterFocus, exitFocus, selectFolder, invalidate, setMeta, frame: () => frame(performance.now()) };
 })();
 const renderMap = (p) => MapView.render(p);
 const openCard = (p, cid) => MapView.openCard(p, cid);

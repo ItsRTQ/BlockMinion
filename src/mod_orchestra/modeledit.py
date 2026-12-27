@@ -61,7 +61,7 @@ def _requeue_model(store: Store, pid: str, mob: str, reason: str) -> str:
         with store.tx() as con:
             con.execute("UPDATE tasks SET state='READY',version=version+1,lease_owner=NULL,lease_expiry=NULL,attempt=attempt+1 WHERE id=?", (task_id,))
             store.event(con, pid, "user", "TASK_REQUEUED", {"task": task_id, "from": "DONE", "reason": reason})
-    elif task["state"] in ("FAILED", "WAITING_USER", "BLOCKED"):
+    elif task["state"] in ("FAILED", "WAITING_USER", "BLOCKED", "CANCELLED"):
         store.requeue(task_id, reason)
     elif task["state"] in ("RUNNING", "LEASED"):
         raise StateError(f"The designer is working on {mob} right now; wait for it to finish")
@@ -98,19 +98,56 @@ def request_model_edit(store: Store, pid: str, mob: str, text: str, *, may_chang
             "next": {"action": "dispatch", "payload": {"task": task_id}}}
 
 
-def pending_edit(store: Store, pid: str, mob: str) -> dict | None:
-    """The modification the MODEL task is working on: the newest MODEL_EDIT_REQUESTED for the mob, unless a redesign request,
-    an install or a cancel came after it."""
-    for e in store.events(pid, 500):
-        p = e["payload"]
-        if p.get("mob") != mob:
-            continue
-        if e["kind"] in ("MODEL_INSTALLED", "MODEL_FEEDBACK", "MODEL_EDIT_CANCELLED", "MODEL_IMPORTED"):
-            return None
-        if e["kind"] == "MODEL_EDIT_REQUESTED":
-            snap = Path(store.project(pid)["root"]) / EDIT_DIR / mob / p["edit"]
-            return p | {"snapshot": str(snap)} if (snap / "before.geo.json").is_file() else None
+def latest_model_event(store, pid, mob):
+    """The assignment can outlive the 500-event Activity window."""
+    with store.tx() as con:
+        for row in con.execute("""SELECT id,kind,payload_json FROM events WHERE project_id=? AND kind IN
+                ('MODEL_EDIT_REQUESTED','MODEL_INSTALLED','MODEL_FEEDBACK','MODEL_EDIT_CANCELLED','MODEL_IMPORTED')
+                ORDER BY id DESC""", (pid,)):
+            payload = json.loads(row["payload_json"])
+            if payload.get("mob") == mob:
+                return {"id": row["id"], "kind": row["kind"], "payload": payload}
     return None
+
+
+def pending_edit(store: Store, pid: str, mob: str) -> dict | None:
+    event = latest_model_event(store, pid, mob)
+    if not event or event["kind"] != "MODEL_EDIT_REQUESTED":
+        return None
+    p = event["payload"]
+    snap = Path(store.project(pid)["root"]) / EDIT_DIR / mob / p["edit"]
+    if not (snap / "request.json").is_file() or not all((snap / f"before.{ext}").is_file() for _, ext in EXPORTS):
+        return None
+    return p | {"snapshot": str(snap)}
+
+
+def assignment_state(store, pid, task, binding):
+    """A MODEL row is reused. Only a completion before the next request belongs to this assignment."""
+    mob = task.split(":MODEL:")[-1]
+    if not binding or task != f"{pid}:MODEL:{mob}":
+        return "changed"
+    with store.tx() as con:
+        events = con.execute("""SELECT id,kind,payload_json FROM events WHERE project_id=? AND id>=? AND kind IN
+                ('MODEL_EDIT_REQUESTED','MODEL_FEEDBACK','MODEL_EDIT_CANCELLED','MODEL_IMPORTED','TASK_COMPLETED')
+                ORDER BY id""", (pid, binding["event"]))
+        bound = next(events, None)
+        if not bound or bound["id"] != binding["event"]:
+            return "changed"
+        data = json.loads(bound["payload_json"])
+        expected = "MODEL_EDIT_REQUESTED" if binding.get("edit") else "MODEL_FEEDBACK"
+        if (bound["kind"] != expected or data.get("task") != task or data.get("mob") != mob
+                or data.get("edit") != binding.get("edit")):
+            return "changed"
+        for event in events:
+            payload = json.loads(event["payload_json"])
+            if event["kind"] == "TASK_COMPLETED":
+                if payload.get("task") == task:
+                    return "done"
+            elif payload.get("mob") == mob:
+                return "changed"
+    if binding.get("edit") and (pending_edit(store, pid, mob) or {}).get("edit") != binding["edit"]:
+        return "changed"
+    return "current"
 
 
 EDIT_INSTRUCTIONS = """

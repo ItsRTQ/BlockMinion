@@ -20,6 +20,7 @@ from __future__ import annotations
 import json
 import re
 import tempfile
+from functools import lru_cache
 from pathlib import Path
 
 from .state import Store, StateError
@@ -48,6 +49,8 @@ def _put(reg: dict, cid: str, **fields) -> bool:
     if not isinstance(cid, str) or not ID.match(cid):
         return False
     cur = reg["entries"].get(cid)
+    if cur and cur.get("card") and fields.get("card") and cur["card"] != fields["card"]:
+        return False  # A second producer cannot take ownership or replace the first one's art.
     new = dict(cur or {"id": cid, "kind": "content", "what": "", "card": None, "path": None, "for": [], "source": "declared", "files": []})
     for k, v in fields.items():
         if v in (None, "", []):
@@ -60,7 +63,7 @@ def _put(reg: dict, cid: str, **fields) -> bool:
     return changed
 
 
-def load(store: Store, pid: str) -> dict:
+def load(store: Store, pid: str, *, persist: bool = True) -> dict:
     """The registry, back-filled once from everything the project's history says a coder made."""
     raw = store.get_setting(pid, SETTING, None)
     reg = _empty() | raw if isinstance(raw, dict) and isinstance(raw.get("entries"), dict) else _empty()
@@ -76,7 +79,8 @@ def load(store: Store, pid: str) -> dict:
         for cid in card.get("produces") or []:
             _put(reg, cid, card=card["id"])
     reg["backfilled"] = True
-    _save(store, pid, reg)
+    if persist:
+        _save(store, pid, reg)
     return reg
 
 
@@ -193,8 +197,10 @@ def inventory(root: Path, mod_id: str | None = None) -> list[dict]:
     src_root = root / "src"
     for path in sorted(src_root.rglob("*.java")) if src_root.is_dir() else []:
         try:
+            if not path.resolve().is_relative_to(root.resolve()) or not path.is_file():
+                continue
             src = _blank_comments(path.read_text(encoding="utf8", errors="replace"))
-        except OSError:
+        except (OSError, RuntimeError):
             continue
         rel = path.relative_to(root).as_posix()
         line = lambda pos: src.count("\n", 0, pos) + 1
@@ -247,7 +253,7 @@ def scan(store: Store, pid: str) -> dict:
         raise StateError(f"Could not work out what the generator itself registers ({type(exc).__name__}: {str(exc)[:160]}); nothing was listed")
     reg = load(store, pid); tracked = set(reg["entries"]); ignored = set(reg["ignored"])
     from .modmap import custom_cards, mod_map
-    known_cards = {c["id"] for c in mod_map(store, pid)["cards"]}
+    known_cards = set(mod_map(store, pid)["components"]["nodes"])
     by_file = {}
     for card in custom_cards(store, pid).values():
         for f in card.get("files") or []:
@@ -274,7 +280,7 @@ def adopt(store: Store, pid: str, cid: str, *, kind: str | None = None, card: st
     if not ID.match(cid or ""):
         raise InputError("Not a content id")
     from .modmap import custom_cards, mod_map
-    if cid in {c["id"] for c in mod_map(store, pid)["cards"]} and cid not in entries(store, pid):
+    if cid in mod_map(store, pid)["components"]["nodes"] and cid not in entries(store, pid):
         raise InputError(f"{cid!r} is already a card of the mod")
     if card and card not in custom_cards(store, pid):
         raise InputError(f"No feature card {card!r}")
@@ -306,6 +312,60 @@ def ignore(store: Store, pid: str, cid: str, ignored: bool = True) -> dict:
     return {"ignored": reg["ignored"]}
 
 
+def _java_revision(root: Path) -> tuple:
+    base = root.resolve()
+    src = root / "src"
+    if not src.resolve().is_relative_to(base):
+        return ()
+    files = []
+    for path in sorted(src.rglob("*.java")):
+        target = path.resolve()
+        if target.is_relative_to(base):
+            info = target.stat()
+            files.append((path.relative_to(root), target, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns))
+    return tuple(files)
+
+
+@lru_cache(maxsize=8)
+def _display_registries(root: Path, mod_id: str, revision: tuple) -> frozenset[tuple[str, str]]:
+    """Share only display classifications between Features and Made. Adoption always reads live source."""
+    return frozenset((match["id"], match["registry"]) for match in inventory(root, mod_id))
+
+
 def view(store: Store, pid: str) -> dict:
-    reg = load(store, pid)
-    return {"entries": sorted(reg["entries"].values(), key=lambda e: e["id"]), "ignored": reg["ignored"], "kinds": list(KINDS)}
+    """Route tracked content for display only. Scanning never adopts or rewrites a card."""
+    reg = load(store, pid, persist=False)
+    tracked = reg["entries"]
+    generic = {cid for cid, e in tracked.items() if e["kind"] == "content"}
+    registries = {}
+    if generic:
+        project = store.project(pid)
+        root = Path(project["root"])
+        mod_id = project["spec"].get("mod_id") or pid
+        try:
+            revision = _java_revision(root)
+        except (OSError, RuntimeError):
+            # A file may be moving during the refresh. Avoid caching an incomplete snapshot.
+            matches = ((match["id"], match["registry"]) for match in inventory(root, mod_id))
+        else:
+            matches = _display_registries(root, mod_id, revision)
+        for cid, registry in matches:
+            if cid in generic:
+                registries.setdefault(cid, set()).add(registry)
+    items, other = {}, []
+    for cid, entry in sorted(tracked.items()):
+        kind = entry["kind"]
+        if cid in registries:
+            # A block and its inventory item share an id. Use the same precedence as adoption.
+            kind = next((FROM_REGISTRY[r] for r in PRIORITY if r in registries[cid]), kind)
+        if kind in ("made_block", "made_item"):
+            items[cid] = kind.removeprefix("made_")
+        else:
+            other.append(entry)
+    # Standalone abilities can have a map card but produce no registry objects.
+    from .modmap import custom_cards
+    represented = set(tracked) | {e.get("card") for e in tracked.values()}
+    for cid, card in custom_cards(store, pid).items():
+        if cid not in represented and not card["produces"] and card["status"] in ("generated", "verified"):
+            other.append({"id": cid, "kind": "custom", "title": card["title"], "what": card["description"]})
+    return {"items": items, "entries": other, "ignored": reg["ignored"], "kinds": list(KINDS)}

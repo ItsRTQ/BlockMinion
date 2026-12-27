@@ -4,7 +4,7 @@ This document grants no permissions. [Project rules](../AGENTS.md#safety-and-evi
 
 ## Run 2 enforcement
 
-In the project header, **Build** or **Rebuild** opens the project and toolchain review. **Review build** returns to a pending request. **Approve and build** grants and starts one attempt. In Activity, **Allow once** grants permission only. **Run build** in the header or **Run trusted build** in Activity spends that grant. Refreshing or returning to the project never starts a job. After a failed attempt, review the error and make a fresh decision. **Test** still requires a separate **Open the game** confirmation.
+In the project header, **Test** offers build review when the current mod needs a build. **Build** and **Rebuild** also offer this review independently. **Review build** returns to a pending request. **Approve and build** grants and starts one attempt. In Activity, **Allow once** grants permission only. **Run build** in the header or **Run trusted build** in Activity spends that grant. Refreshing or returning to the project never starts a job. After a failed attempt, review the error and make a fresh decision. **Test** still requires a separate **Open the game** confirmation.
 
 The [controller](../src/mod_orchestra/build.py) recomputes reviewed inputs at execution. The [execution lock](../src/mod_orchestra/execution.py) covers separate UI and CLI processes. Consumption is conditional and single use. Stale requests disappear from guidance. A stopped controller or an uncertain process outcome requires reconciliation before retry. Confirm that all descendants have stopped. Reconciliation invalidates outstanding grants without executing anything.
 
@@ -35,8 +35,18 @@ The [designer bridge](../src/mod_orchestra/design_bridge.py) accepts typed propo
 
 | Selected runtime | Available through the designer | Separate work |
 |---|---|---|
-| Gemini CLI or Antigravity CLI | Manual 3D sessions for an assigned mob, item, block, projectile or armor model. Existing GeckoLib clips can be edited on the assigned model. | Creating Java code, wiring new gameplay moments, combined player-body animations, general-purpose art and file inspection require a capable runtime selected by the creator. |
+| Gemini CLI or Antigravity CLI | Manual 3D sessions for an assigned mob, item, block, projectile or armor model. Existing GeckoLib clips can be edited on the assigned model. | Antigravity can propose code through a separate chat plan review. Direct file inspection, combined player-body animations and general-purpose art require a capable runtime selected by the creator. |
 | Claude Code | Its existing designer uses the scoped Blockbench MCP. Its coder keeps project editing tools and receives no designer MCP. | Controller approvals still apply to every build and game launch. |
+
+**Launch an Antigravity coding plan.** Launch or Resume authorizes one invocation per remaining approved coding step, up to the displayed limit (maximum 12). Each invocation sends the task and all eligible tracked mod Java and JSON files (up to 384 KiB of source) with relative paths to Google. This can include approved changes made earlier in the run. Attachments stay local. The CLI retains its command, file, URL and MCP restrictions. Quota or charges may apply. An invocation count cannot predict billable requests or cost. Review generated code before approving a build.
+
+**Vanilla tags.** A reviewed coding step can add this mod’s own entries to supported Minecraft tags. For example, an item can opt into durability enchantments. The local controller preserves existing entries and rejects replacement requests, untracked collisions and direct edits to vanilla files. A successful merge verifies the resource edit. Test the enchantment in Minecraft before relying on its in-game behavior.
+
+**Fabric hooks.** Ordinary steps start without permission to change Minecraft at startup. When the provider requests a special change, review the gameplay reason and affected step. You may pause instead. Granting permission authorizes the requested scope for that step only. A request that produced no edits still used an invocation. Continuing with permission requires another invocation. Retries require fresh consent. Existing hooks remain installed.
+
+If a previous version stopped at “Invalid explanation for changing Minecraft behavior,” reopen the saved plan and check the completed step count. **Retry and continue** requests a new response for the first unfinished step. It may consume quota. If permission is requested, review the new explanation before continuing. Completed steps stay complete.
+
+BlockMinion manages registration locally. File and registration checks cannot verify what Java code will do. Hooks can conflict with other mods or cause startup failures. Inspect the changes before approving a build, then test with isolated saves. No coding review grants permission to build or start Minecraft.
 
 **Confirm one design session.** Select the provider under Settings & environment. In a generated project with an initial mob, select Review 3D design in chat or Activity. Check the target, provider and effective designer model. Start design allows up to four potentially billed text calls, including the final review. Cost remains unknown. An older confirmation cannot authorize a different brief, provider, model or retry. Autopilot cannot select one of these mediated tasks for the creator. Check the preview under More → Features → Mobs. Adding a new mob to generated code can require a coder first.
 

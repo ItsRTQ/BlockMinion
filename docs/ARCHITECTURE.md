@@ -29,11 +29,85 @@ The [conversation controller](../src/mod_orchestra/conversation.py) distinguishe
 
 Chat returns a launch decision tied to the reviewed plan. Before applying any step, the controller checks the current turn and every step against the selected runtime. A mediated launch prepares designer tasks. Each paid session still requires a separate review. For texture-only steps the reviewed source digest travels with the feedback through dispatch. The [asset boundary](../src/mod_orchestra/design_assets.py) checks the original files again before replacement. Re-exported geometry and animation must match. The installer changes only the installed PNG and retains review history. The designer can specify color matches within pixel rectangles. The controller cannot establish that every chosen pixel belongs to skin.
 
+### Creative scope and gameplay choices (CHAT-02)
+
+#### When to ask
+
+The Interpreter and Coordinator check for decisions that change gameplay before returning a draft or plan. A provider can return one plain question or one structured choice. [Planning handoffs](../src/mod_orchestra/provider.py) remind each provider of the correct status and fields after the generic worker example. The controller gives a choice priority over a simultaneous proposal. The creator can add notes or answer in their own words.
+
+If a provider skips that step, [creative.clarify](../src/mod_orchestra/creative.py) compares the current request, answers and proposed gameplay. Narrow English and Spanish patterns catch common cases such as a new energy charge, equipment wear, class powers or replacing XP. A detected ambiguity yields a question in place of a premature proposal. A recognized conflict with an earlier answer pauses for a correction. These heuristics cannot establish that every gameplay choice has been respected.
+
+[Versioned planning notes](../src/mod_orchestra/vanilla_review.py) are selected locally by topic for SPEC and CHAT. They add no network call, code inspection, provider turn or execution permission. Their Minecraft 1.21.1 references cover [item cooldowns](https://mappings.dev/1.21.1/net/minecraft/world/item/ItemCooldowns.html), [player shield handling](https://mappings.dev/1.21.1/net/minecraft/world/entity/player/Player.html), [anvil](https://mappings.dev/1.21.1/net/minecraft/world/inventory/AnvilMenu.html), [enchanting](https://mappings.dev/1.21.1/net/minecraft/world/inventory/EnchantmentMenu.html) and [grindstone XP](https://mappings.dev/1.21.1/net/minecraft/world/inventory/GrindstoneMenu%244.html). Fabric API 0.116.17+1.21.1 documents [item use](https://maven.fabricmc.net/docs/fabric-api-0.116.17+1.21.1/net/fabricmc/fabric/api/event/player/UseItemCallback.html), [block use](https://maven.fabricmc.net/docs/fabric-api-0.116.17+1.21.1/net/fabricmc/fabric/api/event/player/UseBlockCallback.html) and [damage events](https://maven.fabricmc.net/docs/fabric-api-0.116.17+1.21.1/net/fabricmc/fabric/api/entity/event/v1/ServerLivingEntityEvents.html). Revisit these notes when the target changes. See [offline planning tests](../tests/test_vanilla_review.py).
+
+#### Scope and presentation
+
+[Creative scope](../src/mod_orchestra/creative.py) is a per-project setting included in the consultation revision. A missing setting means Medium. Changing scope leaves the plan, creative decisions and spending controls intact. SPEC and CHAT dispatch read the active scope. The controller accepts one structured question with two bounded text alternatives. Minimal rejects optional improvements. Medium accepts one per proposal and always keeps the original direction available. Custom permits continued exploration. Free-text replies remain available at every scope.
+
+The UI stores question text and options in chat history. Selecting a ship edits the composer. Only Send requests a provider turn. The Both control requires compatible alternatives. CSS animates the other ship departing on a single choice. Reduced motion preserves both images with selection styling and accessible button states. See [controller tests](../tests/test_creative_scope.py) and [interaction tests](../tests/ui/creative-scope.test.mjs).
+
+#### Player-facing change plans
+
+The Coordinator describes each creator goal in the same handoff as the development plan. A simple outcome such as “Press jump again in midair to jump a second time” can cover several steps. The summary should mention meaningful trade-offs and the specific change the creator requested. For example, a repair method usually belongs under Details, but becomes the summary when the creator asks to change repairs.
+
+The optional `plan.outcomes` list links each short `summary` and optional `details` to one or more numbered `steps`. The controller checks limits and step coverage. Older plans and plans with unusable presentation data fall back to the existing result and steps. Coverage checks cannot prove that a summary describes every consequence correctly. The full step list remains available for inspection. Only the original actions define the work. Selecting a revision, approving a run, and verifying gameplay remain separate decisions.
+
+#### Preserving a pending plan
+
+The project chat uses the same composer before and after a proposal. A visible plan gives the transcript and plan their own reading areas. The revision view leads with the proposed version. The current plan remains available for comparison. Layout changes do not select a revision, send a message or authorize execution. The floating chat on other project tabs reuses the conversation controls.
+
+For an unlaunched change plan, [chat](../src/mod_orchestra/chat.py) keeps the original during clarification and stores the proposed revision separately. A pending review blocks Launch. The creator can return to the original during clarification. Once a complete replacement is ready, the UI also offers **Use revised plan**. The review endpoint checks the displayed revision and the current project state, revalidates a replacement and records the choice locally. Neither decision runs the plan. An unfinished launched plan retains its existing progress and retry controls. See [chat tests](../tests/test_chat.py).
+
+### Component relationships behind chat (MOD-01)
+
+The decorative desktop background reuses the map response already loaded by the project view. It has no interaction, storage or additional network requests. Its rendering must not change the map layout, project data or approval state.
+
+[Composition](../src/mod_orchestra/composition.py) builds a schema-versioned component index alongside the visual map. Exact local IDs stay scoped to the project. A material can appear as one card while its sword and helmet have distinct targets, recipe edges and generated file references. The index distinguishes generator defaults, shared properties and worker-reported behavior. The world generation view reads the active spec. Ore declarations include the intended biome targets and their placed and configured feature files. Declarations alone establish no in-game result.
+
+An optional `derived_from` on a feature names existing dependencies. A successful worker can report categories, dependencies, trigger, effect, exit condition and saved-data version for its targets and outputs. These bounded facts live in controller events. Rebuilding the projection restores them after reopening. Similar names suggest a possible family but never authorize changes to its members. Private map layout and user tags stay out of prompts. The index revision identifies this projection, independently of any build hash or migration evidence. See [component tests](../tests/test_composition.py).
+
+### Reviewed plan execution (AUTO-01)
+
+The [provider registry](../src/mod_orchestra/provider.py) declares execution, coding, design, attachments and supported plan actions. The settings API exposes those capabilities to the UI. The controller checks the actual provider again at dispatch. Unknown adapters get no access. A new adapter needs an explicit registration and matching execution path. Claude Code continues to use role-specific tools. For reviewed providers, the chat can explain an unavailable CLI, a mixed plan, or a source file problem before Launch or Resume.
+
+The [planner](../src/mod_orchestra/ask.py) validates step IDs and earlier dependencies before creating work. Plans above 32 steps need an explicit split. The [runner](../src/mod_orchestra/plan_run.py) binds the direct-provider review to the project workspace, specification, plan, provider and role models. It follows the approved tasks and their associated follow-ups. Pausing and resuming require no new plan. Resume consumes a fresh review.
+
+Each direct-provider review covers at most 12 worker calls. Before each subsequent call the controller checks elapsed time against one hour and reported costs against the chosen USD threshold. The last call can exceed either threshold. Unknown cost, failure, a decision, or changed inputs stop further calls. The runner grants no build, installation or Minecraft permissions. Antigravity and Gemini still use the mediated designer review for each supported assignment. See [plan execution tests](../tests/test_plan_run.py).
+
+Antigravity also supports plans consisting entirely of `feature` and `change` steps without attachments or references. Each bounded Launch or Resume covers one CLI invocation per remaining step, up to 12. The controller checks elapsed time against one hour between steps. Unknown cost is expected in this mode. The [coding bridge](../src/mod_orchestra/code_bridge.py) supplies eligible tracked mod source and paths to an isolated text session. The next step must match the expected result of the previous local write. Stop on a failed step, unexpected input change or permission request. Never extend consent to new follow-ups or retries. Generic coder dispatch stays closed for this provider. See [coding plan tests](../tests/test_agy_plan.py) and [consent tests](../tests/ui/agy-plan.test.mjs).
+
+The [Fabric integration layer](../src/mod_orchestra/fabric_integrations.py) handles additive vanilla tags for reviewed coding steps. The proposal names an allowed tag and local IDs. BlockMinion verifies the matching item model, blockstate or enchantment resource and merges new entries into its own tracked data files. The provider receives no raw vanilla tag documents or general-purpose write access to another namespace. An accepted file change still needs a build and gameplay testing.
+
+For eligible coding reviews, both the runtime capability and the offer must permit Fabric hooks. The model proposes the minimum scope required by the step. The controller validates the requested side and registers package-local Mixins only after the creator grants permission for that attempt. BlockMinion maintains the descriptor locally. The adapter cannot submit a replacement descriptor, alter dependencies or enable raw CLI tools. See [execution approvals](EXECUTION_APPROVALS.md#restricted-providers-and-3d-design).
+
+### Coding response validation
+
+The [coding bridge](../src/mod_orchestra/code_bridge.py) accepts a single JSON proposal. It can remove a leading byte order mark and a single surrounding Markdown fence with an optional JSON label. This normalization applies only to the envelope. The controller validates proposed JSON resources separately before writing files. It never guesses missing braces, chooses between competing objects or rewrites Java string escapes.
+
+Parsing errors distinguish the proposal, a proposed resource by position, and local metadata. Diagnostics use predefined categories and numeric positions where available. They omit source excerpts, field names, paths and raw exception messages. A retry uses a fresh response and starts at the first unfinished step. The [recovery test](../tests/test_agy_plan.py) covers two failures at step eight followed by completion of the remaining steps.
+
+### Choosing how to extend Minecraft 1.21.1
+
+For a permission request, normalize line wrapping and inline emphasis before checking the plain-text explanation. Allow 1,200 characters for a single scope or 600 each for two distinct reasons. Reject oversized explanations intact to avoid hiding part of the decision. A rejected explanation grants no permission. The [step 7 regression](../tests/test_agy_plan.py) exercises recovery from a previously failed attempt.
+
+Prefer resources, tags, item methods and [Fabric events](https://docs.fabricmc.net/1.21.1/develop/events/) before changing vanilla execution. For example, [UseItemCallback](https://maven.fabricmc.net/docs/fabric-api-0.116.17+1.21.1/net/fabricmc/fabric/api/event/player/UseItemCallback.html) runs before the spectator check. Respect hand priority and return control to vanilla for interactions the mod does not handle. Ordinary cooldown ticks and HUD feedback can use server tick and client rendering events.
+
+For the Ovis barrier, [ALLOW_DAMAGE](https://maven.fabricmc.net/docs/fabric-api-0.116.17+1.21.1/net/fabricmc/fabric/api/entity/event/v1/ServerLivingEntityEvents.html) cancels a whole hit before mitigation. [AFTER_DAMAGE](https://maven.fabricmc.net/docs/fabric-api-0.116.17+1.21.1/net/fabricmc/fabric/api/entity/event/v1/ServerLivingEntityEvents.AfterDamage.html) observes nonfatal hits after damage. Neither alone implements partial absorption after shield blocking but before armor. If a targeted Mixin is necessary, use common for shared gameplay code, client for client-only rendering and both only for independent needs on both sides. A proposal is not runtime evidence. Verify actual target methods, ordering, multiplayer behavior and mod compatibility in isolation.
+
+### Isolated updates (EDIT-01)
+
+[New update](../src/mod_orchestra/update_drafts.py) starts from a verified current build and a confirmed version and revision. The controller copies working files to a private workspace, bumps the mod version and switches active project state in SQLite. Project and registry IDs stay fixed. The draft excludes old builds, caches and game saves. It cannot inherit execution approvals or verification. The original workspace stays in place. Mutating project requests carry the active workspace identity so a stale tab can be rejected.
+
+Discard requires a current draft review and confirmation. The controller restores the original records, verifies the saved files and removes only the selected draft after successful restoration. A missing or altered original keeps the draft available. If only the toolchain changed, the saved version returns with a rebuild required. This operation cannot certify compatibility with an existing server or world. See [draft tests](../tests/test_update_drafts.py) and [UI tests](../tests/ui/update-draft.test.mjs).
+
 ### Language of the initial flow
 
 The [web client](../src/mod_orchestra/static/app.js) defaults to English regardless of browser locale. Only an explicit choice writes `en` or `es` to `blockminion.language` in local storage for this origin. An invalid or unavailable preference falls back to English. If storage is blocked, switching still works for the current page. The home, projects and settings controls share one selection and update the document language in place. A language change does not submit project data, change the provider or rewrite the stored conversation. Names, messages, agent questions and technical output keep their original text. The language controls cover the initial flow. Advanced editors and raw diagnostics still contain English text.
 
 ### Project view and release checks (UI-02, UI-03)
+
+The Test action can start a reviewed incremental build when the output is missing or stale. The UI follows the specific job and refreshes the release decision before offering a separate client confirmation. A failed build, changed project or mismatched output stops the handoff. The standalone build action ends at the build result. Client launch retains the compilation guard.
+
+The Features projection combines spec entries with tracked additions. Registry evidence can classify generic entries for display, with a block and its inventory item sharing one row. The projection leaves ownership and the saved spec intact. Standalone mechanics stay in Other content. The mob gallery separates installed appearance and animation names from historical preview files.
 
 Both drafts and generated projects open in chat. The project response contains the current version, job, guidance, approvals with expiry and applicability, and a release decision for Test and Package. The single working version comes from the project, never from an arbitrary path supplied by the page. Earlier projects remain accessible. An old build record may require a fresh reviewed build.
 

@@ -30,7 +30,14 @@ const Dlg = (() => {
       fields.forEach((f, i) => {
         const wrap = kitEl("label", null, "dlg-field");
         if (f.label) wrap.append(kitEl("span", f.label, "dlg-label"));
-        const c = f.multiline ? kitEl("textarea") : kitEl("input"); if (!f.multiline) c.type = f.type || "text";
+        const c = kitEl(f.options ? "select" : f.multiline ? "textarea" : "input");
+        if (f.options) {
+          for (const [value, label] of f.options) {
+            const option = kitEl("option", label);
+            option.value = value;
+            c.append(option);
+          }
+        } else if (!f.multiline) c.type = f.type || "text";
         if (f.multiline) c.rows = f.rows || 3;
         c.value = f.value == null ? "" : String(f.value); if (f.placeholder) c.placeholder = f.placeholder; c.id = "dlg-f-" + i; c.name = f.name;
         wrap.append(c); if (f.help) wrap.append(kitEl("span", f.help, "dlg-help"));
@@ -97,7 +104,7 @@ const promptBox = async (message, value = "", o = {}) => {
                              fields: [{ name: "v", value, multiline: o.multiline != null ? o.multiline : (String(value).length > 70 || String(message).length > 140), placeholder: o.placeholder, required: !!o.required, label: o.label }] });
   return r === null ? null : r.v;
 };
-// several fields at once: fields = [{name, label, value, multiline, placeholder, help, required}]; resolves {name: text} or null
+// fields = [{name, label, value, multiline, options: [[value, label]], placeholder, help, required}]
 const formBox = (o) => Dlg.show({ ...o, cancelValue: null });
 // alert(): resolves when closed
 const noticeBox = (message, o = {}) => Dlg.show({ title: o.title || "Notice", message, ok: "OK", hideCancel: true });
@@ -118,14 +125,15 @@ const Guard = (() => {
   const keyOf = (n) => { if (n.id) return n.id; const sel = `${n.tagName.toLowerCase()}${classes(n).map((c) => "." + c).join("")}`; let i = -1; try { i = [...document.querySelectorAll(sel)].indexOf(n); } catch (e) { /* unkeyable: no scroll restore for it */ } return `${sel}#${i}`; };
   const detailsKey = (d) => d.id || (d.querySelector("summary") ? d.querySelector("summary").textContent.trim() : "");
   function snapshot() {
-    const scopes = [...document.querySelectorAll("#view-project *")].filter((n) => n.scrollTop > 0).map((n) => [keyOf(n), n.scrollTop]);
+    // Chat restores its own plan scroll and disclosures, keyed by turn and revision.
+    const scopes = [...document.querySelectorAll("#view-project *")].filter((n) => n.scrollTop > 0 && !n.closest("#chat-plan")).map((n) => [keyOf(n), n.scrollTop]);
     const a = document.activeElement;
     return { x: window.scrollX, y: window.scrollY, inner: scopes, open: [...document.querySelectorAll("#view-project details[open]")].map(detailsKey), focus: a && a.id ? a.id : null, height: document.documentElement.scrollHeight };
   }
   // the page keeps its height while the contents are rebuilt, so the browser never clamps the scroll position to the top
   function hold(snap) { document.body.style.minHeight = snap.height + "px"; }
   function restore(snap) {
-    for (const d of document.querySelectorAll("#view-project details")) if (snap.open.includes(detailsKey(d))) d.open = true;
+    for (const d of document.querySelectorAll("#view-project details")) if (!d.dataset.brief && snap.open.includes(detailsKey(d))) d.open = true;
     for (const [key, top] of snap.inner) { const n = [...document.querySelectorAll("#view-project *")].find((x) => keyOf(x) === key); if (n) n.scrollTop = top; }
     window.scrollTo(snap.x, snap.y);
     if (snap.focus && document.getElementById(snap.focus) && document.activeElement !== document.getElementById(snap.focus)) document.getElementById(snap.focus).focus();
