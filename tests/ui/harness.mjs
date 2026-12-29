@@ -16,10 +16,13 @@ const freePort = () => new Promise((resolve, reject) => { const s = net.createSe
 
 export async function startServer() {
   const home = mkdtempSync(path.join(tmpdir(), 'orchestra-ui-'));
-  const env = {...process.env, CRAFTCTL_HOME: home, BROWSER: 'true', PYTHONUNBUFFERED: '1'};
+  const env = {...process.env, CRAFTCTL_HOME: home, PYTHONUNBUFFERED: '1'};
   execFileSync(PY, [path.join(ROOT, 'tests/ui/seed.py')], {env, cwd: ROOT, stdio: ['ignore', 'inherit', 'inherit']});
   const port = await freePort();
-  const child = spawn(PY, ['-m', 'mod_orchestra.cli', 'ui', '--port', String(port)], {env, cwd: ROOT});
+  // Keep the real CLI and server, but never open a browser for a disposable jsdom home.
+  // BROWSER alone does not suppress the Windows default browser.
+  const start = 'import webbrowser; webbrowser.open = lambda *a, **kw: False; from mod_orchestra.cli import main; raise SystemExit(main())';
+  const child = spawn(PY, ['-c', start, 'ui', '--port', String(port)], {env, cwd: ROOT});
   let log = '';
   const url = await new Promise((resolve, reject) => {
     const timer = setTimeout(() => reject(new Error('the UI server did not start:\n' + log)), 30000 * SLOW);

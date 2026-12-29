@@ -91,6 +91,57 @@ class UiApi(unittest.TestCase):
         workflow.generate_project(self.store, pid)
         return "/api/project/" + pid
 
+    def test_sample_selection_is_local_reversible_and_version_bound(self):
+        from mod_orchestra import chat
+        pid = "pilot_mod"
+        path = self.generated_release(pid)
+        steps = [{"action": "feature", "title": name, "text": f"Add {name}"} for name in ("Ring", "Wand")]
+        chat.receive(self.store, pid, pid + ":CHAT:1", {"reply": "Review", "plan": {"steps": steps}})
+        view = self.call(path + "/chat")[1]
+        endpoint = path + "/chat-sample"
+        choice = {"action": "split", "through": 1, "revision": view["sample"]["revision"]}
+        self.assertEqual(self.call(endpoint, choice, origin=False)[0], 403)
+        self.assertEqual(self.call(endpoint, dict(choice, through=True))[0], 400)
+        self.assertEqual(self.call(endpoint, choice)[0], 200)
+        self.assertEqual(self.call(endpoint, choice)[0], 400)
+        selected = self.call(path + "/chat")[1]["sample"]
+        self.assertEqual(selected["phase"], "selected")
+        self.assertEqual(len(chat.current_plan(self.store, pid)["steps"]), 1)
+        restore = {"action": "restore", "revision": selected["revision"]}
+        self.assertEqual(self.call(endpoint, restore)[0], 200)
+        plan = chat.current_plan(self.store, pid)
+        self.assertEqual(len(plan["steps"]), 2)
+        self.assertIsNone(plan["launched"])
+
+    def test_current_delivery_download_and_world_review_require_matching_inputs(self):
+        import hashlib
+        import io
+        import zipfile
+        from release_fixture import synthetic_build
+        pid = "export_mod"
+        path = self.generated_release(pid)
+        synthetic_build(self.store, pid)
+        release = self.call(path)[1]["release"]
+        bundle = path + "/package-bundle"
+        info = {k: release[k] for k in ("version", "revision")}
+        self.assertEqual(self.call(bundle, dict(info, language="xx"))[0], 400)
+        self.assertEqual(self.call(bundle, dict(info, revision="old", language="es"))[0], 400)
+        origin = f"http://127.0.0.1:{self.port}"
+        headers = {"Authorization": "Bearer " + self.token_holder["t"],
+                   "Origin": origin, "Content-Type": "application/json"}
+        req = urllib.request.Request(origin + bundle, json.dumps(dict(info, language="es")).encode(), headers)
+        with urllib.request.urlopen(req) as response:
+            self.assertEqual(response.getheader("Content-Type"), "application/zip")
+            self.assertEqual(response.getheader("Cache-Control"), "no-store")
+            with zipfile.ZipFile(io.BytesIO(response.read())) as files:
+                self.assertIn("INSTALAR.txt", files.namelist())
+                manifest = json.loads(files.read("release.json"))
+                jar, = [s for s in files.namelist() if s.endswith(".jar")]
+                self.assertEqual(manifest["sha256"], hashlib.sha256(files.read(jar)).hexdigest())
+        check = {"revision": info["revision"], "confirmed": True, "action": "check"}
+        self.assertEqual(self.call(path + "/rehearse-update", check)[0], 400)  # no active draft
+        self.assertEqual(self.call(path + "/rehearse-update", dict(check, confirmed=1))[0], 400)
+
     def test_update_draft_api_rejects_stale_project_and_task_actions(self):
         from release_fixture import synthetic_build
         pid = "update_mod"

@@ -1,7 +1,7 @@
 """User-started batches use the real controller with local, scripted worker handoffs."""
 from unittest.mock import patch
 
-from mod_orchestra import ask, chat, dispatch, feedback, modeledit, plan_run
+from mod_orchestra import ask, chat, dispatch, feedback, modeledit, plan_run, playable_sample
 from mod_orchestra.conversation import ConversationTransaction
 from mod_orchestra.provider import FakeProvider
 from mod_orchestra.state import StateError, Store
@@ -52,6 +52,181 @@ class PlanRun(models.Base):
 
     def execute(self, payload, resume=False):
         return plan_run.run(self.store, PID, *self.prepare(payload, resume))
+
+    def sample(self):
+        return chat.view(self.store, PID)["sample"]
+
+    def choose(self, action, **fields):
+        return playable_sample.decide(self.store, PID, {"action": action, "revision": self.sample()["revision"], **fields})
+
+    def test_free_text_sample_preference_follows_creator_and_selected_plan(self):
+        first = ("Add five Ovis weapons. I want to test the Ovis Dagger first as a playable sample "
+                 "before implementing the remaining weapons.")
+        self.store.chat_add(PID, "user", first)
+        chat.receive(self.store, PID, "question", {"reply": "Which material?"})
+        self.store.chat_add(PID, "user", "Use Ovis Ingots.")
+        self.propose(changes(6))
+        self.store = Store(self.db)
+        self.assertTrue(self.sample()["recommended"])
+        self.assertTrue(self.sample()["sample_first"])
+        self.choose("split", through=2)
+        self.choose("restore")
+        self.assertTrue(self.sample()["recommended"])
+
+        def revise(text, decision="replace"):
+            self.store.chat_add(PID, "user", text)
+            chat.receive(self.store, PID, "updated", {"reply": "Try a sample first",
+                         "plan": {"steps": changes(6), "sample_first": True}})
+            review = chat.view(self.store, PID)["review"]
+            chat.review_decision(self.store, PID, {"decision": decision, "revision": review["revision"]})
+
+        revise("Make it blue.")
+        self.assertTrue(self.sample()["recommended"])
+        revise("Skip the sample.", "keep")
+        self.assertTrue(self.sample()["recommended"])
+        revise("I don't want to test the dagger first.")
+        self.assertFalse(self.sample()["recommended"])
+        revise("Quiero probar la daga primero.")
+        self.assertTrue(self.sample()["recommended"])
+        revise("Sin muestra jugable, por favor.")
+        self.assertFalse(self.sample()["recommended"])
+        self.assertIsNone(chat.current_plan(self.store, PID)["launched"])
+        self.assertEqual(self.provider.envelopes, [])
+
+    def test_legacy_sample_request_is_bound_to_original_proposal(self):
+        self.store.chat_add(PID, "user", "Primero quiero probar el escudo.")
+        self.propose(changes(3))
+        legacy = chat.current_plan(self.store, PID)
+        self.assertTrue(legacy.pop("sample_first"))
+        self.store.set_setting(PID, chat.PLAN_KEY, legacy)
+        self.store.chat_add(PID, "user", "Skip the sample.")
+        self.assertTrue(self.sample()["recommended"])
+        self.choose("split", through=1)
+        self.choose("restore")
+        self.assertTrue(self.sample()["recommended"])
+        chat.discard(self.store, PID)
+        self.store.chat_add(PID, "user", "Change the sword.")
+        chat.receive(self.store, PID, "new", {"reply": "Try a sample first",
+                     "plan": {"steps": changes(3), "sample_first": True}})
+        self.assertFalse(self.sample()["recommended"])
+
+    def test_declined_sample_does_not_get_promoted_even_for_long_plan(self):
+        self.store.chat_add(PID, "user", "Do not create a playable sample first.")
+        self.propose(changes(9))
+        self.assertFalse(self.sample()["recommended"])
+        self.assertTrue(self.sample()["options"])
+
+    def test_sample_preference_ignores_questions_and_unrelated_testing(self):
+        for text, expected in (
+            ("Can we start with a sample?", True),
+            ("Dame una pequeña muestra de las armas.", True),
+            ("What is a playable sample?", None),
+            ("¿Qué es una muestra jugable?", None),
+            ("Test the first-person camera.", None),
+            ("I want a playable sample. Actually, skip the sample.", False),
+            ("No quiero probar la daga primero.", False),
+        ):
+            with self.subTest(text=text):
+                self.assertIs(playable_sample._intent([{"role": "user", "text": text, "meta": {}}]), expected)
+
+    def test_sample_only_queues_reviewed_work_then_requires_a_current_build_and_a_fresh_launch(self):
+        from release_fixture import fake_jdk, synthetic_build
+        self.enterContext(fake_jdk())
+        steps = changes(9)
+        for i, s in enumerate(steps, 1):
+            s.update(step=i * 10, after=[(i - 1) * 10] if i > 1 else [])
+        chat.receive(self.store, PID, "m_mod:CHAT:1", {"reply": "Try the gem first", "plan": {
+            "steps": steps, "outcomes": [
+                {"summary": "First experiment", "steps": [10, 20]},
+                {"summary": "Full set", "steps": [30, 40, 50, 60, 70, 80, 90]}]}})
+        full = self.review()
+        sample = self.sample()
+        self.assertTrue(sample["recommended"])
+        self.assertEqual(sample["options"], [{"through": 2, "summary": "First experiment"}])
+        for bad in [1, 3, 9, True, 2.0]:
+            with self.assertRaises(InputError):
+                self.choose("split", through=bad)
+        self.choose("split", through=2)
+        self.assertEqual(self.sample()["remaining"], ["Full set"])
+        with self.assertRaises(StateError):
+            self.prepare(full)
+        launch = self.review()
+        self.assertEqual(self.sample()["phase"], "selected")
+        out = self.execute(launch)
+        self.assertEqual(len(out["runs"]), 2)
+        self.assertEqual(len([t for t in self.store.tasks(PID) if ":CHANGE:" in t["id"]]), 2)
+        self.store = Store(self.db)
+        self.assertEqual(self.sample()["phase"], "build")
+        self.assertIsNone(chat.receive(self.store, PID, "m_mod:CHAT:2", {
+            "reply": "start over", "plan": {"steps": changes(3)}})["plan"])
+        with self.assertRaises(StateError):
+            self.choose("accept", confirmed=True)
+        synthetic_build(self.store, PID)
+        self.assertEqual(self.sample()["phase"], "ready")
+        with self.assertRaises(InputError):
+            self.choose("accept", confirmed=1)
+        stale = {"action": "accept", "confirmed": True, "revision": self.sample()["revision"]}
+        synthetic_build(self.store, PID)
+        with self.assertRaises(StateError):
+            playable_sample.decide(self.store, PID, stale)
+        self.choose("accept", confirmed=True)
+        rest = chat.current_plan(self.store, PID)
+        self.assertIsNone(rest["launched"])
+        self.assertEqual(len(self.provider.envelopes), 2)
+        self.assertEqual([s["text"] for s in rest["steps"]], [s["text"] for s in changes(9)[2:]])
+        self.assertEqual(rest["steps"][0]["after"], [])
+        self.assertEqual(rest["steps"][1]["after"], [1])
+        self.assertEqual(rest["outcomes"][0]["steps"], list(range(1, 8)))
+        with self.assertRaises(StateError):
+            self.prepare(launch)
+        with self.assertRaises(StateError):
+            playable_sample.decide(self.store, PID, stale)
+        self.assertEqual(len(self.execute(self.review())["runs"]), 7)
+        self.assertEqual(len(self.provider.envelopes), 9)
+
+    def test_sample_restore_and_stop_never_queue_held_steps(self):
+        self.propose(changes(3))
+        selection = {"action": "split", "revision": self.sample()["revision"], "through": 1}
+        playable_sample.decide(self.store, PID, selection)
+        with self.assertRaises(StateError):
+            chat.discard(self.store, PID)
+        self.assertIsNone(chat.view(self.store, PID)["editor"])
+        self.choose("restore")
+        with self.assertRaises(StateError):
+            playable_sample.decide(self.store, PID, selection)
+        self.assertEqual(len(chat.current_plan(self.store, PID)["steps"]), 3)
+        self.choose("split", through=1)
+        self.execute(self.review())
+        self.choose("stop", confirmed=True)
+        self.assertIsNone(self.sample())
+        self.assertEqual(len(self.provider.envelopes), 1)
+        self.assertEqual(len(chat.current_plan(self.store, PID)["steps"]), 1)
+        self.assertNotIn("sample_hold", chat.current_plan(self.store, PID))
+        self.propose(changes(2))
+        self.assertIsNone(chat.current_plan(self.store, PID)["launched"])
+
+    def test_sample_with_a_skipped_step_cannot_expand(self):
+        self.propose(changes(3))
+        self.choose("split", through=2)
+        self.cost = None
+        self.execute(self.review())
+        self.assertEqual(self.sample()["phase"], "running")
+        with self.assertRaises(StateError):
+            self.choose("accept", confirmed=True)
+        plan = chat.view(self.store, PID)["plan"]
+        chat.skip_step(self.store, PID, 2, revision=plan["skip_revision"])
+        self.assertEqual(self.sample()["phase"], "incomplete")
+        with self.assertRaises(StateError):
+            self.choose("accept", confirmed=True)
+        self.choose("stop", confirmed=True)
+        self.assertIsNone(self.sample())
+
+    def test_sample_never_splits_research_from_the_work_that_uses_it(self):
+        self.propose([{"action": "research", "text": "Investigate moon colors"}, *changes(1),
+                      changes(1)[0] | {"references": [1]}, *changes(1)])
+        self.assertEqual([o["through"] for o in self.sample()["options"]], [3])
+        self.choose("split", through=3)
+        self.assertEqual(chat.current_plan(self.store, PID)["steps"][2]["references"], [1])
 
     def test_nine_steps_including_3d_and_its_new_coder_follow_up_run_in_order(self):
         self.store.add_task(PID, "m_mod:A", "coder", "unrelated work")

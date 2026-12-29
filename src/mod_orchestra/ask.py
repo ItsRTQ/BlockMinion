@@ -30,6 +30,8 @@ Actions and their fields:
 - change: {"card": an existing card id, "cards": [more card ids, optional], "text": what to change}   (any behaviour, mechanic, or fix on
   something that exists; list every card the same change applies to, so the coder does it once and consistently)
 - feature: {"title": short, "text": what it does, "acceptance": [testable sentences], "derived_from": [existing local card or piece IDs, optional]}
+  For a new variant of an earlier feature's shared Java base class, set "reuse_base" to that earlier step number,
+  include it in "after" and write "register <mod_id>:<variant_id>" in text. This is not a recipe ingredient.
 - make_3d: {"kind": "item|block|projectile", "target": id, "text": notes for the designer}
 - animate: {"kind": "item|mob|block|projectile", "target": id, "anims": [{"name": snake, "what": ..., "when": ..., "loop": bool}]}
   (moments the code lacks are sent to a coder first by the controller; you need not add a change step for that)
@@ -64,10 +66,15 @@ def assignment_problems(store: Store, pid: str, steps: list[dict]) -> list[str]:
     """Check the whole plan before it can queue work or stage a model edit."""
     from .modeledit import latest_model_event
     from .research import MAX_REFS_PER_STEP
+    from .shared_base import contract
 
     problems, targets, research = [], set(), set()
     for i, step in enumerate(steps, 1):
         action = str(step.get("action", "")).lower()
+        try:
+            contract(pid, steps, step)
+        except InputError as exc:
+            problems.append(f"step {i}: {exc}")
         refs = step.get("references", [])
         if (not isinstance(refs, list) or len(refs) > MAX_REFS_PER_STEP
                 or any(type(k) is not int for k in refs)):
@@ -150,6 +157,7 @@ def apply_plan(store: Store, pid: str, task_id: str, handoff: dict, *, reviewed_
     from .model3d import request_item3d, request_proj3d
     from .modeledit import request_model_edit
     from .modmap import request_change, request_feature
+    from .shared_base import contract
     raw = handoff.get("plan")
     if not isinstance(raw, list) or not raw:
         raise InputError("the planner returned no plan")
@@ -170,8 +178,15 @@ def apply_plan(store: Store, pid: str, task_id: str, handoff: dict, *, reviewed_
                 bases = step.get("derived_from", [])
                 if not isinstance(bases, list) or any(not isinstance(cid, str) for cid in bases):
                     raise InputError("derived_from must list existing component IDs")
+                reuse = contract(pid, raw, step)
+                if reuse:
+                    bases = [*bases, reuse[0]]
+                    origin = f"{pid}:FEATURE:{reuse[0]}"
+                    if origin not in after and any(origin in tasks for tasks in created.values()):
+                        after.append(origin)
                 tid = request_feature(store, pid, title=str(step.get("title") or step.get("text", ""))[:80], description=str(step.get("text", "")),
                                       acceptance=[str(a) for a in (step.get("acceptance") or [])],
+                                      reuse=reuse,
                                       derived_from=list(dict.fromkeys(bases)), after=after or None)["task"]; tids = [tid]
             elif action == "make_3d":
                 kind, target, notes = str(step.get("kind", "item")), str(step.get("target", "")), str(step.get("text", ""))

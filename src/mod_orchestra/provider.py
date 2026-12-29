@@ -161,6 +161,7 @@ class TaskEnvelope:
     check_design: Callable[[], None] | None = None  # recheck consent before each paid call and before promotion
     check_code: Callable[[], None] | None = None  # bound only by a reviewed coding step
     hook_side: str | None = None  # supplied by the creator for this step only
+    shared_base: tuple[str, str] | None = None  # approved Java path and planned variant ID
 
 
 @dataclass

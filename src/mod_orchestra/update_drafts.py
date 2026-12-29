@@ -53,7 +53,10 @@ def view(store: Store, pid: str, release: dict) -> dict:
         # messages and changes saved from another tab while the dialog is open.
         latest = con.execute("SELECT (SELECT MAX(id) FROM events WHERE project_id=?),"
                              "(SELECT MAX(id) FROM chat WHERE project_id=?)", (pid, pid)).fetchone()
-        return {**draft, "revision": Store.digest("discard", {"draft": draft, "latest": tuple(latest)})}
+        from . import rehearsal
+        public = {k: draft[k] for k in ("key", "base_version", "base_revision", "version")}
+        return {**public, "revision": Store.digest("discard", {"draft": draft, "latest": tuple(latest)}),
+                "rehearsal": rehearsal.view(scoped, pid, draft, release)}
 
 
 def _copy(source: Path, target: Path, version: str, key: str) -> None:
@@ -105,6 +108,9 @@ def start(store: Store, pid: str, *, version: str, revision: str, confirmed: boo
             raise StateError("The selected release changed. Review it again.")
         key = secrets.token_hex(8)
         draft = {"key": key, "base_version": version, "base_revision": revision, "version": _next_version(version)}
+        from . import rehearsal
+        draft["base_jar"] = outputs["artifact_sha256"]
+        draft["base_run"] = rehearsal.source_run(store, pid, Path(source["root"]))
         root = _path(pid, key)
         root.parent.mkdir(parents=True, exist_ok=False)
         try:

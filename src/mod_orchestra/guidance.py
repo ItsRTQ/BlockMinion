@@ -35,6 +35,7 @@ def stage_of(store: Store, pid: str, proj: dict, tasks: list[dict], levels: set[
 
 def guidance(store: Store, pid: str, *, release=None, approvals=None) -> dict:
     from .build import release_state, approval_current
+    from .rehearsal import launch_binding
     proj = store.project(pid)
     tasks = store.tasks(pid)
     root = Path(proj["root"])
@@ -71,6 +72,10 @@ def guidance(store: Store, pid: str, *, release=None, approvals=None) -> dict:
                 "steps": [], "busy": True, "questions": questions, "levels": sorted(levels), "cost_usd": cost, "runs": len(runs),
                 "autopilot": autopilot_policy(store, pid)}
 
+    # A prior server boot stays valid evidence. A prepared copy still needs
+    # its own approval, bound to this release just like the eventual launch.
+    replay = (release["package"]["enabled"] and release.get("revision")
+              and launch_binding(store, pid, release, "runServer"))
     if stage == "idea":
         step("Explore the idea and draft a plan", "agent", action="dispatch", payload={"task": f"{pid}:SPEC"},
              detail="One provider request combines coordination and interpretation. You choose which suggestions to include and review the plan before generation.")
@@ -100,10 +105,10 @@ def guidance(store: Store, pid: str, *, release=None, approvals=None) -> dict:
             step("Grant the pending build approval", "user", action="decide", payload={"approval_id": pending[0]["id"], "grant": True}, detail=pending[0]["description"])
         else:
             step("Request a build approval", "user", action="request-build", detail="One-use approval; Gradle is executable project code.")
-    elif stage == "server":
+    elif stage == "server" or replay:
         gt_granted = [a for a in granted if a["kind"] == "run_gametests"]
         gt_pending = [a for a in pending if a["kind"] == "run_gametests"]
-        if "GAMETEST_PASS" not in levels:
+        if not replay and "GAMETEST_PASS" not in levels:
             if gt_granted:
                 step("Run the mod's GameTests", "controller", action="gametest", payload={"approval_id": gt_granted[0]["id"]}, detail="Headless test server; generated checks plus any tests written for custom features. Records GAMETEST_PASS or opens a repair.")
             elif gt_pending:
@@ -162,7 +167,8 @@ def guidance(store: Store, pid: str, *, release=None, approvals=None) -> dict:
              detail="Chains interpreter → coder → designer → debugger automatically. Stops at every gate (approval, question, unrepairable failure) or when the budget is hit.")
     last = runs[-1] if runs else None
     happened = (f"Last worker: {last['role']} on {last['task_id']} → {last['state']}" + (f" (${last['cost_usd']:.2f}, {int(last['duration_s'] or 0)} s)" if last.get("cost_usd") else "")) if last else "No agent has run yet."
-    return {"stage": stage, "stages": STAGES, "headline": HEADLINES[stage], "detail": happened, "steps": steps, "busy": False,
+    headline = "Test the prepared server world copy" if replay else HEADLINES[stage]
+    return {"stage": stage, "stages": STAGES, "headline": headline, "detail": happened, "steps": steps, "busy": False,
             "questions": questions, "levels": sorted(levels), "cost_usd": cost, "runs": len(runs), "autopilot": autopilot_policy(store, pid)}
 
 

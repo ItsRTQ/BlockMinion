@@ -532,6 +532,20 @@ body:has(#activity-bar:not(.hidden)) .main{padding-bottom:calc(94px + env(safe-a
 #chat-scope-hint{text-align:right;margin:3px 0 8px}
 .chat-choice{margin-top:9px}
 .plan-brief{margin:6px 0 10px;overflow-wrap:anywhere}
+.plan-sample{margin-block:12px;padding:12px 14px;background:#bc93ff12;border-inline-start:3px solid #bc93ff;border-radius:0 10px 10px 0;line-height:1.5}
+.plan-sample>strong{display:block;color:#e2cfff;margin-bottom:4px}
+.sample-buttons{display:flex;flex-wrap:wrap;gap:8px}
+.plan-sample>*+.sample-buttons{margin-top:10px}
+.sample-buttons button{min-height:36px;white-space:normal}
+.sample-buttons .primary{color:#251539;background:#d7b6ff;border-color:#d7b6ff}
+.sample-choices{min-width:0;border:0;padding:0;margin:10px 0}
+.sample-choices legend{font-weight:600;margin-bottom:8px}
+.sample-choices label{display:flex;gap:12px;padding:10px 12px;align-items:flex-start;border:1px solid var(--line);border-radius:10px;cursor:pointer;margin-top:6px}
+.sample-choices strong{display:block;color:#e2cfff}
+.sample-choices span{overflow-wrap:anywhere}
+.sample-choices input{width:1rem;height:1rem;flex:none;accent-color:#d7b6ff;margin-top:3px}
+.sample-choices label:has(:checked){border-color:#bc93ff;background:#bc93ff17}
+.sample-choices label:focus-within{outline:2px solid var(--accent);outline-offset:1px}
 .plan-outcome+.plan-outcome{margin-top:8px;padding-top:12px;border-top:1px solid var(--line)}
 .plan-outcome .plan-result{font-size:16px;line-height:1.5;max-width:65ch;margin:0}
 .plan-fold>summary{display:list-item;width:fit-content;cursor:pointer;color:#bed1e9;padding:10px 0;min-height:44px;line-height:1.5}
@@ -749,7 +763,7 @@ body:has(#view-project:not(.hidden) #tab-chat:not(.hidden) #chat-launch) #toast{
 .update-title{display:flex;flex-wrap:wrap;align-items:center;gap:4px 12px}
 .update-title h1{min-width:0}
 #update-status{font-size:12px;color:var(--accent);overflow-wrap:anywhere}
-#update-draft{min-height:34px;margin-top:4px;white-space:normal}
+#check-world,#update-draft{min-height:34px;margin-top:4px;white-space:normal}
 
 /* Keep an open change plan beside its conversation. The floating chat uses the same composer. */
 .brief-editor{display:grid;gap:14px;min-width:0}
@@ -847,3 +861,9 @@ body:has(#view-project:not(.hidden) #tab-chat:not(.hidden) #chat-launch) #toast{
 .gear-row small,.gear-comparison p span { display:block; margin-top:4px }
 .gear-comparison p { margin:0; line-height:1.45 }
 .gear-count { color:var(--muted); font-size:13px }
+
+/* The main Package action stays a direct JAR download. */
+.package-actions{display:flex;min-width:0}
+.release-tools #package-mod{border-radius:12px 0 0 12px;padding-right:10px}
+.release-tools #package-bundle{border-radius:0 12px 12px 0;border-left:0;min-width:34px;padding-inline:8px}
+.package-actions button:focus-visible{position:relative;z-index:1}

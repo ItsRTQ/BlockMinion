@@ -727,6 +727,17 @@ def dispatch(store: Store, pid: str, *, task_id: str | None = None, provider: Ag
                         envelope.extra_instructions = envelope.extra_instructions.replace(line(entry), "[attachment withheld]")
         if model_assignment is not None and assignment_state(store, pid, task_id, model_assignment) != "current":
             raise StateError("The original model edit changed. Skip that step and request a new plan.")
+        from . import code_bridge, shared_base
+        if reuse := shared_base.required(store, pid, task["id"]):
+            from .spec import read_spec
+            spec = read_spec(proj["spec"])
+            if coding:
+                _, before, _ = code_bridge._snapshot(envelope.workspace, spec)
+            else:
+                before, hashes = code_bridge.direct_source(envelope.workspace, spec, reuse[0])
+            envelope.shared_base = shared_base.resolve(reuse, before)
+            if not coding:
+                envelope.extra_instructions += "\n" + shared_base.instructions(envelope.shared_base)
         if coding:
             def check_code():
                 check_current()
@@ -741,6 +752,11 @@ def dispatch(store: Store, pid: str, *, task_id: str | None = None, provider: Ag
             check_code()
         else:
             result = provider.run(envelope, log_path)
+            if reuse and not result.errors and (result.handoff or {}).get("status") == "DONE":
+                try:
+                    code_bridge.verify_direct(envelope, spec, before, hashes, result.handoff.get("changed_files"))
+                except StateError as exc:
+                    result.errors.append(str(exc))
         if mediated and result.handoff:
             check_design()
         if coding:

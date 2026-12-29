@@ -121,6 +121,8 @@ def client_status(store: Store, pid: str, source: dict, outputs: dict, tools: di
         return failed
     approval = next((a for a in store.approvals(pid) if a["id"] == entry.get("approval_id")), None)
     args = build._launch_payload(source, outputs, tools, target, "runClient")
+    if "rehearsal" in entry:
+        args["rehearsal"] = entry["rehearsal"]
     if not approval or approval["kind"] != build.OPERATIONS["runClient"] or approval["state"] != "CONSUMED":
         return failed
     if approval["digest"] != Store.digest(approval["kind"], args):
