@@ -6,7 +6,7 @@ captures everything the worker printed, and accepts only a schema-valid handoff.
 else fails the run and returns the task to the user.
 
 v1 uses the user's installed Claude Code and subscription (`claude -p`); no API key.
-Google CLI adapters only exchange text. The controller mediates approved 3D design tasks locally.
+Google CLI adapters only exchange text. The controller mediates 3D design and reviewed Antigravity edits locally.
 """
 from __future__ import annotations
 import json
@@ -18,8 +18,10 @@ import tempfile
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from typing import Literal
 from pathlib import Path
 
+from .ask import ACTIONS
 from .broker import run_logged, controlled_env
 from .config import HOME
 from .state import StateError
@@ -30,7 +32,38 @@ RESOURCES = Path(__file__).resolve().parent / "resources" / "claude"
 AGENT_TIMEOUT = int(os.environ.get("CRAFTCTL_AGENT_TIMEOUT", "1200"))
 AGENT_MAX_TURNS = int(os.environ.get("CRAFTCTL_AGENT_MAX_TURNS", "40"))
 
-TEXT_ONLY_PROVIDERS = ("gemini-cli", "antigravity-cli")
+Access = Literal["none", "reviewed", "direct"]
+CODE_ACTIONS = ("feature", "change")
+DESIGN_ACTIONS = ("animate", "make_3d", "modify_model")
+
+
+@dataclass(frozen=True)
+class ProviderCapabilities:
+    """Routes supported by an adapter. Reviews, role checks and controller gates still apply."""
+    execution: Access = "none"
+    coding: Access = "none"
+    design: Access = "none"
+    attachments: bool = False
+    actions: tuple[str, ...] = ()
+    fabric_hooks: bool = False
+
+
+_DIRECT = ProviderCapabilities("direct", "direct", "direct", True, ACTIONS)
+_UNSUPPORTED = ProviderCapabilities()
+PROVIDER_CAPABILITIES = {
+    "claude-code": _DIRECT,
+    "gemini-cli": ProviderCapabilities("reviewed", "none", "reviewed", False, DESIGN_ACTIONS),
+    "antigravity-cli": ProviderCapabilities("reviewed", "reviewed", "reviewed", False, CODE_ACTIONS + DESIGN_ACTIONS,
+                                            fabric_hooks=True),
+    "fake": _DIRECT,  # The offline adapter also stands in for Claude in attachment tests.
+}
+
+
+def capabilities_for(name: str) -> ProviderCapabilities:
+    return PROVIDER_CAPABILITIES.get(name, _UNSUPPORTED)
+
+
+TEXT_ONLY_PROVIDERS = tuple(name for name, cap in PROVIDER_CAPABILITIES.items() if cap.execution == "reviewed")
 PLANNING_ONLY = TEXT_ONLY_PROVIDERS  # legacy settings field: no general-purpose worker tools
 PLANNING_TASKS = {"interpreter": r"SPEC", "coordinator": r"CHAT:\d+", "planner": r"ASK:\d+|PLAN"}
 DESIGN_MAX_CALLS = 4
@@ -93,12 +126,18 @@ def planning_blocked() -> dict[str, str]:
             "Select another provider in Settings. Your work is saved."}
 
 
-def require_provider_task(provider: str, project: str, task: str, role: str) -> None:
-    if provider not in TEXT_ONLY_PROVIDERS:
+def require_provider_task(provider: str, project: str, task: str, role: str, *, reviewed_code=False) -> None:
+    cap = capabilities_for(provider)
+    if cap.execution == "none":
+        raise StateError("This provider has no registered capabilities. Select a supported provider in Settings.")
+    if cap.execution == "direct":
         return
     planning = role in PLANNING_TASKS and re.fullmatch(re.escape(project) + ":(?:" + PLANNING_TASKS[role] + ")", task)
-    if not planning and not design_task(project, task, role):
-        raise StateError("This provider can only plan or design assigned 3D assets. Select Claude Code in Settings for other work.")
+    coding = (reviewed_code and cap.coding == "reviewed" and role == "coder"
+              and re.fullmatch(re.escape(project) + r":(?:FEATURE:[a-z0-9_]+|CHANGE:[a-z0-9_+]+:[1-9][0-9]*)", task))
+    if not planning and not coding and not (cap.design == "reviewed" and design_task(project, task, role)):
+        raise StateError("This provider accepts only planning or supported reviewed tasks. "
+                         "Check the chat plan or select another provider in Settings.")
     blocked = planning_blocked()
     if provider in blocked:
         raise StateError(blocked[provider])
@@ -120,6 +159,8 @@ class TaskEnvelope:
     skills: list | None = None  # the skills this run loads (skillset.for_task); None: the role's own list
     design_request: dict | None = None  # controller-only assignment and snapshots, never sent wholesale to the CLI
     check_design: Callable[[], None] | None = None  # recheck consent before each paid call and before promotion
+    check_code: Callable[[], None] | None = None  # bound only by a reviewed coding step
+    hook_side: str | None = None  # supplied by the creator for this step only
 
 
 @dataclass
@@ -199,6 +240,26 @@ Never run `craftctl approve-spec|request-build|decide|build|evidence|delete|rele
 (`craftctl chat|ask|change|animate|make-3d|modify-model|dispatch|gametest` and the like: what the CLI help marks USER-ONLY), under either
 name of the tool (`craftctl …`, `python -m mod_orchestra.cli …` or `python -m blockminion …`). Do not modify files outside this workspace.
 """
+
+def _handoff_instructions(envelope: TaskEnvelope) -> str:
+    """Keep the planning fields visible after the generic worker example."""
+    if envelope.task_id.endswith(":SPEC"):
+        contract = "Use WAITING_USER. Include spec only once the draft is settled. Never include a plan."
+    elif ":CHAT:" in envelope.task_id:
+        contract = ("Use DONE for this conversation turn. Include plan only for agreed work. Otherwise set plan to null. "
+                    "For a plan include result, outcomes (summary, details, steps) and full steps. Keep reply brief. "
+                    "Describe gameplay, with important costs and limitations in the summary.")
+    else:
+        return HANDOFF_INSTRUCTIONS
+    return HANDOFF_INSTRUCTIONS + f"""
+For this planning turn the example above shows shared fields only. {contract}
+Include reply. Leave changed_files, checks_run, needs and needs_user empty. Never start work.
+Before proposing work, check for unresolved decisions about what players can do, lose or spend.
+If two outcomes would help the creator decide, include the top-level choice described in Creative scope.
+For one missing detail use questions with a single sentence instead. In either case withhold the
+proposal until answered. When the request is clear, skip questions and choices.
+"""
+
 
 _HANDOFF_RE = re.compile(r"```handoff[ \t]*\n(.*?)```", re.S)
 
@@ -482,7 +543,7 @@ class ClaudeCodeProvider(AgentProvider):
     def run(self, envelope: TaskEnvelope, log_path: Path) -> RunResult:
         if not self.binary:
             raise StateError("Claude Code CLI (`claude`) not found on PATH. Install Claude Code or set CRAFTCTL_CLAUDE_BIN.")
-        prompt = envelope.packet + "\n" + envelope.extra_instructions + HANDOFF_INSTRUCTIONS
+        prompt = envelope.packet + "\n" + envelope.extra_instructions + _handoff_instructions(envelope)
         with tempfile.TemporaryDirectory(prefix="craftctl-run-") as td:
             tmp = Path(td)
             agents, settings, mcp = self._materialize(tmp, envelope)
@@ -587,7 +648,7 @@ class GeminiCliProvider(AgentProvider):
         if envelope.role == "designer":
             return self._design(envelope, log_path, model)
         context = (envelope.packet + "\n" + envelope.extra_instructions).replace(str(envelope.workspace), "<project>")
-        prompt = (_role_prompt(envelope.role, envelope.skills) + "\n" + redact(context) + HANDOFF_INSTRUCTIONS
+        prompt = (_role_prompt(envelope.role, envelope.skills) + "\n" + redact(context) + _handoff_instructions(envelope)
                   + "\nPlanning session with no tools or project files. Use only the supplied text. State any missing "
                     "context, including attachments you cannot inspect. Never claim to have opened a file. Return "
                     "empty changed_files, checks_run and needs, and evidence level NONE. Never run commands.")
@@ -643,7 +704,8 @@ class GeminiCliProvider(AgentProvider):
 
     def _text(self, envelope: TaskEnvelope, prompt: str, log_path: Path, model: str | None, timeout: int) -> RunResult:
         # Recheck independent global integrations for every new process, including a revision.
-        require_provider_task(self.name, envelope.project_id, envelope.task_id, envelope.role)
+        require_provider_task(self.name, envelope.project_id, envelope.task_id, envelope.role,
+                              reviewed_code=envelope.check_code is not None)
         for value in (str(envelope.workspace), str((envelope.design_request or {}).get("snapshot") or "")):
             if value:
                 for path in (value.replace("\\", "\\\\"), value.replace("\\", "/"), value):
@@ -682,7 +744,9 @@ class GeminiCliProvider(AgentProvider):
         turns = stats.get("turns")
         if type(turns) is not int or not 0 < turns < 100000:
             turns = 1
-        if envelope.role != "designer":
+        if envelope.role == "coder" and errors:
+            errors = ["Antigravity could not complete the reviewed coding step. Review the task before retrying."]
+        if envelope.role not in ("designer", "coder"):
             log_path.parent.mkdir(parents=True, exist_ok=True)
             log_path.write_text(redact(raw), encoding="utf8")
         session = rec["session_id"] if isinstance(rec["session_id"], str) else None
@@ -695,6 +759,31 @@ class AntigravityCliProvider(GeminiCliProvider):
     binary_env = "CRAFTCTL_AGY_BIN"
     model_env = "CRAFTCTL_AGY_MODEL"
     executable = "agy"
+
+    def run_reviewed_code(self, envelope: TaskEnvelope, spec, revision: str, log_path: Path):
+        from .code_bridge import run_code
+        if envelope.role != "coder" or not envelope.check_code:
+            raise StateError("Review the specific coding step before starting.")
+        require_provider_task(self.name, envelope.project_id, envelope.task_id, envelope.role, reviewed_code=True)
+        if not self.available():
+            raise StateError("Antigravity CLI is unavailable. Check Settings.")
+        model = self.model_for("coder")
+        if model and not MODEL_NAME.fullmatch(model):
+            raise StateError("Invalid provider model name")
+        called = False
+
+        def ask_text(prompt):
+            nonlocal called
+            if called:
+                raise StateError("Review this coding step before another call.")
+            called = True
+            envelope.check_code()
+            try:
+                return self._text(envelope, prompt, log_path, model, self.timeout)
+            except (OSError, ValueError) as exc:
+                raise StateError("Antigravity could not complete the coding session.") from exc
+
+        return run_code(envelope, spec, revision, envelope.check_code, ask_text, log_path)
 
     def _planning_call(self, settings: Path, prompt: str, env: dict, timeout: int) -> tuple[list[str], str]:
         # One user event, then EOF. No task file, shared server, skill expansion or permission bypass.

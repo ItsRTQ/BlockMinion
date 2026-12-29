@@ -246,6 +246,49 @@ class FreeText(Base):
 
 
 class Proposal(Base):
+    def test_rejection_hint_is_only_for_the_immediate_choice_retry(self):
+        task = "i_mod:SPEC"
+        persistent = "Preserve the original colors."
+        with self.store.tx() as con:
+            con.execute("INSERT INTO task_instructions VALUES(?,?)", (task, persistent))
+        choice = {"kind": "decision", "question": "Where does the ore appear?",
+                  "a": "Mountains", "b": "Caves", "both": True}
+
+        def ask(options):
+            data = json.loads(handoff(spec=None).split("\n")[1]) | {"choice": options}
+            worker = FakeProvider("```handoff\n" + json.dumps(data) + "\n```")
+            result = dispatch(self.store, "i_mod", task_id=task, provider=worker)
+            return result["task_state"], worker.envelopes[0].extra_instructions
+
+        self.assertEqual(ask(choice | {"b": "Mountains"})[0], "FAILED")
+        state, prompt = ask(choice)
+        self.assertEqual(state, "WAITING_USER")
+        self.assertIn("PREVIOUS ATTEMPT REJECTED", prompt)
+        self.assertNotIn("goes INSIDE", prompt)
+        self.assertEqual(self.store.task_instructions(task), persistent)
+        answer(self.store, "i_mod", "Caves")
+        worker = FakeProvider(handoff())
+        dispatch(self.store, "i_mod", task_id=task, provider=worker)
+        self.assertNotIn("PREVIOUS ATTEMPT REJECTED", worker.envelopes[0].extra_instructions)
+        self.assertIn(persistent, worker.envelopes[0].extra_instructions)
+
+    def test_answer_before_retry_clears_rejection(self):
+        task = "i_mod:SPEC"
+        dispatch(self.store, "i_mod", task_id=task, provider=FakeProvider(handoff(spec=None)))
+        self.assertIn("PREVIOUS ATTEMPT REJECTED", self.store.task_instructions(task))
+        answer(self.store, "i_mod", "Only in caves")
+        self.assertFalse(self.store.task_instructions(task))
+
+    def test_legacy_spec_only_correction_never_reaches_a_new_turn(self):
+        task = "i_mod:SPEC"
+        old = ("PREVIOUS ATTEMPT REJECTED BY THE CONTROLLER: old rejection\n"
+               "Fix exactly that. The `spec` object goes INSIDE the ```handoff JSON block.")
+        with self.store.tx() as con:
+            con.execute("INSERT INTO task_instructions VALUES(?,?)", (task, old))
+        worker = FakeProvider(handoff())
+        dispatch(self.store, "i_mod", task_id=task, provider=worker)
+        self.assertNotIn("old rejection", worker.envelopes[0].extra_instructions)
+
     def test_valid_proposal_becomes_the_draft_spec_and_waits_for_approval(self):
         fake = FakeProvider(handoff())
         out = dispatch(self.store, "i_mod", task_id="i_mod:SPEC", provider=fake)

@@ -20,6 +20,7 @@ from pathlib import Path
 from .spec import read_spec, coerce_mob_drop
 from .state import Store, StateError
 from .validation import InputError
+from .composition import REPORT, addressable_cards, component_index, context, piece_parents, record_components
 
 CARD_KINDS = ("item", "block", "mob", "material", "food", "tab", "custom")
 STATUSES = ("planned", "generated", "verified")
@@ -36,7 +37,7 @@ def _local(ident: str, mod_id: str) -> str | None:
     return ident
 
 
-def derived_cards(spec_raw: dict, workspace: Path | None) -> tuple[dict[str, dict], list[dict]]:
+def derived_cards(spec_raw: dict, workspace: Path | None, *, fold=True) -> tuple[dict[str, dict], list[dict]]:
     spec = read_spec(spec_raw)
     mod = spec.mod_id
     cards: dict[str, dict] = {}
@@ -85,10 +86,6 @@ def derived_cards(spec_raw: dict, workspace: Path | None) -> tuple[dict[str, dic
         for ing in inputs:
             src = _local(ing, mod) or "vanilla:" + ing
             edges.append({"from": src, "to": res, "kind": kind, "label": r.id})
-    # pieces of a material fold into the set node
-    piece_of = {p: m.identifier for m in spec.materials for p in m.item_ids()}
-    for e in edges:
-        e["from"] = piece_of.get(e["from"], e["from"]); e["to"] = piece_of.get(e["to"], e["to"])
     # vanilla references become light nodes
     for e in edges:
         for key in ("from", "to"):
@@ -97,13 +94,19 @@ def derived_cards(spec_raw: dict, workspace: Path | None) -> tuple[dict[str, dic
                 cards[v] = {"id": v, "kind": "vanilla", "title": v.split(":", 1)[1].replace("minecraft:", ""), "description": "Vanilla Minecraft content.", "owner": "vanilla", "files": []}
     if spec.tab:
         cards["__tab"] = {"id": "__tab", "kind": "tab", "title": f"Creative tab: {spec.tab}", "description": "All of this mod's content is listed here.", "owner": "spec", "files": []}
-    # dedupe edges
+    return cards, _fold_edges(edges, piece_parents(spec)) if fold else edges
+
+
+def _fold_edges(edges, parents):
+    """The compact visual map groups pieces. Keep the underlying dependencies intact."""
     seen, out = set(), []
     for e in edges:
-        k = (e["from"], e["to"], e["kind"], e.get("label"))
-        if k not in seen and e["from"] != e["to"]:
-            seen.add(k); out.append(e)
-    return cards, out
+        src, dst = (parents.get(e[k], e[k]) for k in ("from", "to"))
+        k = (src, dst, e["kind"], e.get("label"))
+        if k not in seen and src != dst:
+            seen.add(k)
+            out.append({**e, "from": src, "to": dst})
+    return out
 
 
 def custom_cards(store: Store, pid: str) -> dict[str, dict]:
@@ -128,7 +131,7 @@ def project_status_to_card_status(status: str, levels: set[str]) -> str:
 def mod_map(store: Store, pid: str) -> dict:
     proj = store.project(pid)
     ws = Path(proj["root"])
-    cards, edges = derived_cards(proj["spec"], ws if ws.is_dir() else None)
+    cards, edges = derived_cards(proj["spec"], ws if ws.is_dir() else None, fold=False)
     from .evidence import levels_for_current_source
     try:
         levels = levels_for_current_source(store, pid, ws)
@@ -146,16 +149,22 @@ def mod_map(store: Store, pid: str) -> dict:
             edges.append({"from": c["id"], "to": dst, "kind": "related"})
     from .made import cards as made_cards   # what coders made beyond the spec, and what was found in the code and adopted
     extra, made_edges = made_cards(store, pid, cards)
+    parents = {k: v for k, v in piece_parents(read_spec(proj["spec"])).items() if k not in cards}
+    made_edges = [e for e in made_edges if e["to"] not in parents]
     for c in extra:
-        cards[c["id"]] = c
+        if c["id"] not in parents:
+            cards[c["id"]] = c
     made_pairs = {(e["from"], e["to"]) for e in made_edges}
     edges = [e for e in edges if not (e["kind"] == "related" and (e["from"], e["to"]) in made_pairs)] + made_edges   # "makes" says more than "related"
+    components = component_index(store, pid, proj, cards, edges)
+    edges = _fold_edges(edges, parents)
     tasks = {t["id"]: t for t in store.tasks(pid)}
     for c in cards.values():
         open_tasks = [t for t in tasks.values() if ((":CHANGE:" in t["id"] and c["id"] in t["id"].split(":CHANGE:")[1].rsplit(":", 1)[0].split("+")) or t["id"].endswith(":FEATURE:" + c["id"]) or t["id"].endswith(":MODEL:" + c["id"]) or t["id"].endswith(":ARMOR:" + c["id"]) or (":ARMOR3D:" + c["id"]) in t["id"]) and t["state"] not in ("DONE", "CANCELLED")]
         c["open_tasks"] = [{"id": t["id"], "state": t["state"], "role": t["role"]} for t in open_tasks]
     layout = store.get_setting(pid, "map_layout", {}) or {}
-    return {"project": pid, "cards": list(cards.values()), "edges": edges, "layout": layout, "edge_labels": EDGE_LABEL}
+    return {"project": pid, "cards": list(cards.values()), "edges": edges, "layout": layout,
+            "edge_labels": EDGE_LABEL, "components": components}
 
 
 def map_text(store: Store, pid: str, limit_chars: int = 3500) -> str:
@@ -170,6 +179,8 @@ def map_text(store: Store, pid: str, limit_chars: int = 3500) -> str:
         lines.append(f"- [{c['kind']}] {c['id']}: {c.get('description', c.get('title', ''))[:140]}{extra}{files}")
     for e in m["edges"]:
         lines.append(f"  {e['from']} --{EDGE_LABEL.get(e['kind'], e['kind'])}{' (' + e['label'] + ')' if e.get('label') else ''}--> {e['to']}")
+    if details := context(m["components"]):
+        lines.append(details)
     text = "\n".join(lines)
     return text[:limit_chars] + ("\n… (map truncated)" if len(text) > limit_chars else "")
 
@@ -188,9 +199,11 @@ def create_feature_card(store: Store, pid: str, *, title: str, description: str,
     proj = store.project(pid)
     cards, _ = derived_cards(proj["spec"], None)
     cid = _slug(title)
-    if cid in cards or cid in custom_cards(store, pid):
+    from .made import load
+    known = set(cards) | set(custom_cards(store, pid)) | set(piece_parents(read_spec(proj["spec"])))
+    known.update(load(store, pid, persist=False)["entries"])
+    if cid in known:
         raise InputError(f"A card named {cid!r} already exists")
-    known = set(cards) | set(custom_cards(store, pid))
     bad = [d for d in (derived_from or []) if d not in known]
     if bad:
         raise InputError(f"derived_from references unknown cards: {bad}")
@@ -250,7 +263,7 @@ def feature_instructions(card: dict, *, kind: str = "mechanic", carriers: list[s
                      "Report only static checks. Leave the build to the controller after user review.",
                      "In your handoff include a `card` object: {\"files\": [every file you created or edited], \"description\": \"one paragraph of what you built and how it works\", \"produces\": [ids of new content you added]}.",
                      "If the feature needs something the user must decide (keybind, GUI size, which block), report WAITING_USER with the question."]
-    return instructions
+    return instructions + REPORT
 
 
 def request_feature(store: Store, pid: str, *, title: str, description: str, acceptance: list[str], derived_from: list[str] | None = None,
@@ -305,7 +318,7 @@ def request_change(store: Store, pid: str, cid: str, request: str, more: list[st
     if proj["status"] not in ("SOURCE_GENERATED_UNVERIFIED", "BUILD_PASSED_GAME_UNTESTED", "BUILD_FAILED", "GAME_VERIFIED"):
         raise StateError("Generate the project first")
     m = mod_map(store, pid)
-    cards_by_id = {c["id"]: c for c in m["cards"]}
+    cards_by_id = addressable_cards(m)
     cids = list(dict.fromkeys([cid] + [str(x) for x in (more or []) if str(x) != cid]))
     if len(cids) > MAX_CARDS_PER_CHANGE:
         raise InputError(f"At most {MAX_CARDS_PER_CHANGE} cards in one change")
@@ -319,7 +332,7 @@ def request_change(store: Store, pid: str, cid: str, request: str, more: list[st
     if len(cids) > 1:
         instructions = [f"Change request across {len(cids)} feature cards. Make ONE coherent change that applies to all of them, consistently:"]
         for c in cids:
-            cc = cards_by_id[c]; rel = [e for e in m["edges"] if c in (e["from"], e["to"])]
+            cc = cards_by_id[c]; rel = [e for e in m["components"]["links"] if c in (e["from"], e["to"])]
             instructions += [f"- `{c}` ({cc['kind']}): {cc['title']}. Today: {cc.get('description', '')}",
                              "  files: " + (", ".join(cc.get("files", [])) or "see the mod map"),
                              "  relations: " + ("; ".join(f"{e['from']} --{EDGE_LABEL.get(e['kind'], e['kind'])}--> {e['to']}" for e in rel) or "none")]
@@ -327,12 +340,13 @@ def request_change(store: Store, pid: str, cid: str, request: str, more: list[st
                          MULTI_CHANGE_RULES_START + " build the behaviour once and let each card contribute only its own values (see Shape below). If a card cannot",
                          "take the change, say which and why in `risks` instead of changing it halfway.",
                          "In your handoff include `cards`: {card id: {files: [...], description: \"one sentence\"}} for every card you changed (or a single `card` object if the same applies to all)."]
-        if any(cards_by_id[c]["kind"] in ("item", "block", "mob", "material", "food") for c in cids):
+        if any(cards_by_id[c]["kind"] in ("item", "block", "mob", "material", "food", "tool", "armor") for c in cids):
             instructions.append("Note: spec-generated content: edit the generated files directly (the controller accepts your edits as a revision); do not try to regenerate.")
         from .artreq import CODER_ART_RULE
         from .shape import CODER_SHAPE_RULE
         instructions += CODER_SHAPE_RULE
         instructions += CODER_ART_RULE
+        instructions += [context(m["components"], cids), *REPORT]
         store.add_task(pid, task_id, "coder", f"Change {len(cids)} cards: {request[:60]}")
         with store.tx() as con:
             con.execute("INSERT OR IGNORE INTO task_instructions(task_id, text) VALUES(?,?)", (task_id, "\n".join(instructions)))
@@ -342,19 +356,20 @@ def request_change(store: Store, pid: str, cid: str, request: str, more: list[st
                 update_card(store, pid, c, by="user", note=f"change requested (with {len(cids) - 1} other card(s)): {request[:120]}")
         store.add_event(pid, "user", "CHANGE_REQUESTED", {"card": cid, "cards": cids, "task": task_id, "request": request[:300]})
         return {"card": cid, "cards": cids, "task": task_id, "next": {"action": "dispatch", "payload": {"task": task_id}}}
-    related = [e for e in m["edges"] if cid in (e["from"], e["to"])]
+    related = [e for e in m["components"]["links"] if cid in (e["from"], e["to"])]
     instructions = [f"Change request on feature card `{cid}` ({card['kind']}): {card['title']}", f"What it is today: {card.get('description', '')}",
                     "Files that implement it (start here, do not go through the whole project): " + (", ".join(card.get("files", [])) or "see the mod map"),
                     "Relations: " + ("; ".join(f"{e['from']} --{EDGE_LABEL.get(e['kind'], e['kind'])}--> {e['to']}" for e in related) or "none"),
                     "", "REQUESTED CHANGE:", request[:1500], "",
                     CHANGE_RULES_START + " If the card has acceptance criteria or a GameTest covering it, update that test. Report only static checks. Leave the build to the controller after user review.",
                     "In your handoff include a `card` object with `files` (every file you edited) and a one-sentence `description` of the new behaviour."]
-    if card["kind"] in ("item", "block", "mob", "material", "food"):
+    if card["kind"] in ("item", "block", "mob", "material", "food", "tool", "armor"):
         instructions.append("Note: this content is generated from the spec. Edit the generated files directly (the controller accepts your edits as a revision); do not try to regenerate.")
     from .artreq import CODER_ART_RULE
     from .shape import CODER_SHAPE_RULE
     instructions += CODER_SHAPE_RULE
     instructions += CODER_ART_RULE
+    instructions += [context(m["components"], cids), *REPORT]
     store.add_task(pid, task_id, "coder", f"Change {card['title']}: {request[:60]}")
     with store.tx() as con:
         con.execute("INSERT OR IGNORE INTO task_instructions(task_id, text) VALUES(?,?)", (task_id, "\n".join(instructions)))
@@ -369,13 +384,29 @@ def apply_card_handoff(store: Store, pid: str, task_id: str, handoff: dict, run_
     card_obj = handoff.get("card") if isinstance(handoff.get("card"), dict) else {}
     files = [f for f in (card_obj.get("files") or handoff.get("changed_files") or []) if isinstance(f, str)]
     desc = card_obj.get("description") if isinstance(card_obj.get("description"), str) else None
-    produces = [p for p in (card_obj.get("produces") or []) if isinstance(p, str)]
     if ":FEATURE:" in task_id:
         cid = task_id.split(":FEATURE:")[1]
-        if produces:
-            from .made import record_produces
-            record_produces(store, pid, cid, produces)
-        return update_card(store, pid, cid, by=f"run:{run_id}", description=desc, files=files, produces=produces, status="generated", note="implemented by a coder run")
+        reported = card_obj.get("produces")
+        produces = []
+        if isinstance(reported, list) and reported:
+            from . import made
+            # A handoff may describe new outputs and enrich its own. It
+            # cannot make an existing card or a folded piece its property.
+            custom = custom_cards(store, pid)
+            if cid not in custom:
+                raise InputError(f"Unknown custom card {cid!r}")
+            spec = store.project(pid)["spec"]
+            derived, _ = derived_cards(spec, None, fold=False)
+            reserved = read_spec(spec).local_ids() | derived.keys() | custom.keys()
+            entries = made.entries(store, pid)
+            produces = list(dict.fromkeys(item for item in reported
+                            if isinstance(item, str) and made.ID.fullmatch(item) and item not in reserved
+                            and (item not in entries or entries[item].get("card") == cid)))
+            if produces:
+                made.record_produces(store, pid, cid, produces)
+        result = update_card(store, pid, cid, by=f"run:{run_id}", description=desc, files=files, produces=produces, status="generated", note="implemented by a coder run")
+        record_components(store, pid, task_id, handoff, run_id, [cid])
+        return result
     if ":CHANGE:" in task_id:
         key = task_id.split(":CHANGE:")[1].rsplit(":", 1)[0]
         custom = custom_cards(store, pid)
@@ -389,5 +420,6 @@ def apply_card_handoff(store: Store, pid: str, task_id: str, handoff: dict, run_
                 last = update_card(store, pid, cid, by=f"run:{run_id}", description=c_desc, files=c_files, status="generated", note="changed by a coder run")
             else:
                 store.add_event(pid, "controller", "CARD_CHANGED", {"card": cid, "run": run_id, "files": c_files[:20], "description": (c_desc or "")[:300]})
+        record_components(store, pid, task_id, handoff, run_id, key.split("+"))
         return last
     return None

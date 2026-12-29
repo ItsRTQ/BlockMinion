@@ -276,7 +276,7 @@ test('a reclassified launch points to Fabric library preparation in the header a
 test('a previous preparation cannot recommend Test for an edited or different release', async () => {
   const job = {job:'prepare-assets', running:false, result:{status:'ASSETS_READY',exit_code:0,revision:selection.revision}};
   await show({...generated, release:buildRelease(), job});
-  assert.equal(mainLabel(), 'Rebuild '+seed.name);
+  assert.equal(mainLabel(), 'Test '+seed.name);
   assert.match(page.$('#now-job').textContent, /Previous game file preparation completed/);
   page.eval('setLanguage("es")');
   assert.doesNotMatch(page.$('#now-job').textContent, /Archivos listos|Elige Probar/);
@@ -336,10 +336,12 @@ test('header rebuild after a texture change needs one explicit grant and never o
   page.overrides[root + '/decide'] = decision;
   const release = buildRelease();
   await show({...generated, release});
-  assert.equal(mainLabel(), 'Rebuild ' + seed.name);
+  assert.equal(mainLabel(), 'Test ' + seed.name);
   assert.equal(mascot(), '/mascot-planning.png');
   assert.ok(page.hidden('#project-next') && page.$('#package-mod').disabled);
-  click('#test-mod'); click('#test-mod'); await dialog();
+  assert.equal(page.$('#build-mod').textContent, 'Rebuild');
+  assert.ok(!page.hidden('#build-mod') && !page.$('#build-mod').disabled);
+  click('#build-mod'); click('#test-mod'); await dialog();
   assert.deepEqual(posts('/request-build').map(c => c.body), [{revision: 'texture-change'}]);
   assert.equal(page.doc.activeElement.id, 'dlg-body');
   page.key(page.doc.activeElement, 'Enter');
@@ -361,22 +363,77 @@ test('header rebuild after a texture change needs one explicit grant and never o
   page.eval('useRuntime({provider:"claude-code"})');
 });
 
+test('Test prepares changes then offers separate consent only for the artifact of this build', async () => {
+  const started = {started:true, project:'infect', job:'build', started_at:251};
+  const finished = {job:'build', started_at:251, running:false,
+    result:{status:'BUILD_PASS', exit_code:0, evidence:{artifact_sha256:release().artifact_sha256}}};
+  const saved = {...page.overrides};
+  try {
+    page.overrides[root + '/request-build'] = permission;
+    page.overrides[root + '/request-client'] = {id:'client-8', kind:'run_minecraft_client', description:'Separate save'};
+    page.overrides[root + '/decide'] = init => {
+      const body = JSON.parse(init.body);
+      return {id:body.approval_id, status:body.grant ? 'GRANT' : 'DENY'};
+    };
+    page.overrides[root + '/request-assets'] = assetGrant;
+    for (const outcome of ['failed', 'superseded', 'different-jar', 'stale', 'build-only', 'cold', 'cancel', 'allow']) {
+      page.calls.length = 0;
+      await show({...generated, release:buildRelease()});
+      const ready = outcome === 'cold' ? missingAssets('GAME_FILES_MISSING') : release();
+      if (outcome === 'different-jar') ready.artifact_sha256 = 'b'.repeat(64);
+      const job = outcome === 'failed' ? {...finished, error:'failed'} :
+        outcome === 'superseded' ? {...finished, started_at:252} : finished;
+      const project = {...seed, job, status:'BUILD_PASSED_GAME_UNTESTED', version:selection.version,
+        release:outcome === 'stale' ? buildRelease() : ready};
+      page.overrides[root + '/build-bg'] = () => {
+        page.overrides[root] = outcome === 'allow' ? {...project, job:{...job, running:true, result:null}} : project;
+        return started;
+      };
+      page.overrides[root + '/job'] = () => { page.overrides[root] = project; return job; };
+      click(outcome === 'build-only' ? '#build-mod' : '#test-mod');
+      await dialog(); click('#dlg-actions .primary');
+      if (outcome === 'cold') {
+        await page.waitFor(() => posts('/request-assets').length, 'game file preparation review');
+        await dialog();
+        assert.match(page.$('#dlg-body').textContent, /one online attempt/);
+        assert.match(page.$('#release-reason').textContent, /before testing this mod/);
+        click('#dlg-actions .secondary');
+      } else if (['allow','cancel'].includes(outcome)) {
+        await page.waitFor(() => posts('/request-client').length, 'client request');
+        await dialog();
+        assert.deepEqual(posts('/request-client').map(c => c.body), [selection]);
+        assert.equal(posts('/run-client').length, 0);
+        click('#dlg-actions ' + (outcome === 'allow' ? '.primary' : '.secondary'));
+      }
+      await page.idle();
+      assert.equal(posts('/build-bg').length, 1, outcome);
+      assert.equal(posts('/prepare-assets').length, 0, outcome);
+      assert.equal(posts('/request-client').length, ['allow','cancel'].includes(outcome) ? 1 : 0, outcome);
+      assert.equal(posts('/run-client').length, outcome === 'allow' ? 1 : 0, outcome);
+      assert.ok(page.hidden('#dlg'), outcome);
+    }
+  } finally {
+    delete page.overrides[root + '/job'];
+    Object.assign(page.overrides, saved);
+  }
+});
+
 test('pending and granted build reviews survive refresh without running, expired or consumed ones never run', async () => {
   const release = buildRelease('NO_BUILD');
   const grant = {...permission, state:'GRANTED'};
   await show({...generated, release, approvals: [{...grant, expires_at:1}, {...grant, current:false},
     {...grant, state:'CONSUMED'}, {...grant, project_id:'quiet'}]});
-  assert.equal(mainLabel(), 'Build ' + seed.name);
+  assert.equal(mainLabel(), 'Test ' + seed.name);
   assert.equal(mascot(), '/mascot-planning.png');
   await show({...generated, release, approvals: [permission]});
-  assert.equal(mainLabel(), 'Review build');
+  assert.equal(mainLabel(), 'Test ' + seed.name);
   assert.equal(mascot(), '/mascot-planning.png');
   click('#test-mod'); await dialog(); click('#dlg-actions .secondary'); await page.idle();
   assert.deepEqual(posts('/decide').map(c => c.body), [{approval_id: permission.id, grant:false}]);
   await show({...generated, release, approvals: [grant]});
   await page.eval('refreshProject("infect", true)');
   page.eval('setLanguage("es")');
-  assert.equal(mainLabel(), 'Compilar ahora');
+  assert.equal(mainLabel(), 'Probar ' + seed.name);
   assert.equal(mascot(), '/mascot-planning.png');
   assert.equal(posts('/request-build').length + posts('/build-bg').length, 0);
   click('#test-mod'); click('#test-mod'); await page.idle();
@@ -430,7 +487,7 @@ test('failure shows its diagnostic and a fresh review before retry, with no gran
   assert.equal(posts('/build-bg').length, 0);
   assert.match(page.$('#release-error').textContent, /not confirmed/);
   await show({...generated, release:buildRelease(), job:{job:'build', running:false, error:'old build'}});
-  assert.equal(mainLabel(), 'Rebuild ' + seed.name);
+  assert.equal(mainLabel(), 'Test ' + seed.name);
 });
 
 test('file drift opens a read-only review, then only an explicit recheck can show the resolved rebuild', async () => {
@@ -460,7 +517,7 @@ test('file drift opens a read-only review, then only an explicit recheck can sho
   page.overrides[root].release = buildRelease();
   page.overrides[root].approvals = [];
   click('#dlg-actions .primary'); await page.idle();
-  assert.equal(mainLabel(), 'Rebuild ' + seed.name);
+  assert.equal(mainLabel(), 'Test ' + seed.name);
   assert.equal(mascot(), '/mascot-planning.png');
   assert.ok(!page.$('#test-mod').disabled && page.$('#package-mod').disabled);
   assert.equal(page.$('.tab.active').dataset.tab, 'chat');
@@ -527,7 +584,7 @@ test('a saved plan blocks rebuild through a refresh until the completed design i
     plan.launched = {applied:['spitter']};
     plan.progress = {done:1,total:1,state:'done',steps:[]};
     resume(view); await refresh;
-    assert.equal(mainLabel(), 'Rebuild ' + seed.name);
+    assert.equal(mainLabel(), 'Test ' + seed.name);
     assert.ok(!page.$('#test-mod').disabled);
     assert.equal(posts('').length, 0);
   } finally { delete page.overrides[root + '/chat']; }

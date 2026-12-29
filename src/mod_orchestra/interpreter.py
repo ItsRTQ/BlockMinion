@@ -1,8 +1,8 @@
 """R3: conversational interpreter (v1 criterion 1).
 
 The interpreter role turns free text into a validated schema-2 spec. It runs as an ordinary
-bounded worker on the <project>:SPEC task; its handoff carries a `spec` proposal and up to
-three `questions`. The controller validates the proposal with the same rules as
+bounded worker on the <project>:SPEC task; its handoff carries a `spec` proposal or
+one clarification. The controller validates the proposal with the same rules as
 `craftctl add-recipe/add-drop/set-tab`, stores it as the DRAFT spec, and waits for the user:
 answers are appended to the idea (`craftctl answer`), approval is `craftctl approve-spec`.
 The worker never writes the database and never widens scope on its own.
@@ -14,6 +14,7 @@ from .spec import Spec, read_spec, SCHEMA_VERSION, RECIPE_KINDS
 from .state import Store, StateError
 from .validation import InputError
 from .chat import CONVERSATION_RULES, MAX_TEXT
+from .creative import clarify, DecisionConflict
 
 MAX_QUESTIONS = 3
 MAX_IDEA = 16_000
@@ -31,7 +32,7 @@ Mechanics the generator cannot express (a mob infecting or converting others, pr
 mobs that break blocks or jump unusually high, bosses with phases, GUIs, commands, events) are NOT dropped and NOT faked as items: write each as a `behavior` (below), which
 the coder implements after generation and proves with GameTests. Use `unknowns` only for wishes that no behavior could describe, and ask about them only if they block the rest.
 
-Ask at most {MAX_QUESTIONS} questions per turn and only when the answer materially affects the requested design.
+Ask at most one question per turn and only when the answer materially affects the requested design.
 Use the user's earlier answers and choices. Prefer sensible vanilla
 defaults (ore → 1 gem, Fortune, Silk Touch; 9 gems ↔ 1 block; smelting 0.7 xp / 200 ticks) and state them
 in `assumptions` instead of asking. Write everything in English identifiers (snake_case) even if the user
@@ -110,10 +111,10 @@ and never generic ones (shiny, nice). Things in one set share palette and motifs
 Leave room: the cues describe, they do not dictate every detail, because the artists who read them are expected to bring ideas of their own.
 A biped carries the best weapon or tool among its drops (sword, axe, pickaxe, shovel, hoe) in its right hand, drawn on the model; leave `held_item` "" for that,
 "none" for empty hands, or an item id to choose which item it holds.
-Also put the questions (if any) under `questions`, as a list of plain sentences addressed to the user.
+For a plain question, put that sentence in `questions`. With two alternatives use `choice` instead.
 Use status WAITING_USER (the user must answer or approve); never DONE. Do not create or edit any files.
 
-Put `reply`, `questions` and the proposed `spec` inside the handoff JSON. Without open questions, `spec` is required.
+Put `reply`, `questions` and the proposed `spec` inside the handoff JSON. Without a question or choice, `spec` is required.
 Keep any proposal separate from the question text. Explanations outside the block are ignored.
 """
 
@@ -272,10 +273,31 @@ def apply_interpretation(store: Store, pid: str, handoff: dict, run_id: str) -> 
     reply = handoff.get("reply", "")
     if not isinstance(reply, str):
         raise InputError("reply must be plain text")
+    try:
+        from .plan_brief import draft_conflict
+        if isinstance(handoff.get("spec"), dict) and not questions:
+            if conflict := draft_conflict(store, pid, handoff["spec"]):
+                raise DecisionConflict(conflict)
+        choice = clarify(store, pid, handoff, proposal=handoff.get("spec"))
+    except DecisionConflict as conflict:
+        # A design disagreement needs creator input, never a paid automatic retry.
+        questions, reply, choice = [str(conflict)], "", None
+    if choice:
+        if questions and questions != [choice["question"]]:
+            raise InputError("Ask only one question at a time.")
+        questions = [choice["question"]]
+        if choice.get("fallback"):
+            reply = ""
+        elif reply.strip().endswith(choice["question"]):
+            reply = reply.strip().removesuffix(choice["question"])
+    elif questions:
+        questions = questions[:1]
+        if handoff.get("spec"):
+            reply = ""
     message = "\n".join(filter(None, [reply.strip(), *questions]))
     if len(message) > MAX_TEXT:
         raise InputError(f"Keep the reply and questions under {MAX_TEXT} characters.")
-    proposal = handoff.get("spec")
+    proposal = None if questions else handoff.get("spec")
     if proposal is None and not questions:
         raise InputError("interpreter handoff has no `spec` proposal")
     current = store.project(pid)["spec"]
@@ -291,17 +313,22 @@ def apply_interpretation(store: Store, pid: str, handoff: dict, run_id: str) -> 
                                            spec.structures, spec.biomes, spec.dimensions, spec.enchantments) for item in group]
         labels.extend(b.title for b in spec.behaviors)
         turn = ("system", "Draft ready for review." + (" " + ", ".join(labels) if labels else ""))
+    from .game_design import review
+    checks = review(stored) if proposal else []
+    meta = {"choice": choice} if choice else {"proposal": not questions}
+    if checks:
+        meta["game_design"] = checks
     store.replace_spec(pid, stored, actor=f"run:{run_id}", reason="interpreter proposal", turn=turn,
-                       expected_spec=current)
+                       expected_spec=current, turn_meta=meta)
     summary = {"features": [f"{f.kind}:{f.identifier}" for f in spec.features], "recipes": [r.id for r in spec.recipes],
                "drops": [f"{d.block}->{d.item}" for d in spec.drops], "tab": spec.tab, "mobs": [f"{m.identifier} ({m.behavior})" for m in spec.mobs],
                "materials": [m.identifier for m in spec.materials], "foods": [f.identifier for f in spec.foods], "questions": questions,
                "assumptions": spec.assumptions}
-    store.add_event(pid, "controller", "SPEC_PROPOSED", {"run": run_id, **summary})
+    store.add_event(pid, "controller", "SPEC_PROPOSED", {"run": run_id, **summary, "game_design": checks})
     return summary | {"needs_user": list(questions)}   # the questions themselves; answering and approving are buttons in the tool
 
 
-def answer(store: Store, pid: str, text: str) -> dict:
+def answer(store: Store, pid: str, text: str, *, brief_summary: str | None = None) -> dict:
     """USER-ONLY: append an answer to the idea and reopen the SPEC task for another interpreter pass."""
     if not isinstance(text, str) or len(text.strip()) > MAX_TEXT:
         raise InputError(f"Keep your message under {MAX_TEXT} characters.")
@@ -317,6 +344,6 @@ def answer(store: Store, pid: str, text: str) -> dict:
         raise InputError(f"The idea and its clarifications can contain up to {MAX_IDEA} characters.")
     spec["questions"] = []
     store.replace_spec(pid, spec, actor="user", reason="answer", turn=("user", text),
-                       expected_spec=proj["spec"])
+                       expected_spec=proj["spec"], turn_meta={"brief_summary": brief_summary} if brief_summary is not None else None)
     task_id = f"{pid}:SPEC"
     return {"project": pid, "idea_appended": True, "spec_task": task_id, "next": f"craftctl dispatch {pid} --task {task_id}"}

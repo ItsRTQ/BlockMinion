@@ -6,7 +6,7 @@ from mod_orchestra import chat
 from mod_orchestra.cli import dispatch as cli_dispatch, parser
 from mod_orchestra.dispatch import dispatch
 from mod_orchestra.provider import FakeProvider
-from mod_orchestra.state import StateError
+from mod_orchestra.state import StateError, Store
 from mod_orchestra.validation import InputError
 
 from test_art_requests import Base, handoff
@@ -30,8 +30,94 @@ class Chat(Base):
                 reviewed = chat.view(self.store, "s_mod")["plan"]["turn"]
         with self.assertRaisesRegex(StateError, "plan changed"):
             chat.launch(self.store, "s_mod", expected_turn=reviewed)
-        self.assertIsNone(chat.view(self.store, "s_mod")["plan"]["launched"])
+        view = chat.view(Store(self.db), "s_mod")
+        self.assertEqual(view["plan"]["turn"], reviewed)
+        self.assertNotIn("launch", view["plan"])
+        self.assertNotIn("run", view["plan"])
+        self.assertEqual(view["review"]["candidate"]["turn"], task)
+        decision = {"decision": "replace", "revision": view["review"]["revision"]}
+        chat.review_decision(self.store, "s_mod", decision)
+        with self.assertRaises(StateError):
+            chat.review_decision(self.store, "s_mod", decision)
+        self.assertIsNone(chat.current_plan(self.store, "s_mod")["launched"])
         self.assertTrue(chat.launch(self.store, "s_mod", expected_turn=task)["first"])
+
+    def test_revision_survives_clarification_and_cannot_override_a_later_decision(self):
+        pid = "s_mod"
+        def propose(turn, text):
+            chat.receive(self.store, pid, turn, {"reply": text, "plan": {"result": text, "steps": [
+                {"action": "change", "card": "acid_spit", "text": text}]}})
+
+        propose("first", "original")
+        first = chat.view(self.store, pid)["plan"]
+        propose("second", "revised")
+        revision = chat.view(self.store, pid)["review"]["revision"]
+        task = chat.send(self.store, pid, "and adjust the size")["task"]
+        self.assertIn("revised", self.store.task_instructions(task))
+        with self.assertRaises(StateError):
+            chat.review_decision(self.store, pid, {"revision": revision, "decision": "replace"})
+        worker = turn(task, "How big?", None, status="WAITING_USER")
+        dispatch(self.store, pid, task_id=task, provider=worker)
+        view = chat.view(self.store, pid)
+        self.assertIsNone(view["review"]["candidate"])
+        self.assertEqual(view["plan"]["turn"], "first")
+        with self.assertRaises(StateError):
+            chat.review_decision(self.store, pid, {"revision": view["review"]["revision"], "decision": "replace"})
+        propose("third", "final")
+        with self.assertRaises(StateError):
+            chat.review_decision(self.store, pid, {"revision": revision, "decision": "keep"})
+        decision = {"revision": chat.view(self.store, pid)["review"]["revision"], "decision": "keep"}
+        self.store.add_event(pid, "user", "BACKUP_RESTORED", {})
+        with self.assertRaises(StateError):
+            chat.review_decision(self.store, pid, decision)
+        chat.review_decision(self.store, pid, {"revision": chat.view(self.store, pid)["review"]["revision"],
+                                               "decision": "keep"})
+        with self.assertRaises(StateError):
+            chat.launch(self.store, pid, revision=first["launch"]["revision"])
+        with self.assertRaises(StateError):
+            chat.discard(self.store, pid, revision=first["discard_revision"])
+        self.assertEqual(chat.current_plan(self.store, pid)["turn"], "first")
+        self.assertIsNone(chat.view(self.store, pid)["review"])
+
+    def test_broken_animation_revision_cannot_replace_a_valid_plan(self):
+        pid = "s_mod"
+        chat.receive(self.store, pid, "first", {"plan": {"steps": [
+            {"action": "change", "card": "acid_spit", "text": "slower"}]}})
+        original = chat.current_plan(self.store, pid)
+        animation = {"action": "ANIMATE", "kind": "mob", "target": "spitter"}
+        idle = {"name": "idle", "what": "blink"}
+        for clips in (None, "", "idle", [None], [], [{}], [idle, idle], [idle | {"what": None}],
+                      [idle | {"loop": "false"}], [{"name": "cast", "what": "blink"}]):
+            with self.subTest(clips=clips):
+                step = animation if clips is None else animation | {"anims": clips}
+                chat.receive(self.store, pid, "second", {"plan": {"steps": [step]}})
+                review = chat.view(self.store, pid)["review"]
+                self.assertIsNone(review["candidate"])
+                with self.assertRaises(StateError):
+                    chat.review_decision(self.store, pid, {"revision": review["revision"], "decision": "replace"})
+                self.assertEqual(chat.current_plan(self.store, pid), original)
+        chat.receive(self.store, pid, "third", {"plan": {"steps": [animation | {"anims": [idle]}]}})
+        review = chat.view(self.store, pid)["review"]
+        self.assertEqual(review["candidate"]["steps"][0]["action"], "animate")
+        chat.review_decision(self.store, pid, {"revision": review["revision"], "decision": "replace"})
+        self.assertEqual(chat.current_plan(self.store, pid)["turn"], "third")
+
+    def test_plain_question_and_invalid_replies_preserve_original(self):
+        pid = "s_mod"
+        chat.receive(self.store, pid, "first", {"plan": {"steps": [
+            {"action": "change", "card": "acid_spit", "text": "slower"}]}})
+        current = chat.current_plan(self.store, pid)
+        response = chat.receive(self.store, pid, "next", {"reply": "A complicated answer.",
+                                  "questions": ["How long?", "How large?"], "plan": current})
+        self.assertEqual(response["reply"], "How long?")
+        for response in ({"plan": None}, {"reply": "Advice"}, {"choice": "bad"}, {"plan": []},
+                         {"plan": {"steps": [{"action": "unknown"}]}}, {"plan": {"steps": []}},
+                         {"plan": {"steps": [{"action": "feature"}]}}):
+            chat.receive(self.store, pid, "next", response)
+            self.assertEqual(chat.current_plan(self.store, pid), current)
+            self.assertIsNone(chat.view(self.store, pid)["review"]["candidate"])
+            with self.assertRaises(StateError):
+                chat.launch(self.store, pid)
 
     def test_multiple_saves_are_one_unpaid_turn_and_block_a_stale_plan(self):
         out = chat.send(self.store, "s_mod", "slow the shot")

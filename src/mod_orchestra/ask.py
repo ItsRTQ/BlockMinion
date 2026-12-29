@@ -16,7 +16,7 @@ from .state import Store, StateError
 from .validation import InputError
 
 ACTIONS = ("change", "feature", "make_3d", "animate", "art_pass", "modify_model", "research")
-MAX_STEPS = 8
+MAX_STEPS = 32
 MAX_ASK = 2000
 
 PLANNER_INSTRUCTIONS = """
@@ -29,14 +29,67 @@ art before code that only wires it. Keep each step's `text` in the user's own wo
 Actions and their fields:
 - change: {"card": an existing card id, "cards": [more card ids, optional], "text": what to change}   (any behaviour, mechanic, or fix on
   something that exists; list every card the same change applies to, so the coder does it once and consistently)
-- feature: {"title": short, "text": what it does, "acceptance": [testable sentences]}   (new behaviour that belongs to no card)
+- feature: {"title": short, "text": what it does, "acceptance": [testable sentences], "derived_from": [existing local card or piece IDs, optional]}
 - make_3d: {"kind": "item|block|projectile", "target": id, "text": notes for the designer}
 - animate: {"kind": "item|mob|block|projectile", "target": id, "anims": [{"name": snake, "what": ..., "when": ..., "loop": bool}]}
   (moments the code lacks are sent to a coder first by the controller; you need not add a change step for that)
 - art_pass: {"card": card id}   (a feature that borrows vanilla visuals gets its own)
 - modify_model: {"target": mob id, "text": what to change on the model, "may_change": [bones]}
+  Each mob can have only one edit in a plan. For geometry and texture changes to the same mob, use separate plans.
 Report the plan in your handoff as `"plan": [{"step": 1, "action": ..., "after": [step numbers], ...fields}]`, status DONE.
+Number steps with unique positive integers. Dependencies must refer to earlier steps only. If more than 32 steps are
+needed, ask the creator how to split the work before planning a smaller part. Never omit requested work silently.
 """
+
+
+def validate_order(steps: list) -> None:
+    """Validate before making any requests. Missing numbers default to the position in the list."""
+    if len(steps) > MAX_STEPS:
+        raise InputError(f"The plan has {len(steps)} steps. Split it into plans of at most {MAX_STEPS} steps.")
+    seen = set()
+    for i, step in enumerate(steps, 1):
+        if not isinstance(step, dict):
+            raise InputError(f"step {i}: not an object")
+        number = step.get("step", i)
+        if type(number) is not int or number <= 0 or number in seen:
+            raise InputError(f"step {i}: expected a unique positive step number")
+        after = step.get("after", [])
+        if (not isinstance(after, list) or any(type(k) is not int or k not in seen for k in after)
+                or len(set(after)) != len(after)):
+            raise InputError(f"step {number}: 'after' must list earlier steps without duplicates")
+        seen.add(number)
+
+
+def assignment_problems(store: Store, pid: str, steps: list[dict]) -> list[str]:
+    """Check the whole plan before it can queue work or stage a model edit."""
+    from .modeledit import latest_model_event
+    from .research import MAX_REFS_PER_STEP
+
+    problems, targets, research = [], set(), set()
+    for i, step in enumerate(steps, 1):
+        action = str(step.get("action", "")).lower()
+        refs = step.get("references", [])
+        if (not isinstance(refs, list) or len(refs) > MAX_REFS_PER_STEP
+                or any(type(k) is not int for k in refs)):
+            problems.append(f"step {i}: references must list up to {MAX_REFS_PER_STEP} integer research step numbers")
+        else:
+            problems.extend(f"step {i}: step {k} is not a research step before it" for k in refs if k not in research)
+        if action == "research":
+            research.add(step.get("step", i))
+        if action != "modify_model":
+            continue
+        target = str(step.get("target", ""))
+        if target in targets:
+            problems.append(f"step {i}: only one edit per mob in a plan. Use separate plans for edits to {target}.")
+            continue
+        targets.add(target)
+        # MODEL is a reusable task. An untouched placeholder may be READY before the first edit.
+        latest = latest_model_event(store, pid, target)
+        task = next((t for t in store.tasks(pid) if t["id"] == f"{pid}:MODEL:{target}"), None)
+        if ((latest and latest["kind"] in ("MODEL_EDIT_REQUESTED", "MODEL_FEEDBACK"))
+                or (task and task["state"] not in ("READY", "DONE", "CANCELLED"))):
+            problems.append(f"step {i}: finish or cancel the pending design for {target} before editing it again.")
+    return problems
 
 
 def project_context(store: Store, pid: str) -> str:
@@ -48,6 +101,9 @@ def project_context(store: Store, pid: str) -> str:
     m = mod_map(store, pid)
     lines = ["## The project", f"id: {pid}; status: {proj['status']}", "cards (id · kind · title):"]
     lines += [f"- {c['id']} · {c['kind']} · {c.get('title', '')}" + (f" · produces {c['produces']}" if c.get("produces") else "") for c in m["cards"] if c.get("kind") != "vanilla"]
+    from .composition import context
+    if details := context(m["components"]):
+        lines.append(details)
     _, idx = _index(ws, pid)
     if idx.get("items") or idx.get("blocks") or idx.get("projectiles"):
         lines.append("3D already: items " + ", ".join(i["id"] for i in idx.get("items", [])) + "; blocks " + ", ".join(b["id"] for b in idx.get("blocks", [])) + "; projectiles " + ", ".join(idx.get("projectiles", [])))
@@ -97,20 +153,26 @@ def apply_plan(store: Store, pid: str, task_id: str, handoff: dict, *, reviewed_
     raw = handoff.get("plan")
     if not isinstance(raw, list) or not raw:
         raise InputError("the planner returned no plan")
+    validate_order(raw)
+    problems = assignment_problems(store, pid, raw)
+    if problems:
+        raise InputError("The plan cannot run as written. " + "; ".join(problems[:5]))
     created: dict[int, list[str]] = {}
     sheets: dict[int, str] = {}   # research step -> where its reference sheet will be
     applied, skipped = [], []
-    for i, step in enumerate(raw[:MAX_STEPS], start=1):
-        if not isinstance(step, dict):
-            skipped.append({"step": i, "why": "not an object"}); continue
+    for i, step in enumerate(raw, start=1):
         n = int(step.get("step") or i); action = str(step.get("action", "")).lower()
         after = [t for k in (step.get("after") or []) if isinstance(k, int) for t in created.get(k, [])]
         try:
             if action == "change":
                 tid = request_change(store, pid, str(step.get("card", "")), str(step.get("text", "")), [str(c) for c in (step.get("cards") or [])])["task"]; tids = [tid]
             elif action == "feature":
+                bases = step.get("derived_from", [])
+                if not isinstance(bases, list) or any(not isinstance(cid, str) for cid in bases):
+                    raise InputError("derived_from must list existing component IDs")
                 tid = request_feature(store, pid, title=str(step.get("title") or step.get("text", ""))[:80], description=str(step.get("text", "")),
-                                      acceptance=[str(a) for a in (step.get("acceptance") or [])], after=after or None)["task"]; tids = [tid]
+                                      acceptance=[str(a) for a in (step.get("acceptance") or [])],
+                                      derived_from=list(dict.fromkeys(bases)), after=after or None)["task"]; tids = [tid]
             elif action == "make_3d":
                 kind, target, notes = str(step.get("kind", "item")), str(step.get("target", "")), str(step.get("text", ""))
                 out = request_block3d(store, pid, target, notes) if kind == "block" else request_proj3d(store, pid, target, notes) if kind == "projectile" else request_item3d(store, pid, target, notes)

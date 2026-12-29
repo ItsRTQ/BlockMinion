@@ -14,13 +14,30 @@ from .references import list_references
 from .modeledit import current_bones, pending_edit
 
 
+def _installed_clips(root: Path, pid: str, mid: str) -> list[str] | None:
+    """Read the installed export, never infer animations from still filenames."""
+    try:
+        path = safe_inside(root, f"src/main/resources/assets/{pid}/animations/entity/{mid}.animation.json")
+        if not path.is_file() or path.stat().st_size > 4 * 1024 * 1024:
+            return None
+        data = json.loads(path.read_text(encoding="utf-8-sig"))
+        clips = data.get("animations") if isinstance(data, dict) else None
+        if isinstance(clips, dict) and all(isinstance(clip, dict) for clip in clips.values()):
+            return list(clips)
+    except (ValueError, OSError, RuntimeError, InputError):
+        pass
+    return None
+
+
 def model_gallery(store: Store, pid: str) -> list[dict]:
     """Per mob: source/export presence, installed state, previews and texture as UI-servable paths."""
     proj = store.project(pid)
     root = Path(proj["root"]); models = root / "models"; assets = root / "src/main/resources/assets" / pid
     from .art import effective_art
     from .spec import read_spec
+    from .mob_registration import revisions
     spec_obj = read_spec(proj["spec"])
+    registration_revisions = revisions(store, proj, spec_obj)
     out = []
     for m in proj["spec"].get("mobs", []):
         mid = m["identifier"]
@@ -41,6 +58,8 @@ def model_gallery(store: Store, pid: str) -> list[dict]:
                     "bones": current_bones(store, pid, mid), "modification": _pending_view(store, pid, mid),
                     "bbmodel": (models / f"{mid}.bbmodel").is_file(), "geo": (models / f"{mid}.geo.json").is_file(),
                     "animation": (models / f"{mid}.animation.json").is_file(),
+                    "installed_clips": _installed_clips(root, pid, mid),
+                    "registration_revision": registration_revisions.get(mid),
                     "texture": f"models/{mid}.png" if (models / f"{mid}.png").is_file() else None,
                     "installed_texture": f"src/main/resources/assets/{pid}/textures/entity/{mid}.png" if (assets / "textures/entity" / f"{mid}.png").is_file() else None,
                     "previews": [f"models/{n}" for n in previews],
@@ -125,14 +144,16 @@ def give_model_feedback(store: Store, pid: str, mob: str, text: str = "", *, sco
         with store.tx() as con:
             con.execute("UPDATE tasks SET state='READY',version=version+1,lease_owner=NULL,lease_expiry=NULL,attempt=attempt+1 WHERE id=?", (task_id,))
             store.event(con, pid, "user", "TASK_REQUEUED", {"task": task_id, "from": "DONE", "reason": "model feedback"})
-    elif task["state"] in ("FAILED", "WAITING_USER", "BLOCKED"):
+    elif task["state"] in ("FAILED", "WAITING_USER", "BLOCKED", "CANCELLED"):
         store.requeue(task_id, "model feedback")
     return {"mob": mob, "task": task_id, "state": "READY", "next": {"action": "dispatch", "payload": {"task": task_id}}}
 
 
 def feedback_context(store: Store, pid: str, mob: str) -> str:
     from .art import mood_prose
-    events = [e["payload"] for e in store.events(pid, 200) if e["kind"] == "MODEL_FEEDBACK" and e["payload"].get("mob") == mob]
+    cancelled = {e["payload"].get("request") for e in store.events_of(pid, "MODEL_EDIT_CANCELLED")}
+    events = [e["payload"] for e in reversed(store.events_of(pid, "MODEL_FEEDBACK"))
+              if e["id"] not in cancelled and e["payload"].get("mob") == mob]
     if not events:
         return ""
     notes = latest_design_notes(store, pid, mob)

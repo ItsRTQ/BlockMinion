@@ -196,6 +196,19 @@ def client_init_java(spec: Spec) -> str:
     return "\n".join(lines)
 
 
+def entity_registration(m: Mob) -> tuple[str, str]:
+    """Fabric 1.21.1 uses a null vanilla data-fixer key for custom entities.
+
+    Registry.register supplies the persistent ID. The builder still saves the mob.
+    """
+    cls = class_name(m) + "Entity"
+    cat = "MobCategory.MONSTER" if m.behavior == "hostile" else "MobCategory.CREATURE"
+    return (
+        f'    public static final EntityType<{cls}> {m.identifier.upper()} = Registry.register(BuiltInRegistries.ENTITY_TYPE, id("{m.identifier}"),',
+        f'        EntityType.Builder.of({cls}::new, {cat}).sized({float(m.width)}F, {float(m.height)}F).build(null));',
+    )
+
+
 def main_registrations(spec: Spec) -> tuple[list[str], list[str], list[str]]:
     """(imports, static field lines, onInitialize lines) for ModMain."""
     if not spec.mobs:
@@ -211,8 +224,7 @@ def main_registrations(spec: Spec) -> tuple[list[str], list[str], list[str]]:
     for m in spec.mobs:
         cls, const = class_name(m) + "Entity", m.identifier.upper()
         cat = "MobCategory.MONSTER" if m.behavior == "hostile" else "MobCategory.CREATURE"
-        fields.append(f'    public static final EntityType<{cls}> {const} = Registry.register(BuiltInRegistries.ENTITY_TYPE, id("{m.identifier}"),')
-        fields.append(f'        EntityType.Builder.of({cls}::new, {cat}).sized({float(m.width)}F, {float(m.height)}F).build("{m.identifier}"));')
+        fields.extend(entity_registration(m))
         fields.append(f'    public static final Item {const}_SPAWN_EGG = Registry.register(BuiltInRegistries.ITEM, id("{m.identifier}_spawn_egg"),')
         fields.append(f"        new SpawnEggItem({const}, 0x{m.egg_colors[0]:06X}, 0x{m.egg_colors[1]:06X}, new Item.Properties()));")
         init.append(f"        FabricDefaultAttributeRegistry.register({const}, {cls}.createAttributes());")

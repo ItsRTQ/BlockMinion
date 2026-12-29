@@ -1,19 +1,16 @@
 """No game, network, or Gradle. Exercise the reviewed client recovery using recording doubles."""
-import hashlib
-import io
 import json
 import os
 import tempfile
 import threading
 import unittest
-import zipfile
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest.mock import patch
 
 from mod_orchestra import activity, build, game_assets, smoke, workflow
 from mod_orchestra.state import StateError, Store
-from release_fixture import fake_jdk, synthetic_build
+from release_fixture import KEYS, LIBRARIES, fake_jdk, library_path, seed_game_files, synthetic_build, synthetic_jar
 
 
 MISSING = "> Task :downloadAssets FAILED\nExecution failed for task ':downloadAssets'.\n"
@@ -31,45 +28,73 @@ Execution failed for task ':runClient' (registered by plugin 'fabric-loom').
    > Could not resolve net.fabricmc:fabric-log4j-util:1.0.2.
       > No cached version of net.fabricmc:fabric-log4j-util:1.0.2 available for offline mode.
 """
-LIBRARIES = {"dev-launch-injector": "0.2.1+build.8", "fabric-log4j-util": "1.0.2"}
 LOADED = "Loading 2 mods\n - pearl 1.0.0\n"
 READY = LOADED + "[Render thread/INFO] (Minecraft) Sound engine started\n"
 
 
-def synthetic_jar(name):
-    content = io.BytesIO()
-    with zipfile.ZipFile(content, "w") as archive:
-        archive.writestr(zipfile.ZipInfo("net/fabricmc/Example.class"), name.encode())
-    return content.getvalue()
-
-
-JARS = {name: synthetic_jar(name) for name in LIBRARIES}
-KEYS = {name: hashlib.sha1(data, usedforsecurity=False).hexdigest().lstrip("0") or "0" for name, data in JARS.items()}
 MARKERS = "".join(f"BLOCKMINION_RUNTIME {name} {KEYS[name]}\n" for name in LIBRARIES)
 PREPARED = "> Task :downloadAssets\n" + MARKERS + "BUILD SUCCESSFUL in 1s\n"
-
-
-def library_path(root, name):
-    version = LIBRARIES[name]
-    base = root / ".gradle/blockminion-home/caches/modules-2/files-2.1/net.fabricmc"
-    return base / name / version / KEYS[name] / f"{name}-{version}.jar"
 
 
 def fake_run(text, code=0, *, killed=False):
     def run(cmd, *, log, **kwargs):
         if text == PREPARED:
-            assets = kwargs["cwd"] / ".gradle/blockminion-home/caches/fabric-loom/assets"
-            (assets / "indexes").mkdir(parents=True, exist_ok=True)
-            (assets / "objects/aa").mkdir(parents=True, exist_ok=True)
-            (assets / "indexes/1.21.1-17.json").write_text(json.dumps({"objects": {"dummy": {"hash": "a"*40, "size": 1}}}))
-            (assets / "objects/aa" / ("a"*40)).write_bytes(b"a")
-            for name in LIBRARIES:
-                jar = library_path(kwargs["cwd"], name)
-                jar.parent.mkdir(parents=True, exist_ok=True)
-                jar.write_bytes(JARS[name])
+            seed_game_files(kwargs["cwd"])
         log.write_text(text, encoding="utf8")
         return {"exit_code": code, "duration_s": 3, "killed": killed}
     return run
+
+
+class LongCachePaths(unittest.TestCase):
+    def test_cache_path_preserves_identity_and_handles_network_shares(self):
+        if os.name != "nt":
+            self.assertEqual(game_assets._cache_root(Path("/project")), Path("/project"))
+            return
+        for source, expected in [(r"C:\project", r"\\?\C:\project"),
+                                 (r"\\server\share\project", r"\\?\UNC\server\share\project")]:
+            path = game_assets._cache_root(Path(source))
+            self.assertEqual(path, Path(expected))
+            self.assertEqual(game_assets._cache_root(path), path)
+
+    def test_preflight_and_preparation_validate_deep_cache_entries(self):
+        # Exercise both a long JAR name and a tree with directories beyond MAX_PATH.
+        for length in (269, 390):
+            with self.subTest(length=length):
+                base = Path(self.enterContext(tempfile.TemporaryDirectory()))
+                name = "dev-launch-injector"
+                padding = length - len(str(library_path(base, name))) - 1
+                root = base / ("x" * max(1, padding))
+                self.assertGreaterEqual(len(str(library_path(root, name))), length)
+                # Seed independently of the code under test, even on Windows without long paths enabled.
+                storage = Path("\\\\?\\" + str(root)) if os.name == "nt" else root
+                storage.mkdir()
+                self.addCleanup(workflow.rmtree_long, root)
+                for script in ("gradle.properties", "settings.gradle", "build.gradle"):
+                    (storage / script).touch()
+                seed_game_files(storage)
+
+                def status(fresh):
+                    return game_assets._preflight(root, 1, "test", fresh=fresh)["phase"]
+
+                game_assets._check_cache(root)
+                self.assertTrue(game_assets._materialized(root))
+                self.assertTrue(game_assets._runtime_materialized(root, MARKERS))
+                self.assertEqual(status(False), "idle")
+                self.assertEqual(status(True), "idle")
+
+                jar = library_path(storage, name)
+                data = jar.read_bytes()
+                jar.write_bytes(data[:-1] + bytes([data[-1] ^ 1]))
+                self.assertEqual(status(False), "assets_required")
+                self.assertFalse(game_assets._runtime_materialized(root, MARKERS))
+                jar.unlink()
+                self.assertEqual(status(True), "assets_required")
+                other = storage / "other.jar"
+                other.write_bytes(data)
+                os.link(other, jar)
+                self.assertEqual(status(True), "blocked")
+                with self.assertRaises(StateError):
+                    game_assets._check_cache(root)
 
 
 class GameAssets(unittest.TestCase):
@@ -96,6 +121,8 @@ class GameAssets(unittest.TestCase):
         return build.release_state(self.store, self.pid)["client"]["phase"]
 
     def play(self):
+        # Even a warm cache can fail offline (for example, lost Gradle metadata).
+        seed_game_files(self.root)
         request = smoke.request_client(self.store, self.pid, **self.selection)
         self.store.decide_approval(request["id"], True)
         return smoke.run_client(self.store, self.pid, request["id"])
@@ -125,6 +152,7 @@ class GameAssets(unittest.TestCase):
         return result
 
     def test_legacy_matching_launch_recovers_once_without_rebuild_or_game(self):
+        seed_game_files(self.root)
         self.assertEqual(self.phase(), "idle")
         with self.assertRaises(StateError):
             self.request()
@@ -164,6 +192,68 @@ class GameAssets(unittest.TestCase):
         self.assertEqual(self.play()["status"], "CLIENT_CLOSED")
         self.assertIn("--offline", self.client.call_args.args[0])
         self.assertEqual([e["level"] for e in self.store.evidence(self.pid)].count("BUILD_PASS"), 1)
+
+    def test_cold_build_prepares_before_first_launch_with_independent_consent(self):
+        anchor = self.store.events_of(self.pid, "BUILD_RESULT")[-1]["id"]
+        self.assertEqual(self.release["client"], {"phase": "assets_required", "reason": "GAME_FILES_MISSING", "attempt": anchor})
+        with self.assertRaisesRegex(StateError, "Prepare Minecraft"):
+            smoke.request_client(self.store, self.pid, **self.selection)
+        request = self.request()
+        with self.assertRaises(StateError):
+            self.run_assets(request)
+        self.store.decide_approval(request, True, network=True)
+        self.assertEqual(self.run_assets(request)["status"], "ASSETS_READY")
+        self.assertEqual(self.phase(), "idle")
+        self.prepare.assert_called_once()
+        self.client.assert_not_called()
+        self.no_build.assert_not_called()
+        self.assertFalse(self.store.events_of(self.pid, "LAUNCH_ATTEMPT"))
+
+    def test_local_preflight_survives_an_unrelated_client_failure(self):
+        self.client.side_effect = fake_run("unrelated crash", 1)
+        self.play()
+        self.assertEqual(self.phase(), "failed")
+        library_path(self.root, "dev-launch-injector").unlink()
+        self.assertEqual(self.phase(), "assets_required")
+        self.assertEqual(self.run_assets(self.grant())["status"], "ASSETS_READY")
+        self.assertEqual(self.phase(), "idle")
+        self.client.assert_called_once()
+
+    def test_partial_cache_rechecks_when_requesting_and_spending_approvals(self):
+        seed_game_files(self.root)
+        clock = self.enterContext(patch.object(game_assets, "time"))
+        clock.monotonic.return_value = 1
+        with patch.object(game_assets, "_materialized", wraps=game_assets._materialized) as inspect:
+            self.assertEqual(self.phase(), "idle")
+            self.assertEqual(self.phase(), "idle")
+            inspect.assert_called_once()
+        grant = smoke.request_client(self.store, self.pid, **self.selection)["id"]
+        self.store.decide_approval(grant, True)
+        obj = self.root / game_assets._ASSETS / "objects/aa" / ("a" * 40)
+        obj.write_bytes(b"")
+        with self.assertRaisesRegex(StateError, "Prepare Minecraft"):
+            smoke.run_client(self.store, self.pid, grant)
+        self.client.assert_not_called()
+        self.assertEqual(self.phase(), "assets_required")
+        obj.unlink()
+        self.assertEqual(self.phase(), "assets_required")
+        pending = self.grant()
+        seed_game_files(self.root)
+        with self.assertRaises(StateError):
+            self.run_assets(pending)
+        self.prepare.assert_not_called()
+
+    def test_unsafe_cache_disables_game_but_keeps_package_available(self):
+        seed_game_files(self.root)
+        obj = self.root / game_assets._ASSETS / "objects/aa" / ("a" * 40)
+        obj.unlink()
+        os.link(self.java, obj)
+        release = build.release_state(self.store, self.pid)
+        self.assertEqual(release["test"], {"enabled": False, "reason": "UNSAFE"})
+        self.assertTrue(release["package"]["enabled"])
+        with self.assertRaises(StateError):
+            self.request()
+        self.prepare.assert_not_called()
 
     def test_missing_fabric_runtime_recovers_historical_generic_failure_with_fresh_review(self):
         self.client.side_effect = fake_run(RUNTIME, 1)
@@ -235,7 +325,7 @@ class GameAssets(unittest.TestCase):
         self.play()
         grant = self.grant()
         jar = library_path(self.root, "dev-launch-injector")
-        jar.parent.mkdir(parents=True)
+        jar.unlink()
         os.link(self.java, jar)
         with self.assertRaises(StateError):
             self.run_assets(grant)
@@ -272,6 +362,7 @@ class GameAssets(unittest.TestCase):
 
     def test_failed_preparation_requires_fresh_grant_and_does_not_launch(self):
         self.play()
+        (self.root / game_assets._INDEX).unlink()
         for runner in (fake_run("", 0), fake_run(PREPARED + "\n", 0), fake_run("error", 1), fake_run("", 1, killed=True)):
             grant = self.grant()
             self.prepare.side_effect = runner
@@ -310,7 +401,6 @@ class GameAssets(unittest.TestCase):
         self.play()
         grant = self.grant()
         link = self.root / ".gradle/blockminion-home/caches/fabric-loom/assets/indexes/unsafe.json"
-        link.parent.mkdir(parents=True)
         os.link(self.java, link)
         with self.assertRaises(StateError):
             self.run_assets(grant)

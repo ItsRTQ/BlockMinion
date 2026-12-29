@@ -650,6 +650,13 @@ def current_hashes(manifest: dict) -> dict[str, str]:
     return {k: v for k, v in files.items() if not is_runtime_path(k)}
 
 
+def revised_manifest(manifest: dict, *, run_id: str, actor: str, files: dict[str, str]) -> str:
+    """Append the accepted file hashes without changing the original generation record."""
+    revision = {"run": run_id, "actor": actor, "at": time.time(), "files": files}
+    updated = {**manifest, "revisions": [*manifest.get("revisions", []), revision]}
+    return json.dumps(updated, indent=2) + "\n"
+
+
 def accept_changes(path: Path, *, run_id: str, actor: str, changed: list[str]) -> dict:
     """Record files a worker reported as changed (or added) as a manifest revision attributed to a run.
     Only reported files are re-hashed: anything else that differs stays CHANGED (unreported = tampered)."""
@@ -671,8 +678,7 @@ def accept_changes(path: Path, *, run_id: str, actor: str, changed: list[str]) -
         if before.get(relative) != digest:
             files[relative] = digest
     if files:
-        manifest.setdefault("revisions", []).append({"run": run_id, "actor": actor, "at": time.time(), "files": files})
-        manifest_file.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf8")
+        manifest_file.write_text(revised_manifest(manifest, run_id=run_id, actor=actor, files=files), encoding="utf8")
     return {"accepted": sorted(files), "unchanged_or_missing": skipped}
 
 

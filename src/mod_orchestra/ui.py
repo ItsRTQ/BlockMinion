@@ -1,5 +1,6 @@
 """Local-only browser GUI with per-process bearer token; no silent shell or network install."""
 from __future__ import annotations
+from dataclasses import asdict
 import sqlite3
 import threading
 import time
@@ -20,7 +21,7 @@ from .workflow import new_project, preview_project, start_from_idea, plan_projec
 from .build import request_build, build_project, tail_log, approval_current, package_jar, reconcile_execution
 from .diagnostics import project_diagnose
 from .dispatch import dispatch, dispatch_with_retry, orchestrate, provider_for
-from .provider import DESIGN_MAX_CALLS, TEXT_ONLY_PROVIDERS, design_task
+from .provider import DESIGN_MAX_CALLS, PROVIDER_CAPABILITIES, capabilities_for, design_task
 from .guidance import guidance
 from .feedback import model_gallery, file_for_ui, give_model_feedback
 from .interpreter import answer
@@ -29,9 +30,11 @@ from .game_assets import ASSET_KIND, request_assets, prepare_assets
 from .evidence import record_evidence
 from .fabric import mod_version, validate_generated
 from .redact import redact
+from . import update_drafts
 
 MAX_BODY = 7_000_000  # texture (≤2 MB) and sound (≤5 MB) uploads arrive base64-encoded
 STATIC_IMAGES = {
+    "/ship-scout.png": "image/png", "/ship-orbiter.png": "image/png",
     "/favicon.ico": "image/x-icon", "/favicon.png": "image/png", "/apple-touch-icon.png": "image/png",
     "/blockminion.png": "image/png", "/building-192.webp": "image/webp", "/building-still.png": "image/png",
     "/mascot-planning.png": "image/png", "/mascot-ready.png": "image/png", "/mascot-repair.png": "image/png",
@@ -76,6 +79,16 @@ def _save_settings(store, payload):
             "role_models": store.get_global("role_models:" + current) or {}}
 
 
+def _worldgen(project):
+    """A read-only view of declarations for the active version, including update drafts."""
+    spec = project["spec"]
+    return {**{k: spec.get(k, []) for k in ("structures", "biomes", "dimensions", "ores")},
+            "mobs": [m["identifier"] for m in spec.get("mobs", [])],
+            "blocks": [f["identifier"] for f in spec.get("features", []) if f["kind"] == "block"],
+            "generated": project["status"] in ("SOURCE_GENERATED_UNVERIFIED", "BUILD_PASSED_GAME_UNTESTED",
+                                                "BUILD_FAILED", "GAME_VERIFIED")}
+
+
 def serve(store: Store, port: int = 8765) -> None:
     if not 1024 <= port <= 65535:
         raise ValueError("Use a port between 1024 and 65535")
@@ -89,7 +102,7 @@ def serve(store: Store, port: int = 8765) -> None:
     commands = [threading.Lock() for _ in range(64)]
     finished_jobs: list[dict] = []   # the last jobs that ended, newest last: the banner shows what finished and where to look
 
-    def start_job(pid: str, job: str, fn) -> dict:
+    def start_job(pid: str, job: str, fn, *, stop=None, run_revision=None) -> dict:
         """The UI is the user: long operations (agent runs, builds, smokes, the game client) run in a
         background thread; the page polls /api/project/<id> whose `job` field shows progress and outcome."""
         with inflight_lock:
@@ -97,6 +110,8 @@ def serve(store: Store, port: int = 8765) -> None:
             if cur and cur["thread"].is_alive():
                 raise StateError(f"'{cur['job']}' is still running for this project; wait for it to finish")
             entry = {"job": job, "started": time.time(), "result": None, "error": None}
+            if stop is not None:
+                entry.update(stop=stop, run_revision=run_revision)
             def worker():
                 try:
                     entry["result"] = fn()
@@ -126,7 +141,8 @@ def serve(store: Store, port: int = 8765) -> None:
         reason = result.get("reason") if isinstance(result, dict) else None
         if e.get("error"):
             reason = {"run-client": "CLIENT_FAILED", "prepare-assets": "ASSETS_FAILED"}.get(e["job"])
-        return {"job": e["job"], "started_at": e["started"], "running": running, "elapsed_s": round(time.time() - e["started"], 1),
+        controls = {"run_revision": e["run_revision"], "stop_requested": e["stop"].is_set()} if "stop" in e else {}
+        return {**controls, "job": e["job"], "started_at": e["started"], "running": running, "elapsed_s": round(time.time() - e["started"], 1),
                 "result": result, "reason": reason, "error": e.get("error")}
 
     def selected_provider(payload: dict):
@@ -138,7 +154,7 @@ def serve(store: Store, port: int = 8765) -> None:
     def start_dispatch(pid: str, payload: dict) -> dict:
         task_id = payload.get("task") or None
         provider = selected_provider(payload)
-        if provider.name in TEXT_ONLY_PROVIDERS:
+        if capabilities_for(provider.name).execution != "direct":
             if not isinstance(task_id, str):
                 raise InputError("Select the specific task you want to run.")
             if design_task(pid, task_id, "designer"):
@@ -239,6 +255,9 @@ def serve(store: Store, port: int = 8765) -> None:
         def handle_api(self, body: dict | None = None):
             path = unquote(urlparse(self.path).path)  # ids may arrive percent-encoded (task ids contain ':')
             payload = body or {}
+            if "hook_side" in payload and (payload.get("automatic") is not True
+                                           or not re.fullmatch(r"/api/project/[^/]+/chat-(launch|resume)", path)):
+                raise InputError("Fabric hooks require a reviewed coding step in the chat plan.")
             if self.command == "GET":
                 if path == "/api/profile":
                     return {"minecraft": PROFILE["minecraft"], "loader": PROFILE["loader"],
@@ -251,6 +270,7 @@ def serve(store: Store, port: int = 8765) -> None:
                     current = provider_name_for(store)
                     from .provider import ROLES_WITH_TASKS, PLANNING_ONLY, planning_blocked
                     return {"provider": current, "dispatch_blocked": planning_blocked(), "planning_only": list(PLANNING_ONLY),
+                            "capabilities": {name: asdict(policy) for name, policy in PROVIDER_CAPABILITIES.items()},
                             "design_available": design_available(),
                             "designer_model": provider_for(store).model_for("designer"),
                             "saved": store.get_global("provider"), "env": os.environ.get("CRAFTCTL_PROVIDER"),
@@ -266,7 +286,8 @@ def serve(store: Store, port: int = 8765) -> None:
                         done = list(finished_jobs)
                     return snapshot(store, inflight, done)
                 if path == "/api/projects":
-                    return [p | {"version": mod_version(p)} for p in store.projects()]
+                    return [p | {"version": mod_version(p), "update_active": bool(store.get_setting(p["id"], "update_draft"))}
+                            for p in store.projects()]
                 if path.startswith("/api/run/"):
                     run_id = path.removeprefix("/api/run/")
                     if "/" in run_id: raise InputError("Unexpected run path")
@@ -287,12 +308,16 @@ def serve(store: Store, port: int = 8765) -> None:
                                     task["design_revision"] = design_revision(store, pid, task["id"])
                                 except (StateError, InputError, OSError) as exc:
                                     task.update(design_mediated=False, design_error=redact(str(exc))[:350])
-                        return data | {"dispatching": busy, "job": js,
+                        update = update_drafts.view(store, pid, data["release"])
+                        if store.project(pid)["root"] != data["root"]:
+                            raise StateError("The active version changed. Reopen this project.")
+                        return data | {"dispatching": busy, "job": js, "update": update,
                                        "guidance": guidance(store, pid, release=data["release"], approvals=data["approvals"]),
                                        "gallery": model_gallery(store, pid)}
                     if len(parts) != 4: raise InputError("Unexpected subpath")
                     pid, op = parts[2], parts[3]
                     if op == "runs": return store.runs(pid)
+                    if op == "worldgen": return _worldgen(store.project(pid))
                     if op == "backups":
                         from .backups import listing
                         return listing(store, pid)
@@ -349,11 +374,18 @@ def serve(store: Store, port: int = 8765) -> None:
                 if path == "/api/projects":
                     if set(payload) == {"idea"}:
                         return start_from_idea(store, payload["idea"])
-                    if "name" in payload and set(payload) <= {"idea", "name", "package", "preview_id"}:
+                    if "name" in payload and "idea" in payload and set(payload) <= {"idea", "name", "package", "preview_id", "creative_scope"}:
                         if "preview_id" in payload and not isinstance(payload["preview_id"], str):
                             raise InputError("Invalid preview ID")
-                        return start_from_idea(store, payload["idea"], name=payload["name"] or "",
-                                               package=payload.get("package", ""), preview_id=payload.get("preview_id"))
+                        from . import creative
+                        from .conversation import ConversationTransaction
+                        level = creative.validate_scope(payload.get(creative.KEY, creative.DEFAULT))
+                        with store.tx() as connection:
+                            local = ConversationTransaction(store, connection)
+                            project = start_from_idea(local, payload["idea"], name=payload["name"] or "",
+                                                      package=payload.get("package", ""), preview_id=payload.get("preview_id"))
+                            local.set_setting(project["id"], creative.KEY, level, actor="user")
+                            return project
                     if set(payload) != {"idea", "name", "id", "package"}:
                         raise InputError("Invalid project fields")
                     return new_project(store, name=payload["name"], mod_id=payload["id"], package=payload["package"],
@@ -363,6 +395,22 @@ def serve(store: Store, port: int = 8765) -> None:
                     if len(parts) != 4:
                         raise InputError("Invalid project command")
                     pid, op = parts[2], parts[3]
+                    if op in ("gear-preview", "gear-apply"):
+                        from . import gear_edits
+                        if op == "gear-preview" and set(payload) == {"text"}:
+                            return gear_edits.preview(store, pid, payload["text"])
+                        if op == "gear-apply" and set(payload) == {"text", "ids", "revision", "confirmed"}:
+                            return gear_edits.apply(store, pid, **payload)
+                        raise InputError("Review the current gear selection.")
+                    if op in ("start-update", "discard-update"):
+                        if op == "start-update":
+                            result = update_drafts.start(store, pid, **selection(payload), confirmed=payload.get("confirmed"))
+                        else:
+                            result = update_drafts.discard(store, pid, key=payload.get("key"), revision=payload.get("revision"),
+                                                           confirmed=payload.get("confirmed"))
+                        with inflight_lock:
+                            inflight.pop(pid, None)
+                        return result
                     if op in ("build", "build-bg", "run-client", "prepare-assets", "gametest", "server-smoke"):
                         kinds = {"build": "execute_gradle_build", "build-bg": "execute_gradle_build",
                                  "prepare-assets": ASSET_KIND,
@@ -461,10 +509,7 @@ def serve(store: Store, port: int = 8765) -> None:
                                            shape=str(payload.get("shape") or ""), color=str(payload.get("color") or ""),
                                            tool=str(payload.get("tool") or ""), mining_level=str(payload.get("mining_level") or ""), variants=[str(v) for v in (payload.get("variants") or [])])
                     if op == "worldgen":
-                        sp = store.project(pid)["spec"]
-                        return {"structures": sp.get("structures", []), "biomes": sp.get("biomes", []), "dimensions": sp.get("dimensions", []), "ores": sp.get("ores", []),
-                                "mobs": [m["identifier"] for m in sp.get("mobs", [])], "blocks": [f["identifier"] for f in sp.get("features", []) if f["kind"] == "block"],
-                                "generated": store.project(pid)["status"] in ("SOURCE_GENERATED_UNVERIFIED", "BUILD_PASSED_GAME_UNTESTED", "BUILD_FAILED", "GAME_VERIFIED")}
+                        return _worldgen(store.project(pid))
                     if op == "add-structure":
                         from .specedit import add_structure
                         return add_structure(store, pid, identifier=str(payload.get("identifier", "")), label=str(payload.get("label", "")), layers=[[str(r) for r in l] for l in (payload.get("layers") or [])],
@@ -505,32 +550,50 @@ def serve(store: Store, port: int = 8765) -> None:
                         from .modmap import request_feature
                         return request_feature(store, pid, title=str(payload.get("title", "")), description=str(payload.get("description", "")),
                                                acceptance=[str(a) for a in (payload.get("acceptance") or [])], derived_from=[str(d) for d in (payload.get("derived_from") or [])])
+                    if op == "chat-scope":
+                        from .conversation import ConversationTransaction, change_scope
+                        with store.tx() as connection:
+                            return change_scope(ConversationTransaction(store, connection), pid, payload)
                     if op == "chat-send":
                         return send_message(pid, payload)
                     if op == "chat":
                         from .chat import send
-                        if payload.get("attachments") and selected_provider(payload).name in TEXT_ONLY_PROVIDERS:
+                        if payload.get("attachments") and not capabilities_for(selected_provider(payload).name).attachments:
                             raise InputError("This provider cannot read attachments.")
                         return send(store, pid, str(payload.get("text", "")), [str(a) for a in (payload.get("attachments") or [])][:50], [str(t) for t in (payload.get("tasks") or [])][:50])
                     if op == "chat-attach":   # one file per request (base64): what it is is decided by its bytes
                         from .attachments import add_base64
                         from .conversation import is_draft
-                        if is_draft(store, pid) or selected_provider(payload).name in TEXT_ONLY_PROVIDERS:
+                        if is_draft(store, pid) or not capabilities_for(selected_provider(payload).name).attachments:
                             raise InputError("Attachments require a generated project and a file-capable provider.")
                         return add_base64(store, pid, str(payload.get("name", "")), str(payload.get("data_base64", "")))
                     if op == "chat-detach":
                         from .attachments import remove
                         return remove(store, pid, str(payload.get("id", "")))
-                    if op == "chat-launch":
+                    if op == "chat-stop":
+                        with inflight_lock:
+                            entry = inflight.get(pid)
+                            if (not entry or "stop" not in entry or not entry["thread"].is_alive()
+                                    or entry["run_revision"] != payload.get("run_revision")):
+                                raise StateError("This plan is no longer running.")
+                            entry["stop"].set()
+                            return {"stop_requested": True}
+                    if op in ("chat-launch", "chat-resume"):
                         from .chat import launch
                         if not isinstance(payload.get("turn"), str) or not payload["turn"]:
                             raise InputError("Review the latest plan before launching it.")
                         from .conversation import ConversationTransaction
                         with store.tx() as connection:
                             local = ConversationTransaction(store, connection)
-                            if payload.get("provider") != provider_for(local).name or not payload.get("plan_revision"):
-                                raise StateError("Review the latest provider and plan before launching.")
-                            return launch(local, pid, expected_turn=payload["turn"], revision=payload["plan_revision"])
+                            if op == "chat-launch" and "automatic" not in payload:
+                                if payload.get("provider") != provider_for(local).name or not payload.get("plan_revision"):
+                                    raise StateError("Review the latest provider and plan before launching.")
+                                return launch(local, pid, expected_turn=payload["turn"], revision=payload["plan_revision"])
+                            from . import plan_run
+                            approved = plan_run.prepare(local, pid, payload, resume=op == "chat-resume")
+                        stop = threading.Event() if payload.get("bounded") is True else None
+                        return start_job(pid, "orchestrate", lambda: plan_run.run(store, pid, *approved, stop=stop),
+                                         stop=stop, run_revision=payload.get("run_revision"))
                     if op == "made-adopt":   # something found in the code becomes tracked content (a card)
                         from .made import adopt
                         return adopt(store, pid, str(payload.get("id", "")), kind=payload.get("kind") or None, card=payload.get("card") or None, what=str(payload.get("what") or ""))
@@ -542,10 +605,24 @@ def serve(store: Store, port: int = 8765) -> None:
                         return scan(store, pid)
                     if op == "chat-skip":
                         from .chat import skip_step
-                        return skip_step(store, pid, int(payload.get("step") or 0))
+                        from .conversation import ConversationTransaction
+                        with store.tx() as connection:
+                            return skip_step(ConversationTransaction(store, connection), pid,
+                                             int(payload.get("step") or 0), revision=payload.get("skip_revision"))
+                    if op == "chat-brief":
+                        from .plan_brief import save
+                        return save(store, pid, payload)
+                    if op == "chat-approve-draft":
+                        from .plan_brief import approve_draft
+                        return approve_draft(store, pid, payload)
+                    if op == "chat-review":
+                        from .chat import review_decision
+                        return review_decision(store, pid, payload)
                     if op == "chat-discard":
                         from .chat import discard
-                        return discard(store, pid)
+                        if not payload.get("revision"):
+                            raise InputError("Review the current plan before discarding it.")
+                        return discard(store, pid, revision=payload["revision"])
                     if op == "ask":
                         from .ask import request_ask
                         return request_ask(store, pid, str(payload.get("text", "")))
@@ -663,6 +740,10 @@ def serve(store: Store, port: int = 8765) -> None:
                         except ValueError:
                             raise InputError("the files must be base64") from None
                         return modeledit.import_model(store, pid, mob, files)
+                    if op == "repair-mob-registration":
+                        from .mob_registration import repair
+                        return repair(store, pid, str(payload.get("mob", "")), revision=payload.get("revision"),
+                                      confirmed=payload.get("confirmed"))
                     if op == "mob-scale":
                         from .models import set_mob_scale
                         return set_mob_scale(store, pid, str(payload.get("mob", "")), payload.get("scale"))
@@ -780,7 +861,10 @@ def serve(store: Store, port: int = 8765) -> None:
                 if len(parts) == 4 and parts[:2] in (["api", "project"], ["api", "task"]):
                     pid = parts[2].split(":", 1)[0]
                     with commands[hash(pid) % len(commands)]:
-                        if (job_status(pid) or {}).get("running") and parts[3] not in ("worldgen", "item3d-estimate"):
+                        workspace = store.get_setting(pid, "update_draft", {}).get("key", "")
+                        if self.headers.get("X-BlockMinion-Workspace", "") != workspace:
+                            raise StateError("The active version changed. Reopen this project before continuing.")
+                        if (job_status(pid) or {}).get("running") and parts[3] not in ("worldgen", "item3d-estimate", "chat-stop"):
                             raise StateError("A job is still running for this project. Wait for it to finish.")
                         if parts[3] not in ("worldgen", "item3d-estimate", "reconcile-execution") and store.get_setting(pid, "execution_lock"):
                             raise StateError("Finish or reconcile the current execution before making changes.")

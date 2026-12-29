@@ -32,7 +32,7 @@ FORMAT = 1
 MAX_NOTE = 200
 BY_PROJECT = ("events", "tasks", "approvals", "evidence", "runs", "project_settings", "feature_cards", "chat")
 BY_TASK = {"task_instructions": ("task_id",), "task_edges": ("predecessor", "successor")}
-LIVE_SETTINGS = {"execution_lock", "update_pair"}
+LIVE_SETTINGS = {"execution_lock", "update_pair", "update_draft", "update_snapshot"}
 
 
 def _folder(pid: str) -> Path:
@@ -78,6 +78,8 @@ def create(store: Store, pid: str, note: str = "", *, automatic: bool = False) -
 
 
 def _create_locked(store: Store, pid: str, note: str, *, automatic: bool) -> dict:
+    if store.get_setting(pid, "update_draft"):
+        raise StateError("Return to the saved version before backing up or restoring this project.")
     project = store.project(pid)
     note = " ".join((note or "").split())[:MAX_NOTE]
     root = safe_path(Path(project["root"]))
@@ -127,12 +129,14 @@ def listing(store: Store, pid: str) -> list[dict]:
 def remove(store: Store, pid: str, bid: str) -> dict:
     """USER-ONLY: delete one backup."""
     store.project(pid)
+    if store.get_setting(pid, "update_draft"):
+        raise StateError("Return to the saved version before deleting backups.")
     _path(pid, bid).unlink()
     store.add_event(pid, "user", "BACKUP_DELETED", {"backup": bid})
     return {"deleted": bid}
 
 
-def _put_back(con, pid: str, rows: dict) -> None:
+def _put_back(con, pid: str, rows: dict, *, discard_update: bool = False) -> None:
     """Replace the project's rows with the backup's, inside one transaction (all of it or none of it)."""
     known = {t: [(r["name"], r["type"].upper(), r["pk"]) for r in con.execute(f"PRAGMA table_info({t})")] for t in ("projects", *BY_PROJECT, *BY_TASK)}
     for table, items in rows.items():
@@ -149,14 +153,14 @@ def _put_back(con, pid: str, rows: dict) -> None:
         raise StateError("This backup is not of this project")
     # A snapshot is never authority to run a process. Apply the same rule to older backups.
     lock = con.execute("SELECT value_json FROM project_settings WHERE project_id=? AND key='execution_lock'", (pid,)).fetchone()
-    if not lock or json.loads(lock[0])["operation"] != "restore":
+    if not lock or json.loads(lock[0])["operation"] != ("discard_update" if discard_update else "restore"):
         raise StateError("A restore requires the project execution lock.")
     rows["project_settings"] = [r for r in rows.get("project_settings", []) if r["key"] not in LIVE_SETTINGS]
     rows["evidence"] = [r for r in rows.get("evidence", []) if r["level"] != "UPDATE_REHEARSAL"]
     for approval in rows.get("approvals", []):
         if approval["state"] in ("PENDING", "GRANTED"):
             approval["state"] = "DENIED"
-    if rows["projects"][0]["status"] in ("BUILD_PASSED_GAME_UNTESTED", "GAME_VERIFIED"):
+    if not discard_update and rows["projects"][0]["status"] in ("BUILD_PASSED_GAME_UNTESTED", "GAME_VERIFIED"):
         rows["projects"][0]["status"] = "SOURCE_GENERATED_UNVERIFIED"
     for table, cols in BY_TASK.items():
         con.execute(f"DELETE FROM {table} WHERE " + " OR ".join(f"{c} IN (SELECT id FROM tasks WHERE project_id=?)" for c in cols), (pid,) * len(cols))

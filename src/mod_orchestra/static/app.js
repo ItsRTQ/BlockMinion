@@ -83,6 +83,10 @@ async function api(path, payload, download = false) {
     throw new Error(copy(...providerBlockMessage(provider)));
   }
   const options = { headers: { Authorization: "Bearer " + token } };
+  if (payload !== undefined && lastProject?.update?.key &&
+      (path.startsWith("/api/project/" + lastProject.id + "/") || decodeURIComponent(path).startsWith("/api/task/" + lastProject.id + ":"))) {
+    options.headers["X-BlockMinion-Workspace"] = lastProject.update.key;
+  }
   if (payload !== undefined) { options.method = "POST"; options.headers["Content-Type"] = "application/json"; options.body = JSON.stringify(payload); }
   const r = await fetch(path, options);
   if (download && r.ok) return r;
@@ -92,10 +96,21 @@ async function api(path, payload, download = false) {
 }
 const RUNTIME_LABELS = { "claude-code": "Claude Code", "gemini-cli": "Gemini CLI", "antigravity-cli": "Antigravity CLI" };
 let runtimeId = "claude-code";
-const runtimeName = (provider = runtimeId) => RUNTIME_LABELS[provider] || provider;
-let blockedRuntimes = {}, planningRuntimes = [];
-const dispatchBlocked = (provider = runtimeId) => !!blockedRuntimes[provider];
-const executionBlocked = (provider = runtimeId) => dispatchBlocked(provider) || planningRuntimes.includes(provider);
+const runtimeName = (provider = runtimeId) => Object.hasOwn(RUNTIME_LABELS, provider) ? RUNTIME_LABELS[provider] : provider;
+// Compatibility with a server that predates capability reports. Once a report
+// is present, a missing provider cannot inherit the old direct execution path.
+const legacyDirect = {execution:"direct", coding:"direct", design:"direct", attachments:true};
+const legacyDesign = {execution:"reviewed", coding:"none", design:"reviewed", actions:["make_3d","animate","modify_model"]};
+const legacyCapabilities = {
+  "claude-code": legacyDirect, fake: {...legacyDirect, attachments:false},
+  "gemini-cli": legacyDesign,
+  "antigravity-cli": {...legacyDesign, coding:"reviewed", actions:[...legacyDesign.actions,"feature","change"]}
+};
+let blockedRuntimes = {}, runtimeCapabilities = legacyCapabilities;
+const capabilitiesFor = (provider = runtimeId) => Object.hasOwn(runtimeCapabilities, provider) ? runtimeCapabilities[provider] || {} : {};
+const dispatchBlocked = (provider = runtimeId) => !!blockedRuntimes[provider] ||
+  !["direct", "reviewed"].includes(capabilitiesFor(provider).execution);
+const executionBlocked = (provider = runtimeId) => dispatchBlocked(provider) || capabilitiesFor(provider).execution !== "direct";
 const changedDesigner = (task, provider = runtimeId) => !!task?.design_provider && task.design_provider !== provider;
 function designerNotice(task) {
   const name = runtimeName(task.design_provider);
@@ -106,6 +121,9 @@ const canDispatch = (task, provider = runtimeId) => !dispatchBlocked(provider) &
 const providerBlockMessage = (provider = runtimeId) => dispatchBlocked(provider) ? [
   `${runtimeName(provider)} cannot run with the required restrictions. Choose another provider in Settings.`,
   `${runtimeName(provider)} no admite los permisos restringidos necesarios. Elige otro proveedor en Opciones.`
+] : capabilitiesFor(provider).coding === "reviewed" ? [
+  `${runtimeName(provider)} can plan and design supported 3D assets. Launch coding plans in Chat. Keep code and 3D design in separate plans. For research or automatic build repairs, choose another provider.`,
+  `${runtimeName(provider)} puede planificar y diseñar recursos 3D compatibles. Inicia los planes de código en el chat. Separa el código y el diseño 3D en planes distintos. Para investigar o reparar errores de compilación automáticamente, elige otro proveedor.`
 ] : [
   `${runtimeName(provider)} can plan and send text for supported 3D designs. BlockMinion runs the 3D tools locally. Code changes need another provider in Settings.`,
   `${runtimeName(provider)} puede planificar y enviar texto para diseños 3D compatibles. BlockMinion usa las herramientas 3D en tu equipo. Para cambiar código, elige otro proveedor en Opciones.`
@@ -113,13 +131,13 @@ const providerBlockMessage = (provider = runtimeId) => dispatchBlocked(provider)
 function useRuntime(settings) {
   runtimeId = settings.provider || runtimeId;
   blockedRuntimes = settings.dispatch_blocked || {};
-  planningRuntimes = settings.planning_only || [];
+  runtimeCapabilities = settings.capabilities === undefined ? legacyCapabilities : settings.capabilities || {};
 }
 // Text-only providers never receive direct tool access. A design may be run only
 // through the explicit review below and for a task the controller can install.
 const designRetry = task => ["FAILED", "BLOCKED", "WAITING_USER"].includes(task.state);
 function mediatedDesign(p, task, provider = runtimeId) {
-  if (!p || changedDesigner(task, provider) || !planningRuntimes.includes(provider) || dispatchBlocked(provider)
+  if (!p || changedDesigner(task, provider) || capabilitiesFor(provider).design !== "reviewed" || dispatchBlocked(provider)
     || task?.role !== "designer" || task.design_mediated !== true || !task.id.startsWith(p.id + ":")
     || typeof task.design_revision !== "string" || !task.design_revision.trim()) return false;
   return /^(?:MODEL:[a-z][a-z0-9_]{1,49}|(?:ITEM3D|BLOCK3D|ARMOR3D|PROJ3D|ANIMATE:(?:mob|block|item|projectile)):[a-z][a-z0-9_]{1,49}(?::(?:[2-9]|[1-9]\d+))?)$/.test(task.id.slice(p.id.length + 1));
@@ -166,7 +184,8 @@ async function reviewDesign(p, task, saved = false) {
   let submitted = false;
   try {
     const settings = await api("/api/settings");
-    if (settings.provider !== provider || settings.dispatch_blocked?.[provider] || !settings.planning_only?.includes(provider)
+    const reviewed = settings.capabilities === undefined ? settings.planning_only?.includes(provider) : settings.capabilities?.[provider]?.design === "reviewed";
+    if (settings.provider !== provider || settings.dispatch_blocked?.[provider] || !reviewed
       || !Object.hasOwn(settings, "designer_model") || !stillCurrent()) throw new Error(changed);
     if (settings.design_available !== true || settings.available?.[provider] === false) {
       const issues = [];
@@ -287,6 +306,7 @@ function show(view) {
   toggleProjects(false);
   for (const v of document.querySelectorAll(".view")) v.classList.add("hidden");
   qs("view-" + view).classList.remove("hidden");
+  MapView.paintSky(view === "project" ? selected : null);
 }
 qs("nav-new").onclick = () => { show("new"); selected = null; renderProjectList(); qs("new-name").focus(); };
 // Settings overlays the current workspace logically. Keep its DOM and tabs intact.
@@ -366,7 +386,11 @@ qs("del-go").onclick = async () => {
     const gone = deleteTarget.id, wasOpen = gone === selected;
     const out = await api(`/api/project/${gone}/delete`, { confirm: gone, workspace: qs("del-workspace").checked });
     chatState.drafts.delete(gone);
+    gearDrafts.delete(gone);
     observationDrafts.delete(gone);
+    workspaceKeys.delete(gone);
+    uncertainTurns.delete(gone);
+    chatIssues.delete(gone);
     if (chatState.pid === gone) { chatState.pid = null; qs("chat-text").value = ""; }
     closeModal("modal-delete"); toast(copy(`Deleted ${gone}${out.workspace_removed ? " and its workspace" : ""}.`, `Se eliminó ${gone}${out.workspace_removed ? " y su carpeta de trabajo" : ""}.`), "ok"); deleteTarget = null;
     if (!wasOpen) return void await renderProjectList();   // another project was deleted: the open one stays open
@@ -431,6 +455,7 @@ function closeProjectMenus(except) {
 }
 function projectMenu(p) {
   const frag = document.createDocumentFragment();
+  if (p.update_active) return frag; // No backup, restore or deletion across versions.
   const more = el("button", "\u22EE", "proj-more"); more.type = "button";
   localize(more, "More options", "Más opciones", "title");
   localize(more, `More options for ${p.name}`, `Más opciones de ${p.name}`, "aria-label");
@@ -487,7 +512,9 @@ async function renderProjectList() {
     const b = el("button", null, "proj" + (p.id === selected ? " active" : ""));
     b.dataset.pid = p.id;
     const work = el("div", null, "pwork"); work.hidden = true;
-    const stage = projectStatus(p.id === selected && p.id === lastProject?.id ? lastProject : p).map(s => [versionLabel(p), s].filter(Boolean).join(" · "));
+    const state = p.update_active ? ["Update draft", "Borrador de actualización"] :
+      projectStatus(p.id === selected && p.id === lastProject?.id ? lastProject : p);
+    const stage = state.map(s => [versionLabel(p), s].filter(Boolean).join(" · "));
     const left = el("div"); left.append(el("div", p.name, "pname"), localText("div", ...stage, "pstage"), work);
     if (counts.get(p.name) > 1) left.append(el("div", p.id, "project-id"));
     const dot = el("span", null, "dot"); dot.style.background = p.status === "GAME_VERIFIED" ? "var(--ok)" : p.status.startsWith("BUILD_PASSED") ? "var(--info)" : p.status === "BUILD_FAILED" ? "var(--bad)" : "var(--dim)";
@@ -523,6 +550,24 @@ qs("new-advanced").ontoggle = async () => {
   }
 };
 const newName = qs("new-name"), newId = qs("new-id"), newPackage = qs("new-package");
+const scopeOptions = {
+  minimal: ["Minimal", "Mínimo", "Clarify only what’s essential.", "Aclara solo lo imprescindible."],
+  medium: ["Medium", "Medio", "Allow one optional improvement per proposal.", "Permite una mejora opcional por propuesta."],
+  custom: ["Custom", "A medida", "Explore ideas together, one question at a time.", "Explora alternativas de una en una."],
+};
+function scopeHint(select) {
+  const [, , en, es] = scopeOptions[select.value];
+  localize(qs(select.id + "-hint"), en, es);
+}
+for (const select of [qs("new-scope"), qs("chat-scope")]) {
+  for (const [key, [en, es]] of Object.entries(scopeOptions)) {
+    const option = localText("option", en, es);
+    option.value = key; option.defaultSelected = key === "medium";
+    select.append(option);
+  }
+  scopeHint(select);
+}
+qs("new-scope").onchange = e => scopeHint(e.target);
 const idConflict = "Project ID changed. Preview it again before creating the project.";
 const invalidName = "Enter a mod name on one line (1–80 characters).";
 let previewTimer, preview;
@@ -586,14 +631,16 @@ qs("new-form").onsubmit = async (e) => {
   if (!name) { localize(error, "Enter a mod name.", "Escribe el nombre del mod."); newName.setAttribute("aria-invalid", "true"); newName.focus(); return; }
   if (!idea) { localize(error, "Describe your idea first.", "Escribe tu idea primero."); text.setAttribute("aria-invalid", "true"); text.focus(); return; }
   const start = navigation;
-  send.disabled = true; newName.readOnly = newPackage.readOnly = text.readOnly = true;
+  const scope = qs("new-scope");
+  send.disabled = scope.disabled = true; newName.readOnly = newPackage.readOnly = text.readOnly = true;
   localize(send.querySelector("span"), "Saving…", "Guardando…");
   try {
     const id = await previewId(name);
     if (navigation !== start) return;
     if (!id) { newName.focus(); return; }
-    const p = await api("/api/projects", { name, idea, preview_id: id, ...(override && { package: override }) });
-    qs("new-form").reset(); qs("new-advanced").open = false; resetPreview();
+    const p = await api("/api/projects", { name, idea, preview_id: id, ...(override && { package: override }),
+      ...(scope.value !== "medium" && {creative_scope: scope.value}) });
+    qs("new-form").reset(); scopeHint(scope); qs("new-advanced").open = false; resetPreview();
     if (navigation === start) await openProject(p.id);
     else await renderProjectList();
   } catch (err) {
@@ -611,7 +658,7 @@ qs("new-form").onsubmit = async (e) => {
     } else if (err.message === idConflict) newId.focus();
     else text.focus();
   } finally {
-    send.disabled = false; newName.readOnly = newPackage.readOnly = text.readOnly = false;
+    send.disabled = scope.disabled = false; newName.readOnly = newPackage.readOnly = text.readOnly = false;
     localize(send.querySelector("span"), "Start chat", "Empezar chat");
   }
 };
@@ -735,7 +782,8 @@ async function renderRuntime(ticket) {
 let lastFp = null, deferredRefresh = null, lastRefreshAt = 0;
 const isProjectView = () => !qs("view-project").classList.contains("hidden");
 // what the page shows depends on this payload; the job's elapsed time moves on its own, so it is left out
-const fingerprint = (p) => JSON.stringify({ ...p, job: p.job ? { job: p.job.job, running: p.job.running, error: p.job.error } : null });
+const fingerprint = (p) => JSON.stringify({ ...p, job: p.job ? { job: p.job.job, running: p.job.running, error: p.job.error,
+  run_revision: p.job.run_revision, stop_requested: p.job.stop_requested } : null });
 
 // The user opens a project: navigate to it and draw everything.
 async function openProject(id, fromPanel = false) {
@@ -754,12 +802,38 @@ async function openProject(id, fromPanel = false) {
   if (selected !== id || !isProjectView()) return;
   Activity.seen(id);
 }
+// A second window can change a project's working copy even while this tab
+// is viewing another project. Remember the last generation of each draft.
+const workspaceKeys = new Map();
+const sameWorkspace = p => workspaceKeys.get(p.id) === p.update?.key;
+function syncWorkspace(p) {
+  if (sameWorkspace(p)) return;
+  const id = p.id;
+  gearDrafts.delete(id);
+  if (workspaceKeys.has(id)) {
+    // Only text and task selections from the saved version may carry forward
+    // when an update starts. Never carry them out of a discarded draft.
+    chatState.drafts.delete(id);
+    if (chatState.pid === id) chatState.pid = null;
+  }
+  if (p.update?.key) workspaceKeys.set(id, p.update.key);
+  else workspaceKeys.delete(id);
+  observationDrafts.delete(id);
+  const form = qs("evidence-form");
+  if (form.dataset.pid === id) delete form.dataset.pid;
+  uncertainTurns.delete(id);
+  chatIssues.delete(id);
+  delete chatState.seen[id];
+  if (visibleChat?.pid === id) visibleChat = null;
+  if (mentionCards.pid === id) Object.assign(mentionCards, {pid:null, at:0, list:[], folders:[]});
+}
 // Draw a project's payload without moving the user: the scroll, the open sections and the focus survive the rebuild.
 async function renderProject(p) {
   const id = p.id, snap = Guard.snapshot(); Guard.hold(snap);
   // renderChat follows the latest message if the reader was already at the end.
   snap.inner = snap.inner.filter(([key]) => key !== "chat-messages");
   try {
+    syncWorkspace(p);
     lastProject = p; lastFp = fingerprint(p);
     qs("release-error").textContent = "";
     qs("view-project").classList.toggle("idea-stage", isIdea(p));
@@ -830,6 +904,8 @@ const buildKind = "execute_gradle_build";
 const assetsKind = "prepare_minecraft_assets";
 const prepareLabel = ["Prepare game files", "Preparar archivos del juego"];
 const clientHints = {
+  GAME_FILES_MISSING: ["Prepare Minecraft’s game files before testing this mod.",
+    "Prepara los archivos de Minecraft antes de probar este mod."],
   DOWNLOAD_ASSETS: ["Minecraft couldn’t get its game files. Prepare them once, then choose Test.",
     "Minecraft no pudo obtener los archivos del juego. Prepáralos una vez y luego elige Probar."],
   DOWNLOAD_RUNTIME: ["Fabric needs launch libraries. Choose Prepare game files, then Test.",
@@ -927,7 +1003,7 @@ function primaryAction(p) {
   if (test === "NONE") {
     if (client?.phase === "assets_required") {
       const approval = currentApproval(p, assetsKind);
-      return {action: "assets", label: prepareLabel, art: "repair", approval,
+      return {action: "assets", label: prepareLabel, art: client.reason === "GAME_FILES_MISSING" ? "planning" : "repair", approval,
         hint: approval?.state === "GRANTED" ?
           ["One online preparation approved. Choose Prepare game files to start it.",
            "Se aprobó una preparación en línea. Elige Preparar archivos del juego para iniciarla."] :
@@ -950,19 +1026,19 @@ function primaryAction(p) {
   }
   const available = build.enabled && build.reason === "NONE" && !!build.revision;
   const approval = available && currentApproval(p, buildKind);
-  if (approval?.state === "GRANTED") return {action: "run", approval, art: "planning", label: ["Run build", "Compilar ahora"],
-    hint: ["One build approved. Minecraft will stay closed.", "Una compilación aprobada. Minecraft seguirá cerrado."]};
-  if (approval) return {action: "review", approval, art: "planning", label: ["Review build", "Revisar compilación"],
-    hint: ["Review your one-use build permission.", "Revisa el permiso para compilar una vez."]};
+  const prepare = {label, art: "planning", hint: ["Build changes first. You’ll choose whether to open Minecraft afterward.",
+    "Primero se compilarán los cambios. Después decides si quieres abrir Minecraft."]};
+  if (approval?.state === "GRANTED") return {...prepare, action: "run", approval,
+    hint: ["One build approved. You’ll choose whether to open Minecraft afterward.",
+      "Una compilación aprobada. Después decides si quieres abrir Minecraft."]};
+  if (approval) return {...prepare, action: "review", approval};
   const blocked = buildBlocks[build.reason] || releaseReasons[build.reason] || releaseReasons.UNVERIFIED;
   const error = build.error || (p.status === "BUILD_FAILED" && p.job?.job === "build" && p.job.error);
   if (error || test === "FAILED" || p.status === "BUILD_FAILED") return {action: "error", label: ["Review error", "Revisar error"], art: "repair",
     error, retry: available, hint: available ? releaseReasons.FAILED : blocked};
   const buildLabel = build.rebuild ? [`Rebuild ${p.name}`, `Recompilar ${p.name}`] : [`Build ${p.name}`, `Compilar ${p.name}`];
   if (!available) return {label: buildLabel, art: "repair", hint: build.reason === "NONE" ? releaseReasons.UNVERIFIED : blocked};
-  return {action: "build", label: buildLabel, art: "planning", hint: build.rebuild
-    ? ["Rebuild to test or package your changes.", "Vuelve a compilar para probar o empaquetar los cambios."]
-    : ["Build this version to test or package it.", "Compila esta versión para probarla o empaquetarla."]};
+  return {...prepare, action: "build"};
 }
 function renderMascot(state = "") {
   const host = qs("release-mascot");
@@ -983,14 +1059,66 @@ function renderMascot(state = "") {
     image.src = `/mascot-${state}.png`; host.append(image);
   }
 }
+function renderUpdate(p, pack, pending) {
+  const action = qs("update-draft"), status = qs("update-status"), draft = p.update;
+  const active = !!draft?.key, canStart = !!draft?.next_version && pack === "NONE";
+  status.classList.toggle("hidden", !active);
+  action.classList.toggle("hidden", !active && !canStart);
+  action.disabled = pending || pack === "BUSY" || (!active && !canStart);
+  if (active) {
+    localize(status, `Update draft · v${draft.base_version} saved`, `Borrador · v${draft.base_version} guardada`);
+    localize(action, "Discard draft", "Descartar borrador");
+  } else localize(action, "New update", "Nueva actualización");
+}
+qs("update-draft").onclick = async () => {
+  const p = lastProject, draft = p?.update;
+  if (!p || !onProject(p) || qs("update-draft").disabled || releasePending.has(p.id)) return;
+  const discard = !!draft?.key;
+  const title = discard ? copy("Discard this draft?", "¿Descartar este borrador?") :
+    copy(`Start v${draft.next_version}?`, `¿Empezar la v${draft.next_version}?`);
+  const description = discard ? copy(
+    `Return to ${p.name} v${draft.base_version}. This permanently removes the draft’s edits, chat changes and test worlds.`,
+    `Vuelve a ${p.name} v${draft.base_version}. Se eliminarán los cambios, los mensajes nuevos y los mundos de prueba de este borrador.`
+  ) : copy(
+    `Edit a separate copy of ${p.name}. Your build and test worlds for v${p.version} will stay intact. You can reopen the draft or discard it later.`,
+    `Edita una copia de ${p.name}. La compilación y los mundos de prueba de la v${p.version} se conservarán. Podrás reabrir el borrador o descartarlo más adelante.`
+  );
+  releasePending.add(p.id); renderRelease(p);
+  try {
+    const ok = discard ? copy("Discard draft", "Descartar borrador") : copy("Start draft", "Crear borrador");
+    if (!await confirmBox(description, {title, ok, cancel: copy("Cancel", "Cancelar"), danger: discard, review: discard})) return;
+    if (!onProject(p) || p !== lastProject) throw new Error(copy("Review the current version again.", "Revisa la versión actual otra vez."));
+    const identity = discard ? {key: draft.key, revision: draft.revision} : releaseIdentity(p);
+    const result = await api(`/api/project/${p.id}/${discard ? "discard-update" : "start-update"}`, {...identity, confirmed:true});
+    if (result.cleanup_pending) toast(copy("Saved version restored. Some draft files could not be removed.",
+      "Versión restaurada. No se pudieron eliminar algunos archivos del borrador."), "bad");
+    else if (result.needs_rebuild) toast(copy("Saved version restored. Your build tools changed. Rebuild before testing.",
+      "Versión restaurada. Las herramientas cambiaron. Vuelve a compilar antes de probar."));
+    if (onProject(p)) await openProject(p.id, true);
+  } catch (error) {
+    toast(error.message, "bad");
+    if (onProject(p)) await refreshProject(p.id, true);
+  } finally {
+    releasePending.delete(p.id);
+    if (onProject(p) && lastProject?.id === p.id) renderRelease(lastProject);
+  }
+};
 function renderRelease(p) {
   const test = releaseReason(p, "test"), pack = releaseReason(p, "package"), pending = releasePending.has(p.id);
+  renderUpdate(p, pack, pending);
   const primary = primaryAction(p), button = qs("test-mod");
+  const buildOnly = qs("build-mod"), prepare = ["build", "review", "run"].includes(primary.action);
+  buildOnly.classList.toggle("hidden", !prepare);
+  buildOnly.disabled = pending || !prepare;
+  if (prepare) {
+    localize(buildOnly, ...(p.release.build.rebuild ? ["Rebuild", "Recompilar"] : ["Build", "Compilar"]));
+    localize(buildOnly, "Build only, without opening Minecraft", "Solo compilar, sin abrir Minecraft", "title");
+  }
   button.classList.toggle("game-transition", primary.action === "assets" || primary.running === "game");
   localize(button.querySelector("span"), ...primary.label);
   localize(button, ...primary.label, "title");
   button.disabled = pending || !primary.action;
-  button.querySelector("svg").classList.toggle("hidden", primary.action !== "test");
+  button.querySelector("svg").classList.toggle("hidden", primary.action !== "test" && !prepare);
   renderMascot(primary.art);
   for (const control of document.querySelectorAll("[data-test-client]")) {
     control.disabled = pending || primary.action !== "test";
@@ -1151,13 +1279,13 @@ async function downloadPackage(p) {
   try { document.body.append(link); link.click(); }
   finally { link.remove(); setTimeout(() => URL.revokeObjectURL(link.href), 1000); }
 }
-async function runRelease(p, action, pendingApproval) {
+async function runRelease(p, action, pendingApproval, stillCurrent = () => true) {
   if (!p || !onProject(p) || releasePending.has(p.id)) return;
   const assets = action === "assets";
   const eligible = project => action === "package" ? releaseReason(project, "package") === "NONE" : primaryAction(project).action === action;
   if (!eligible(p)) return;
   const start = navigation;
-  const current = () => onProject(p) && navigation === start && p.release.version === lastProject.release?.version &&
+  const current = () => onProject(p) && navigation === start && sameWorkspace(p) && stillCurrent() && p.release.version === lastProject.release?.version &&
     p.release.revision === lastProject.release?.revision && p.release.artifact_sha256 === lastProject.release?.artifact_sha256 &&
     (!assets || p.release.client?.attempt === lastProject.release?.client?.attempt) && eligible(lastProject);
   if (!current()) return;
@@ -1187,20 +1315,38 @@ async function runRelease(p, action, pendingApproval) {
     }
   }
 }
+// Follow only the job started by this click. Reloading the page or discovering a
+// completed build in Activity must never start a game permission request.
+async function waitForTestBuild(p, started, active) {
+  if (started?.started !== true || started.project !== p.id || started.job !== "build" ||
+      !Number.isFinite(started.started_at) || !active()) return;
+  const matches = job => job?.job === "build" && job.started_at === started.started_at;
+  await refreshProject(p.id, true);
+  if (!active()) return;
+  let job = lastProject.job;
+  while (matches(job) && job.running && active()) {
+    await new Promise(resolve => setTimeout(resolve, 1500));
+    if (!active()) return;
+    job = await api(`/api/project/${p.id}/job`);
+  }
+  if (matches(job) && job.running === false && !job.error && job.result?.status === "BUILD_PASS" &&
+      job.result.exit_code === 0 && job.result.evidence?.artifact_sha256) return job;
+}
 // Only this explicit header action can combine granting a build with starting it.
 // Activity's “Allow once” and discovering an existing grant never start work.
-async function runPrimary(p) {
+async function runPrimary(p, buildOnly = false) {
   if (!p || !onProject(p) || releasePending.has(p.id)) return;
   const primary = primaryAction(p);
-  if (!primary.action) return;
+  if (!primary.action || (buildOnly && !["build", "review", "run"].includes(primary.action))) return;
   if (primary.action === "test" || primary.action === "assets") return runRelease(p, primary.action, primary.approval);
   const start = navigation, revision = p.release.build.revision;
-  const current = () => onProject(p) && navigation === start && revision === lastProject.release?.build?.revision
+  const active = () => onProject(p) && navigation === start && sameWorkspace(p) && p.release.version === lastProject.release?.version;
+  const current = () => active() && revision === lastProject.release?.build?.revision
     && ["build", "run", "error", "review"].includes(primaryAction(lastProject).action);
-  const button = qs("test-mod"), restore = document.activeElement === button;
+  const button = qs(buildOnly ? "build-mod" : "test-mod"), restore = document.activeElement === button;
   releasePending.add(p.id);
   renderRelease(p);
-  let failure = "", recheck = primary.action !== "changes";
+  let completed, failure = "", recheck = primary.action !== "changes";
   try {
     if (primary.action === "changes") {
       recheck = await confirmBox(buildChangeDetails(p), {title: copy(...primary.label), review: true,
@@ -1221,7 +1367,8 @@ async function runPrimary(p) {
     }
     if (primary.action !== "run" && !await reviewApproval(p, ap, {buildNow: true, current})) return;
     if (!current()) return;
-    await api(`/api/project/${p.id}/build-bg`, {approval_id: ap.id});
+    const started = await api(`/api/project/${p.id}/build-bg`, {approval_id: ap.id});
+    if (!buildOnly && primary.action !== "error") completed = await waitForTestBuild(p, started, active);
   } catch (e) {
     failure = e.message;
   } finally {
@@ -1238,8 +1385,18 @@ async function runPrimary(p) {
       }
     }
   }
+  // The build approval covers compilation alone. Match the new artifact and
+  // obtain separate consent for game files or the freshly verified client.
+  const next = completed && active() && primaryAction(lastProject);
+  const ready = () => active() && lastProject.job?.job === "build" && lastProject.job.started_at === completed.started_at &&
+    lastProject.job.running === false && !lastProject.job.error && lastProject.job.result?.status === "BUILD_PASS" &&
+    lastProject.release.artifact_sha256 === completed.result.evidence.artifact_sha256 &&
+    releaseReason(lastProject, "package") === "NONE" && primaryAction(lastProject).action === next.action;
+  if (next && ["test", "assets"].includes(next.action) && !next.approval && ready() && qs("dlg").classList.contains("hidden"))
+    return runRelease(lastProject, next.action, null, ready);
 }
 qs("test-mod").onclick = () => runPrimary(lastProject);
+qs("build-mod").onclick = () => runPrimary(lastProject, true);
 qs("package-mod").onclick = () => runRelease(lastProject, "package");
 function clientButton(p, en, es) {
   const b = localButton(en, es, () => runRelease(p, "test"), "primary");
@@ -1345,12 +1502,31 @@ function stepCard(p, s) {
   c.append(right); return c;
 }
 
+const planBlockReasons = {
+  pending: ["Finish the current conversation first.", "Termina la consulta actual primero."],
+  missing: ["The required model or its exports are missing. Check the original files in Features.", "Faltan el modelo o sus exportaciones. Revisa los archivos originales en Contenido."],
+  mixed: ["This provider cannot run code and 3D design in one plan. Ask for separate plans or switch providers in Settings.", "Este proveedor no puede combinar código y diseño 3D en un solo plan. Pide planes separados o cambia de proveedor en Opciones."],
+  unavailable: ["The selected CLI is unavailable. Check its installation or select another provider in Settings.", "No se detecta la CLI elegida. Comprueba la instalación o elige otro proveedor en Opciones."],
+  source_limit: ["This project exceeds the coding size limit. Reduce the source files or choose a provider with direct editing in Settings.", "El proyecto supera el límite de tamaño. Reduce los archivos de código o elige un proveedor con edición directa en Opciones."],
+  source_changed: ["Project files changed outside BlockMinion. Review the changes before continuing.", "Se modificaron archivos fuera de BlockMinion. Revisa los cambios antes de continuar."],
+  source_sensitive: ["Some files may contain private data. Remove sensitive values from the project before sharing code.", "Algunos archivos pueden contener datos privados. Elimina los datos sensibles del proyecto antes de compartir código."],
+  source_unsafe: ["BlockMinion could not verify the project files. Check for missing files or links, or restore a trusted backup.", "BlockMinion no pudo verificar los archivos. Comprueba si faltan archivos o hay enlaces, o restaura una copia de confianza."],
+  unsupported: ["This plan includes steps this provider cannot run. Revise the plan or choose a compatible provider in Settings.", "Este plan contiene pasos incompatibles con el proveedor. Revisa el plan o elige otro proveedor en Opciones."],
+  blocked: ["Check the provider and its permissions in Settings before starting.", "Comprueba el proveedor y sus permisos en Opciones antes de iniciar."]
+};
+function planBlockNote(reason) {
+  const message = Object.hasOwn(planBlockReasons, reason) ? planBlockReasons[reason] : planBlockReasons.unsupported;
+  return localText("p", ...message, "plan-error");
+}
 async function askAutopilotBudget(initial, maxRuns, ok) {
-  const input = await promptBox(copy(
+  const message = copy(
     `${runtimeName()} · Choose a spending threshold from 0.50 to 50 USD. Autopilot checks the total between calls. The last call can take spending above this amount.\nAutopilot pauses if the cost is unknown, the total reaches the threshold or ${maxRuns} calls have run.`,
     `${runtimeName()} · Elige un umbral de gasto de 0,50 a 50 USD. Autopilot comprueba el total entre llamadas. La última llamada puede superar ese importe.\nAutopilot se pausa si desconoce el coste, si el gasto alcanza el umbral o tras ${maxRuns} llamadas.`
-  ), String(initial), { title: copy("Autopilot budget", "Presupuesto de Autopilot"), ok, multiline: false });
-  if (input == null) return null;
+  );
+  const input = await promptBox(message, String(initial), { title:copy("Autopilot budget", "Presupuesto de Autopilot"), ok, multiline:false });
+  return input == null ? null : spendingThreshold(input);
+}
+function spendingThreshold(input) {
   // A malformed threshold must never authorize a fallback amount.
   const value = input.trim().replace(",", ".");
   const amount = Number(value);
@@ -1359,6 +1535,53 @@ async function askAutopilotBudget(initial, maxRuns, ok) {
     return null;
   }
   return amount;
+}
+
+// Consent lives alongside the reviewed plan. No provider calls on render or pause.
+function codingDisclosure(plan) {
+  const {max_runs:count, retry, hook_request:request, step} = plan.run;
+  const box = el("div", null, "coding-disclosure");
+  box.id = "coding-disclosure";
+  if (request) {
+    const title = plan.steps.find(s => s.step === step)?.title;
+    const area = {
+      common:["how the game works", "cómo funciona el juego"],
+      client:["what players see", "lo que ven los jugadores"],
+      both:["how the game works and what players see", "cómo funciona el juego y lo que ven los jugadores"]
+    }[request.side];
+    box.append(localText("strong", "Step " + step + (title ? " · " + title : ""), "Paso " + step + (title ? " · " + title : "")),
+      el("div", request.reason),
+      localText("div", `This step needs permission to change ${area[0]}. The change stays in your mod and can cause conflicts with other mods or crashes at startup.`,
+        `Este paso necesita permiso para cambiar ${area[1]}. El cambio permanece en tu mod y puede causar conflictos con otros mods o fallos al iniciar.`, "coding-risk"));
+  }
+  if (retry) box.append(localText("div", count > 1 ? "Retry this step with a new run, then continue the plan." : "Retry this step with a new run.",
+    count > 1 ? "Reintenta el paso con una nueva ejecución y continúa el plan." : "Reintenta el paso con una nueva ejecución."));
+  box.append(localText("strong", count === 1 ? "1 Antigravity run" : `Up to ${count} Antigravity runs · one per step`,
+    count === 1 ? "1 ejecución de Antigravity" : `Hasta ${count} ejecuciones de Antigravity · una por paso`),
+    localText("div", "Google receives each task, eligible Java and JSON files and their paths, including earlier changes. Runs may use quota or incur charges. Exact cost is unknown.",
+      "Google recibe cada tarea, los archivos Java y JSON permitidos y sus rutas, incluidos los cambios anteriores. Puede consumir cuota o generar cargos. El coste exacto se desconoce.", "muted"),
+    localText("div", "Stops on errors. No new steps start after one hour. Build and Test need separate approval.",
+      "Se detiene si hay errores. Después de una hora no inicia más pasos. Compilar y probar requieren otra aprobación.", "muted"));
+  return box;
+}
+
+function runningPlanControls(p, prog) {
+  const {run_revision, stop_requested} = p.job;
+  const controls = el("div", null, "actions");
+  const status = localText("span", `${prog.done} of ${prog.total} steps complete`, `${prog.done} de ${prog.total} pasos completados`);
+  status.setAttribute("role", "status");
+  controls.append(status);
+  if (stop_requested) controls.append(localText("span", "Stopping after this step…", "Se detendrá tras este paso…", "muted"));
+  else {
+    const stop = localButton("Stop after this step", "Detener tras este paso", async () => {
+      if (!onProject(p) || !stop.isConnected) return;
+      await api(`/api/project/${p.id}/chat-stop`, {run_revision});
+      await chatRefresh(p.id);
+    }, "secondary");
+    stop.id = "chat-stop";
+    controls.append(stop);
+  }
+  return controls;
 }
 
 function actionButton(p, s) {
@@ -1507,6 +1730,70 @@ function renderSpec(p) {
 }
 
 // ---------- gallery ----------
+function mobAppearance(pid, mob, card) {
+  const preview = (row, path, title, texture = false) => {
+    const image = el("img"), caption = el("small");
+    image.src = fileUrl(pid, path);
+    image.alt = "";
+    image.loading = "lazy";
+    if (title) localize(caption, ...title);
+    else caption.textContent = path.split("/").pop();
+    const button = btn("", () => openLightbox(image.src, path), texture ? "preview tex" : "preview");
+    button.append(image, caption);
+    row.append(button);
+  };
+  const render = mob.previews.find(path => path === "models/" + mob.mob + "_render.png");
+  const texture = mob.installed_texture || mob.texture;
+  const current = el("div", null, "previews mob-appearance");
+  if (render) preview(current, render, ["Appearance", "Aspecto"]);
+  if (texture) preview(current, texture, mob.installed_texture
+    ? ["Installed texture", "Textura instalada"] : ["Source texture", "Textura de origen"], true);
+  if (!render) current.append(localText("div", "No current render available.", "No hay vista previa actual.", "placeholder-note"));
+  card.append(current);
+  const clips = el("div", null, "drops-inline mob-clips");
+  clips.append(localText("span", "Installed animations", "Animaciones instaladas", "muted"));
+  if (!Array.isArray(mob.installed_clips)) clips.append(localText("span", "Unavailable", "No disponibles", "dim"));
+  else if (!mob.installed_clips.length) clips.append(localText("span", "None", "Ninguna", "dim"));
+  else for (const name of mob.installed_clips) {
+    const prefix = "animation." + mob.mob + ".";
+    const short = name.startsWith(prefix) ? name.slice(prefix.length) : name;
+    const tag = el("span", short.charAt(0).toUpperCase() + short.slice(1), "drop-chip");
+    tag.title = name;
+    clips.append(tag);
+  }
+  card.append(clips);
+
+  const stills = mob.previews.filter(path => path !== render);
+  if (!stills.length && !mob.versions?.length) return;
+  const history = el("details", null, "design-history");
+  history.id = "design-history-" + mob.mob;
+  history.append(localText("summary", "Design history", "Historial de diseño"));
+  if (stills.length) {
+    const row = el("div", null, "previews");
+    history.append(localText("div", "Design stills", "Imágenes de diseño", "muted"), row);
+    for (const path of stills) preview(row, path);
+  }
+  for (const version of [...(mob.versions || [])].reverse()) {
+    const row = el("div", null, "previews");
+    const label = version.run + (version.cost_usd != null ? " · " + fmtMoney(version.cost_usd) : "") + (version.created_at ? " · " + ago(version.created_at) : "");
+    history.append(localText("div", "Snapshot · " + label, "Captura · " + label, "muted"), row);
+    for (const path of version.previews) preview(row, path);
+  }
+  card.append(history);
+}
+
+async function repairMobRegistration(p, m) {
+  const message = copy(
+    `Update how Minecraft loads ${m.label} to remove an unnecessary warning at startup? The mob keeps its ID and your saved worlds stay untouched. Use Test to try the change.`,
+    `¿Actualizar cómo Minecraft carga a ${m.label} para quitar un aviso innecesario al iniciar? El mob conserva su ID y tus mundos guardados quedan intactos. Usa Probar para ver el cambio.`);
+  if (!await confirmBox(message, {title: m.label, ok: copy("Apply fix", "Aplicar corrección"), cancel: copy("Cancel", "Cancelar")})) return;
+  if (!onProject(p) || !sameWorkspace(p)) return;
+  await api(`/api/project/${p.id}/repair-mob-registration`, {mob: m.mob, revision: m.registration_revision, confirmed: true});
+  if (!onProject(p) || !sameWorkspace(p)) return;
+  toast(copy("Mob updated. Use Test to check startup.", "Mob actualizado. Usa Probar para comprobar el inicio."), "ok");
+  await refreshProject(p.id);
+}
+
 async function renderGallery(p) {
   const g = qs("gallery"); g.replaceChildren();
   if (!p.gallery.length) { g.append(el("p", "This mod has no mobs. Add one with craftctl add-mob before generating, or describe it in the idea.", "muted")); return; }
@@ -1520,21 +1807,10 @@ async function renderGallery(p) {
     if (m.task_state) meta.append(el("span", "MODEL task " + m.task_state, "pill " + (m.task_state === "DONE" ? "ok" : m.task_state === "FAILED" ? "bad" : "info")));
     if (m.bbmodel) meta.append(el("span", ".bbmodel ✓", "pill ok")); if (m.geo && m.animation) meta.append(el("span", "geo + animation ✓", "pill ok"));
     meta.append(btn("Art", () => editArt(p.id, "mob", m.identifier, () => openProject(p.id)), "mini secondary"));
+    if (m.registration_revision) meta.append(localButton("Fix startup warning", "Corregir aviso de inicio",
+      () => repairMobRegistration(p, m), "mini secondary"));
     head.append(meta); card.append(head); card.append(artLine(artMap[`mob:${m.identifier}`]));
-    const prev = el("div", null, "previews");
-    for (const rel of m.previews) { const pv = el("div", null, "preview"); const img = el("img"); img.src = fileUrl(p.id, rel); img.alt = rel; pv.append(img, el("small", rel.split("/").pop())); pv.onclick = () => openLightbox(img.src, rel); prev.append(pv); }
-    if (m.texture) { const pv = el("div", null, "preview tex"); const img = el("img"); img.src = fileUrl(p.id, m.texture); pv.append(img, el("small", "texture")); pv.onclick = () => openLightbox(img.src, m.texture); prev.append(pv); }
-    if (!m.previews.length && !m.texture) prev.append(el("div", m.placeholder ? "No previews yet: the designer has not run for this mob. Dispatch its MODEL task from Now." : "No previews written by the designer.", "placeholder-note"));
-    card.append(prev);
-    if (m.versions && m.versions.length > 1) {
-      const det = document.createElement("details"); det.append(el("summary", `Earlier versions (${m.versions.length - 1}) — compare after feedback`));
-      for (const v of m.versions.slice(0, -1).reverse()) {
-        const row = el("div", null, "previews"); row.append(el("div", `run ${v.run}${v.cost_usd != null ? " · " + fmtMoney(v.cost_usd) : ""}${v.created_at ? " · " + ago(v.created_at) : ""}`, "placeholder-note"));
-        for (const rel of v.previews) { const pv = el("div", null, "preview"); const img = el("img"); img.src = fileUrl(p.id, rel); pv.append(img, el("small", rel.split("/").pop())); pv.onclick = () => openLightbox(img.src, rel); row.append(pv); }
-        det.append(row);
-      }
-      card.append(det);
-    }
+    mobAppearance(p.id, m, card);
     const dl = el("div", null, "drops-inline"); dl.append(el("span", "Drops on death:", "muted"));
     const drops = (m.drops || []).map(d => typeof d === "string" ? { item: d, count_min: 1, count_max: 1, chance: 1 } : d);
     if (!drops.length) dl.append(el("span", "nothing", "dim"));
@@ -1650,27 +1926,53 @@ async function renderGallery(p) {
 
 // ---------- Other content: what coders made beyond the spec, and what is in the code and tracked by nothing ----------
 const MADE_KIND = { projectile: "projectile", effect: "effect", particle: "particle", entity: "entity", gui: "screen", sound: "sound", made_item: "item", made_block: "block", content: "content" };
-async function renderMade(p) {
+const inventoryActive = p => onProject(p) && sameWorkspace(p);
+let madeRequest = 0, scanRequest = 0, featuresRequest = 0;
+function madeActions(p, id) {
+  const actions = el("div", null, "actions");
+  actions.append(localButton("Show on the map", "Ver en el mapa", async () => {
+    if (!inventoryActive(p)) return;
+    document.querySelector('[data-tab="map"]').click(); await renderMap(p);
+    if (inventoryActive(p)) openCard(p, id);
+  }, "mini secondary"), localButton("Send to chat", "Enviar al chat", () => inventoryActive(p) && chatPoint([id]), "mini secondary"));
+  return actions;
+}
+async function renderMade(p, keepFound = false) {
+  if (!inventoryActive(p)) return;
+  const request = ++madeRequest, current = () => request === madeRequest && inventoryActive(p);
   const list = qs("made-list"); if (!list) return;
-  const generated = ["SOURCE_GENERATED_UNVERIFIED", "BUILD_PASSED_GAME_UNTESTED", "BUILD_FAILED", "GAME_VERIFIED"].includes(p.status);
-  qs("made-scan").disabled = !generated; if (!generated) { list.replaceChildren(el("p", "Nothing yet: the project has no source.", "muted")); qs("made-found").replaceChildren(); return; }
-  let v; try { v = await api(`/api/project/${p.id}/made`); } catch (e) { list.replaceChildren(el("p", e.message, "muted")); return; }
+  const scan = qs("made-scan"), box = qs("made-found");
+  if (!keepFound) { ++scanRequest; box.replaceChildren(); }
+  scan.disabled = true; scan.onclick = null;
   list.replaceChildren();
-  if (!v.entries.length) list.append(el("p", "No coder has declared content of its own yet. If something exists in the game and is not listed anywhere, look in the code below.", "muted"));
+  const generated = ["SOURCE_GENERATED_UNVERIFIED", "BUILD_PASSED_GAME_UNTESTED", "BUILD_FAILED", "GAME_VERIFIED"].includes(p.status);
+  if (!generated) { list.append(el("p", "Nothing yet: the project has no source.", "muted")); return; }
+  let v; try { v = await api(`/api/project/${p.id}/made`); } catch (e) { if (current()) list.replaceChildren(el("p", e.message, "muted")); return; }
+  if (!current()) return;
+  if (!v.entries.length) list.append(localText("p", "No other content yet. Find items and blocks in Items.", "Aún no hay otro contenido. Busca objetos y bloques en Objetos.", "muted"));
   for (const e of v.entries) {
-    const row = el("div", null, "made-row"); row.dataset.id = e.id; const name = el("div", null, "fname"); name.append(document.createTextNode(e.id.replace(/_/g, " ")), el("span", MADE_KIND[e.kind] || e.kind, "fk")); dragToChat(name, { card: e.id });
-    const mid = el("div"); mid.append(name, el("small", `${p.id}:${e.id} · ` + (e.source === "found" ? "found in the code, adopted by you" : "declared by the coder") + (e.card ? ` · made by ${e.card}` : " · no feature recorded")));
+    const row = el("div", null, "made-row"); row.dataset.id = e.id; const name = el("div", null, "fname");
+    name.append(document.createTextNode(e.title || e.id.replace(/_/g, " ")), e.kind === "custom" ? localText("span", "Feature", "Función", "fk") : el("span", MADE_KIND[e.kind] || e.kind, "fk")); dragToChat(name, { card: e.id });
+    const mid = el("div"); mid.append(name);
+    if (e.kind !== "custom") mid.append(el("small", `${p.id}:${e.id} · ` + (e.source === "found" ? "found in the code, adopted by you" : "declared by the coder") + (e.card ? ` · made by ${e.card}` : " · no feature recorded")));
     if (e.what) mid.append(el("small", e.what));
-    const right = el("div", null, "actions");
-    right.append(btn("Show on the map", async () => { document.querySelector('[data-tab="map"]').click(); await renderMap(p); openCard(p, e.id); }, "mini secondary"), btn("Send to chat", () => chatPoint([e.id]), "mini secondary"));
-    row.append(mid, right); list.append(row);
+    row.append(mid, madeActions(p, e.id)); list.append(row);
   }
-  if (v.ignored.length) { const ig = el("div", "Ignored when looking in the code: ", "muted"); for (const id of v.ignored) ig.append(btn(id + " ↺", async () => { await api(`/api/project/${p.id}/made-ignore`, { id, ignored: false }); await renderMade(p); }, "linklike")); list.append(ig); }
-  qs("made-scan").onclick = async () => {
-    const box = qs("made-found"); box.replaceChildren(el("p", "Reading the source…", "muted"));
-    let out; try { out = await api(`/api/project/${p.id}/made-scan`, {}); } catch (e) { box.replaceChildren(el("p", e.message, "bad")); return; }
+  if (v.ignored.length) { const ig = el("div", "Ignored when looking in the code: ", "muted"); for (const id of v.ignored) ig.append(btn(id + " ↺", async () => {
+    if (!current()) return;
+    await api(`/api/project/${p.id}/made-ignore`, { id, ignored: false });
+    if (current()) await renderMade(p, true);
+  }, "linklike")); list.append(ig); }
+  scan.disabled = false;
+  scan.onclick = async () => {
+    if (!current()) return;
+    const token = ++scanRequest, active = () => token === scanRequest && inventoryActive(p);
+    box.replaceChildren(el("p", "Reading the source…", "muted"));
+    let out; try { out = await api(`/api/project/${p.id}/made-scan`, {}); } catch (e) { if (active()) box.replaceChildren(el("p", e.message, "bad")); return; }
+    if (!active()) return;
     box.replaceChildren(el("div", "Found in the code", "eyebrow"), el("p", `${out.registered} things are registered in the game by this mod's code: ${out.generated} come from the spec, ${out.tracked} are tracked here, ${out.untracked.length} ${out.untracked.length === 1 ? "is" : "are"} tracked by nothing.` + (out.untracked.length ? " Adopt what is part of the mod (it becomes a card), or ignore it." : ""), "muted"));
     const features = (await chatCards(p.id)).filter((c) => c.kind === "custom");
+    if (!active()) return;
     for (const f of out.untracked) {
       const row = el("div", null, "made-row found"); row.dataset.id = f.id; const name = el("div", null, "fname"); name.append(document.createTextNode(f.id), el("span", MADE_KIND[f.kind] || f.kind, "fk"));
       const mid = el("div"); mid.append(name); for (const pl of f.places.slice(0, 4)) mid.append(el("small", `${pl.registry.toLowerCase().replace(/_/g, " ")} · ${pl.file}:${pl.line}`));
@@ -1678,8 +1980,19 @@ async function renderMade(p) {
       const parent = el("select"); parent.setAttribute("aria-label", "The feature it belongs to"); const none = el("option", "no feature"); none.value = ""; parent.append(none);
       for (const c of features) { const o = el("option", c.title || c.id); o.value = c.id; o.selected = c.id === f.feature; parent.append(o); }
       const right = el("div", null, "actions");
-      right.append(kind, parent, btn("Adopt", async () => { await api(`/api/project/${p.id}/made-adopt`, { id: f.id, kind: kind.value, card: parent.value || null }); toast(`${f.id} is tracked now: it is a card of the map.`, "ok"); mentionCards.at = 0; row.remove(); await renderMade(p); await renderMap(p); }, "mini primary"),
-        btn("Ignore", async () => { await api(`/api/project/${p.id}/made-ignore`, { id: f.id }); row.remove(); await renderMade(p); }, "mini secondary"));
+      right.append(kind, parent, btn("Adopt", async () => {
+        if (!active()) return;
+        await api(`/api/project/${p.id}/made-adopt`, { id: f.id, kind: kind.value, card: parent.value || null });
+        if (!active()) return;
+        toast(`${f.id} is tracked now: it is a card of the map.`, "ok");
+        mentionCards.at = 0; row.remove();
+        await Promise.all([renderMade(p, true), renderMap(p), renderFeatures(p)]);
+      }, "mini primary"), btn("Ignore", async () => {
+        if (!active()) return;
+        await api(`/api/project/${p.id}/made-ignore`, { id: f.id });
+        if (!active()) return;
+        row.remove(); await renderMade(p, true);
+      }, "mini secondary"));
       row.append(mid, right); box.append(row);
     }
   };
@@ -1689,7 +2002,7 @@ const chatState = { pid: null, polling: null, files: [], busy: 0, limits: null, 
 const inIdeaChat = () => lastProject && isIdea(lastProject);
 const STEP_WORD = { done: "done", running: "running…", ready: "ready", waiting: "waiting", stopped: "stopped", skipped: "not started" };
 // One step of a launched plan: where it stands and the one thing the user can do about it, right here.
-function planStepRun(p, run, busy) {
+function planStepRun(p, run, busy, plan) {
   const box = el("div", null, "plan-run " + run.status), start = (task, label, retry) => {
     const assignment = p.tasks.find(t => t.id === task);
     if (changedDesigner(assignment)) return designerNotice(assignment);
@@ -1702,21 +2015,44 @@ function planStepRun(p, run, busy) {
     if (busy || executionBlocked()) { b.disabled = true; b.title = executionBlocked() ? copy(...providerBlockMessage()) : "Another task is running: one at a time"; } return b; };
   box.append(el("span", STEP_WORD[run.status] || run.status, "plan-state " + run.status));
   if (run.tasks && run.tasks.length > 1) box.append(el("span", `${run.done_tasks} of ${run.tasks.length} parts`, "muted"));
-  if (run.status === "ready") box.append(start(run.start, run.done_tasks ? "Start next part" : "Start"));
-  if (run.status === "stopped" || run.status === "skipped") { if (run.error) box.append(el("span", run.error, "plan-error")); if (run.retry && run.status === "stopped") box.append(start(run.retry, "Retry", true)); }
+  if (run.status === "ready" && !plan.run && !plan.progress.steps.some(s => s.stale_edit)) box.append(start(run.start, run.done_tasks ? "Start next part" : "Start"));
+  if (plan.run?.hook_request && plan.run.step === run.step && run.status === "stopped") {
+    box.replaceChildren(localText("span", "Waiting for your permission", "Pendiente de tu permiso", "plan-state ready"));
+    return box;
+  }
+  if (run.stale_edit) box.append(localText("span", run.error,
+    "La edición original cambió o perdió su copia de referencia. Omite este paso y solicita un plan nuevo.", "plan-error"));
+  else if (run.status === "stopped" || run.status === "skipped") {
+    if (run.error) box.append(el("span", run.error, "plan-error"));
+    if (run.retry && run.status === "stopped" && !plan.run?.retry) box.append(start(run.retry, "Retry", true));
+  }
   if (run.status === "stopped" && run.retry) box.append(btn("Ask the coordinator", () => chatPointTask({ id: run.retry, title: `Step ${run.step}`, state: "stopped" }, `Step ${run.step} stopped. What went wrong, and what do we do?`), "mini secondary"));
-  if (run.can_skip) box.append(btn("Skip", async () => {
-    if (!await confirmBox(`Go on without step ${run.step}? Its work is not done, and a later step may need what it was going to make. The steps after it stop waiting for it.`, { title: `Skip step ${run.step}`, ok: "Skip it", danger: true })) return;
-    await api(`/api/project/${p.id}/chat-skip`, { step: run.step }); await chatRefresh(p.id); }, "mini secondary"));
+  if (run.can_skip && !busy) box.append(localButton("Skip", "Omitir", async () => {
+    const warning = run.stale_edit
+      ? copy("This removes the old step from the plan. A newer design request stays intact. Later steps may depend on the missing change.",
+             "Se omitirá el paso original. Una solicitud de diseño nueva quedará intacta. Los pasos siguientes podrían depender del cambio pendiente.")
+      : copy(`Go on without step ${run.step}? Its work is not done, and a later step may need what it was going to make. The steps after it stop waiting for it.`,
+             `¿Continuar sin el paso ${run.step}? Los pasos siguientes dejarán de esperar, aunque podrían depender de este trabajo.`);
+    if (!await confirmBox(warning, { title: copy(`Skip step ${run.step}`, `Omitir paso ${run.step}`), ok: copy("Skip it", "Omitir"), danger: true })) return;
+    if (!onProject(p) || !box.isConnected) return;
+    await api(`/api/project/${p.id}/chat-skip`, { step: run.step, skip_revision: plan.skip_revision }); await chatRefresh(p.id); }, "mini secondary"));
   if (run.status === "waiting") {
     if (run.waiting_for.length) box.append(el("span", "for step " + run.waiting_for.join(", "), "muted"));
     for (const b of run.blockers) { const row = el("span", null, "plan-blocker"); row.append(el("span", `needs first: ${b.title} (${b.state.toLowerCase().replace(/_/g, " ")})`, "muted")); if (b.start) row.append(start(b.start, "Start it")); if (b.retry) row.append(start(b.retry, "Retry it", true)); box.append(row); }
   }
   return box;
 }
+function skippedSteps(prog) {
+  return (prog?.steps || []).filter(s => s.status === "skipped").map(s => s.step);
+}
 function planFooter(p, prog) {
   const box = el("div", null, "plan-progress " + prog.state);
-  if (prog.state === "done") {
+  const skipped = skippedSteps(prog);
+  if (prog.state === "done" && skipped.length) {
+    box.append(localText("div", `Partial plan · ${prog.done} finished. Skipped: ${skipped.join(", ")}.`,
+      `Plan parcial · ${prog.done} completados. Omitidos: ${skipped.join(", ")}.`, "plan-problems"),
+      localText("div", "Review the changes before testing in game.", "Revisa los cambios antes de probarlos en el juego.", "muted"));
+  } else if (prog.state === "done") {
     box.append(localText("div", `Done: ${prog.done} of ${prog.total} step${prog.total === 1 ? "" : "s"} finished.`,
       `Plan completado · ${prog.done} de ${prog.total} ${prog.total === 1 ? "paso" : "pasos"}`, "ok-note"),
       localText("div", "The work is ready for review. Completing a plan does not test it in game.",
@@ -1772,7 +2108,10 @@ function dockStatus(p, v) {
   const box = qs("chat-dock-status"), plan = v.plan, prog = plan && plan.progress; box.replaceChildren();
   if (v.thinking) return box.append("thinking…");
   if (prog) {
-    box.append(prog.state === "done" ? `plan done: ${prog.done} of ${prog.total}` : `plan: ${prog.done} of ${prog.total} steps` + (prog.state === "stopped" ? " · a step stopped" : prog.state === "running" ? " · running" : ""));
+    const skipped = skippedSteps(prog);
+    if (skipped.length) box.append(localText("span", `Plan · ${prog.done} finished, ${skipped.length} skipped`,
+      `Plan · ${prog.done} completados, ${skipped.length} omitidos`));
+    else box.append(prog.state === "done" ? `plan done: ${prog.done} of ${prog.total}` : `plan: ${prog.done} of ${prog.total} steps` + (prog.state === "stopped" ? " · a step stopped" : prog.state === "running" ? " · running" : ""));
     const ready = prog.steps.find((s) => s.status === "ready");
     if (ready && !prog.busy && canDispatch(ready.start)) box.append(btn(`Start step ${ready.step}`, async () => { await api(`/api/project/${p.id}/dispatch`, { task: ready.start }); toast(`Step ${ready.step} is running.`, "ok"); await chatRefresh(p.id); }, "mini primary"));
   } else if (plan && plan.steps && plan.steps.length) box.append("a plan is ready: open the chat to launch it");
@@ -1798,8 +2137,15 @@ const mentionCards = { pid: null, at: 0, list: [], folders: [] };
 const MAX_POINTED = 40;
 async function chatCards(pid) {
   if (mentionCards.pid === pid && Date.now() - mentionCards.at < 20000) return mentionCards.list;
+  const key = workspaceKeys.get(pid);
   let data; try { data = await api(`/api/project/${pid}/map`); } catch (e) { return mentionCards.pid === pid ? mentionCards.list : []; }
-  Object.assign(mentionCards, { pid, at: Date.now(), list: (data.cards || []).filter((c) => c.kind !== "tab"), folders: mapFolders(data) }); return mentionCards.list;
+  if (workspaceKeys.get(pid) !== key || selected !== pid) return [];
+  const list = (data.cards || []).filter((c) => c.kind !== "tab");
+  for (const [id, part] of Object.entries(data.components?.nodes || {})) {
+    if (part.parent) list.push({ id, kind: part.kind, parent: part.parent, title: id.replaceAll("_", " ").replace(/\b\w/g, (letter) => letter.toUpperCase()) });
+  }
+  Object.assign(mentionCards, { pid, at: Date.now(), list, folders: mapFolders(data) });
+  return list;
 }
 // The map's folders as the user organised them (and the automatic groups), each with the cards inside it and its subfolders.
 // A folder is a shortcut for its cards: picking one writes those cards into the message. Its name is not sent anywhere.
@@ -1843,7 +2189,15 @@ function chatPointTask(task, suggestion) {
   const ta = qs("chat-text"); if (!ta.value.trim() && suggestion) ta.value = suggestion;
   openDock(true); ta.selectionStart = ta.selectionEnd = ta.value.length; renderChatPoints(); toast("The coordinator will be told how that task ended. Send when ready.", "ok");
 }
-function cardChip(pid, c) { const b = btn("", () => { document.querySelector('[data-tab="map"]').click(); if (lastProject && lastProject.id === pid) setTimeout(() => openCard(lastProject, c.id), 0); }, "card-chip " + c.kind); b.append(el("span", c.title || c.id), el("small", c.kind === "custom" ? "feature" : c.kind)); b.title = `@${c.id} · show it on the map`; return b; }
+function cardChip(pid, c) {
+  const b = btn("", () => {
+    document.querySelector('[data-tab="map"]').click();
+    setTimeout(() => { if (lastProject?.id === pid) openCard(lastProject, c.parent || c.id); }, 0);
+  }, "card-chip " + c.kind);
+  b.append(el("span", c.title || c.id), el("small", c.kind === "custom" ? "feature" : c.kind));
+  b.title = `@${c.id} · ` + copy("show it on the map", "ver en el mapa");
+  return b;
+}
 // The list that opens while an @word is being typed. Arrow keys move, Enter or Tab picks, Escape closes.
 const mentionPop = { open: false, items: [], at: 0, start: 0 };
 function closeMention() { mentionPop.open = false; qs("chat-mention").classList.add("hidden"); }
@@ -1888,10 +2242,11 @@ function chatFileChip(pid, f, onRemove) {
 function renderChatFiles() {
   if (visibleChat?.pid === selected && lastProject?.id === selected && visibleChat.provider === runtimeId)
     chatConsent(lastProject, visibleChat.v);
-  const box = qs("chat-files"), pid = selected; box.replaceChildren();
+  const box = qs("chat-files"), pid = selected, key = workspaceKeys.get(pid); box.replaceChildren();
   for (const f of chatState.files) box.append(chatFileChip(pid, f, async () => {
+    if (workspaceKeys.get(pid) !== key) return;
     const out = await api(`/api/project/${pid}/chat-detach`, { id: f.id });
-    if (chatState.pid === pid) { chatState.files = out.waiting; renderChatFiles(); }
+    if (chatState.pid === pid && workspaceKeys.get(pid) === key) { chatState.files = out.waiting; renderChatFiles(); }
   }));
   if (chatState.busy) box.append(el("div", `Attaching ${chatState.busy} file${chatState.busy === 1 ? "" : "s"}…`, "muted"));
 }
@@ -1901,15 +2256,21 @@ async function chatAttach(fileList) {
   if (!acceptsFiles()) return toast(copy("Attachments require Claude Code.", "Para adjuntar archivos elige Claude Code."), "bad");
   const provider = runtimeId;
   const pid = selected, files = [...(fileList || [])]; if (!pid || !files.length) return;
+  const key = workspaceKeys.get(pid);
   const lim = chatState.limits || { per_message: 6, binary_bytes: 4e6, text_bytes: 1e6 };
   for (const file of files) {
     if (provider !== runtimeId || !acceptsFiles() || selected !== pid) break;
     if (chatState.files.length + chatState.busy >= lim.per_message) { toast(`A message carries at most ${lim.per_message} files.`, "bad"); break; }
     if (file.size > lim.binary_bytes) { toast(`${file.name} is too large (${fileSize(file.size)}): at most ${fileSize(lim.binary_bytes)}.`, "bad"); continue; }
     chatState.busy++; renderChatFiles();
-    try { const out = await api(`/api/project/${pid}/chat-attach`, { provider, name: file.name, data_base64: await readBase64(file) }); if (selected === pid) chatState.files.push(out); }
+    try {
+      const data_base64 = await readBase64(file);
+      if (selected !== pid || workspaceKeys.get(pid) !== key) break;
+      const out = await api(`/api/project/${pid}/chat-attach`, { provider, name: file.name, data_base64 });
+      if (selected === pid && workspaceKeys.get(pid) === key) chatState.files.push(out);
+    }
     catch (e) { toast(`${file.name}: ${e.message}`, "bad"); }
-    if (chatState.pid !== pid) break;
+    if (chatState.pid !== pid || workspaceKeys.get(pid) !== key) break;
     chatState.busy--; renderChatFiles();
   }
 }
@@ -1917,6 +2278,151 @@ async function chatAttach(fileList) {
 // Before generation the conversation belongs to SPEC. Saving a message is local.
 // Starting the interpreter is a separate, explicit choice and never approves the result.
 const coordinatorPlaceholder = qs("chat-text").placeholder;
+const briefLabels = {
+  summary:["What to include", "Qué incluir"],
+  exclude:["What to leave out", "Qué dejar fuera"],
+  sample:["What to try first", "Qué probar primero"],
+  criteria:["How to tell it works", "Cómo saber si funciona"],
+  omitted:["For later", "Para después"]
+};
+
+function briefSummary(request) {
+  const list = el("dl", null, "creator-summary");
+  for (const [key, label] of Object.entries(briefLabels)) {
+    const value = key === "omitted" ? request.omitted?.join("\n") : request[key];
+    if (value) list.append(localText("dt", ...label), el("dd", value));
+  }
+  return list;
+}
+
+function editPlanButton(p, editor) {
+  const button = localButton("Edit plan", "Editar plan", async () => {
+    if (!onProject(p) || !sameWorkspace(p) || !button.isConnected || chatState.sending.has(p.id)) return;
+    const content = el("div", null, "brief-editor"), inputs = {};
+    const targets = editor.targets || [], choices = [];
+    if (targets.length) {
+      const group = el("fieldset");
+      group.append(localText("legend", "Keep in this version", "Incluir en esta versión"),
+        localText("span", "Uncheck a feature to leave it for later.", "Desmarca una función para dejarla para después.", "dlg-help"));
+      for (const text of targets) {
+        const label = el("label"), check = el("input");
+        check.type = "checkbox"; check.checked = true;
+        choices.push(check);
+        label.append(check, el("span", text));
+        group.append(label);
+      }
+      content.append(group);
+    }
+    for (const key of ["summary", "exclude", "sample", "criteria"]) {
+      const label = el("label", null, "dlg-field");
+      const input = inputs[key] = el("textarea");
+      input.name = key; input.maxLength = 1200; input.value = editor.fields[key] || "";
+      input.rows = key === "summary" ? 3 : 2;
+      input.required = key === "summary";
+      if (!input.required) localize(input, "Optional", "Opcional", "placeholder");
+      label.append(localText("span", ...briefLabels[key], "dlg-label"), input);
+      content.append(label);
+    }
+    let custom = false;
+    inputs.summary.oninput = () => { custom = true; };
+    for (const check of choices) check.onchange = () => {
+      if (!custom) inputs.summary.value = choices.every(c => c.checked) ? editor.fields.summary
+        : targets.filter((_, i) => choices[i].checked).join("\n");
+    };
+    const issue = el("span", null, "dlg-help");
+    issue.setAttribute("role", "status");
+    content.append(issue);
+    const omitted = () => choices.flatMap((c,i) => c.checked ? [] : [i]);
+    const fields = () => Object.fromEntries(Object.entries(inputs).map(([k, node]) => [k, node.value.trim()]));
+    const canSubmit = () => {
+      const values = fields(), omit = omitted();
+      const length = Object.values(values).join("").length + omit.reduce((n, i) => n + targets[i].length + 3, 0);
+      if (choices.length && omit.length === choices.length) localize(issue, "Keep at least one feature.", "Conserva al menos una función.");
+      else if (!values.summary) localize(issue, "Describe what to include.", "Describe qué incluir.");
+      else if (values.summary.length > 1200 || length > 3800) localize(issue, "Shorten the summary or notes to fit one message.", "Acorta el resumen o las notas para que quepan en un mensaje.");
+      else {
+        localize(issue, "", "");
+        return !!omit.length || Object.keys(values).some(key => values[key] !== editor.fields[key]);
+      }
+      return false;
+    };
+    const approved = isIdea(p) && p.spec_state === "APPROVED";
+    const notice = approved ? copy("Saving reopens this draft for approval.", "Guardar vuelve a abrir este borrador para su aprobación.")
+      : copy("You’ll review the revised plan before starting.", "Revisarás el plan actualizado antes de empezar.");
+    const message = copy("Save locally. Send later to request a revision. ", "Guarda en este equipo. Envía después para pedir una revisión. ") + notice;
+    let failure = "";
+    while (onProject(p)) {
+      // Reuse the original controls and revision on rejection. Never rebase unsaved fields onto a newer plan.
+      const stale = !sameWorkspace(p) || visibleChat?.v.editor?.revision !== editor.revision;
+      const wrapper = el("div");
+      if (failure) wrapper.append(el("p", failure, "dlg-error"));
+      wrapper.append(content);
+      if (stale) {
+        for (const input of Object.values(inputs)) input.readOnly = true;
+        for (const choice of choices) choice.disabled = true;
+        await formBox({title:copy("Your unsaved edits", "Tus cambios sin guardar"), content:wrapper, review:true,
+          message:copy("The plan changed. Copy any edits you want to keep before closing.",
+            "El plan cambió. Copia los cambios que quieras conservar antes de cerrar."),
+          ok:copy("Close", "Cerrar"), hideCancel:true});
+        return;
+      }
+      if (!await formBox({title:copy("Edit plan", "Editar plan"), content:wrapper, canSubmit, review:true, message,
+        ok:copy("Save edits", "Guardar cambios"), cancel:copy("Cancel","Cancelar")})) return;
+      if (!onProject(p)) return;
+      if (!sameWorkspace(p) || visibleChat?.v.editor?.revision !== editor.revision) continue;
+      if (chatState.sending.has(p.id)) {
+        failure = copy("Wait for the current message before saving.", "Espera a que termine el envío para guardar.");
+        continue;
+      }
+      try {
+        await api("/api/project/" + p.id + "/chat-brief", {revision:editor.revision, fields:fields(), omit:omitted(),
+          language:document.documentElement.lang});
+        if (onProject(p) && sameWorkspace(p)) toast(copy("Edits saved locally.", "Cambios guardados en este equipo."), "ok");
+        return;
+      } catch (error) {
+        failure = error.message;
+      } finally {
+        await chatRefresh(p.id);
+      }
+    }
+  }, "secondary");
+  button.id = "edit-plan";
+  button.disabled = !!p.dispatching;
+  return button;
+}
+
+function approveDraftButton(p, editor) {
+  const button = localButton("Approve plan", "Aprobar plan", async () => {
+    if (!onProject(p) || !sameWorkspace(p) || !button.isConnected || chatState.sending.has(p.id)) return;
+    try {
+      await api("/api/project/" + p.id + "/chat-approve-draft",
+        {revision:editor.revision, spec_revision:editor.spec_revision});
+    } finally {
+      await chatRefresh(p.id);
+    }
+  }, "primary");
+  button.id = "approve-draft";
+  return button;
+}
+
+function sendBriefButton(p, view) {
+  const button = localButton("Send edits", "Enviar cambios", async () => {
+    const input = qs("chat-text");
+    if (!onProject(p) || !sameWorkspace(p) || !button.isConnected || visibleChat?.v !== view ||
+        visibleChat.provider !== runtimeId || qs("chat-send").disabled) return;
+    if (input.value || chatState.tasks.length || chatState.busy || chatState.files.length || view.pending_attachments) {
+      selectChatPane("chat-messages");
+      toast(copy("Use Send in chat to include your message or files.", "Usa Enviar en el chat para incluir tu mensaje o tus archivos."));
+      input.focus(); return;
+    }
+    input.value = copy("Revise this plan using my saved edits.", "Revisa este plan con mis cambios guardados.");
+    await submitChat();
+  }, "primary");
+  button.id = "send-plan-edits";
+  button.setAttribute("aria-describedby", "brief-send-notice");
+  return button;
+}
+
 function showIdeaActions(p) {
   const box = qs("idea-next"), tid = p.id + ":SPEC";
   const state = p.tasks.find(t => t.id === tid)?.state;
@@ -1928,6 +2434,8 @@ function showIdeaActions(p) {
     localize(note, "Working on this project… Your messages are saved.", "Trabajando en este proyecto… Tus mensajes están guardados.");
     return;
   }
+  const editor = visibleChat?.pid === p.id && visibleChat.v.editor?.spec_revision === p.spec_revision
+    ? visibleChat.v.editor : null;
   if (p.spec_state === "APPROVED") {
     localize(note, "You approved this plan. You can generate the mod from Activity or revise your idea below.", "Plan aprobado. Puedes generar el mod desde Actividad o cambiar tu idea abajo.");
     box.append(localButton("Open Activity", "Abrir Actividad", () => goTo(p.id, {tab: "activity"}), "primary"));
@@ -1941,11 +2449,16 @@ function showIdeaActions(p) {
     const action = retry || error ? ["Try again", "Reintentar"] : ["Plan my mod", "Planificar mi mod"];
     box.append(discussionButton(p, tid, retry, action));
   } else if (p.spec.questions?.length) {
-    localize(note, "Answer the questions in one message below.", "Responde a las preguntas en un solo mensaje.");
+    localize(note, "Reply in the chat below.", "Responde en el chat de abajo.");
   } else {
     localize(note, "Check the details in Plan. Approve in Activity when ready.", "Revisa los detalles en Plan y apruébalo en Actividad cuando quieras.");
-    box.append(localButton("Review plan", "Revisar plan", () => goTo(p.id, {tab: "spec"}), "primary"));
+    if (editor) {
+      localize(note, "Review the proposal. Approval saves your choice without starting work.", "Revisa la propuesta. Aprobar guarda tu decisión sin iniciar el trabajo.");
+      box.append(approveDraftButton(p, editor));
+    }
+    box.append(localButton("Review plan", "Revisar plan", () => goTo(p.id, {tab: "spec"}), editor ? "secondary" : "primary"));
   }
+  if (editor) box.append(editPlanButton(p, editor));
 }
 
 // Provider and revision are captured when consent is shown, never inferred from
@@ -1953,12 +2466,16 @@ function showIdeaActions(p) {
 let visibleChat;
 const uncertainTurns = new Map();
 const chatIssues = new Map();
-const acceptsFiles = () => runtimeId === "claude-code" && !dispatchBlocked() && !inIdeaChat();
+const acceptsFiles = () => capabilitiesFor().attachments === true && !dispatchBlocked() && !inIdeaChat();
 function chatConsent(p, v) {
-  const draft = isIdea(p), restricted = planningRuntimes.includes(runtimeId);
+  const draft = isIdea(p), restricted = capabilitiesFor().attachments !== true;
   const textOnly = restricted && !!(chatState.files.length || v.pending_attachments);
   const busy = !!(p.dispatching || v.thinking || chatState.sending.has(p.id));
   visibleChat = {pid:p.id, provider:runtimeId, revision:v.pending_revision, textOnly, v};
+  const scope = qs("chat-scope");
+  scope.value = v.creative_scope || "medium";
+  scope.disabled = busy || !v.pending_revision;
+  scopeHint(scope);
   const send = qs("chat-send"), save = qs("chat-save"), attach = qs("chat-attach");
   attach.classList.toggle("hidden", !acceptsFiles());
   qs("chat-file-input").disabled = !acceptsFiles();
@@ -1981,8 +2498,13 @@ function chatConsent(p, v) {
     else if (!draft && (chatState.files.length || v.pending_attachments))
       note.append(localText("span", "Includes attached files.", "Incluye los archivos adjuntos."));
   }
+  if (v.review?.brief) note.append(localText("span", "Send includes your saved edits.", "Enviar incluye tus cambios guardados."));
   if (draft && p.spec_state === "APPROVED") note.append(localText("span", "Sending changes reopens this draft.",
     "Enviar cambios vuelve a abrir este borrador."));
+  const gearAction = qs("gear-edit");
+  gearAction.classList.toggle("hidden", draft || !p.update?.key && !p.update?.next_version);
+  gearAction.disabled = busy || !!(v.pending_turn || v.review || v.plan && v.plan.progress?.state !== "done");
+  gearAction.onclick = () => gearRequest(p).catch(err => toast(err.message, "bad"));
   const warning = qs("chat-warning");
   warning.replaceChildren();
   if (chatIssues.has(p.id)) warning.append(localText("span", ...chatIssues.get(p.id)));
@@ -2007,16 +2529,303 @@ function showConversationActions(p, v) {
   const note = retry || p.job?.error ? localText("p", "Delivery uncertain. Your message is saved. Retrying may cost money.", "Resultado incierto. El mensaje está guardado. Reintentar puede tener coste.", "bad")
     : localText("p", "Message saved locally. Ask for a plan or add details.", "Mensaje guardado en este equipo. Pide un plan o añade detalles.");
   note.setAttribute("role", "status");
-  const ask = discussionButton(p, tid, retry, planningRuntimes.includes(runtimeId) && v.pending_attachments ? ["Send text only", "Enviar solo texto"] : retry ? ["Try again", "Reintentar"] : ["Ask coordinator", "Consultar al coordinador"]);
+  const ask = discussionButton(p, tid, retry, capabilitiesFor().attachments !== true && v.pending_attachments ? ["Send text only", "Enviar solo texto"] : retry ? ["Try again", "Reintentar"] : ["Ask coordinator", "Consultar al coordinador"]);
   ask.id = "chat-ask";
   box.append(note, ask);
 }
+
+qs("chat-scope").onchange = async ({target}) => {
+  const p = lastProject, prev = visibleChat;
+  if (!p || !onProject(p) || prev?.pid !== p.id || target.disabled || chatState.sending.has(p.id)) return;
+  chatState.sending.add(p.id);
+  ++chatRequest;
+  for (const control of document.querySelectorAll("#chat-send, #chat-save, #chat-scope, #idea-next button")) control.disabled = true;
+  localize(qs("chat-scope-hint"), "Saving scope…", "Guardando alcance…");
+  try {
+    const state = await api(`/api/project/${p.id}/chat-scope`, {
+      creative_scope: target.value, revision: prev.revision
+    });
+    Object.assign(prev.v, state);
+  } catch (e) {
+    if (onProject(p)) toast(e.message, "bad");
+  } finally {
+    chatState.sending.delete(p.id);
+    if (onProject(p)) {
+      if (visibleChat === prev && runtimeId === prev.provider) {
+        if (isIdea(p)) showIdeaActions(p);
+        else showConversationActions(p, prev.v);
+        chatConsent(p, prev.v);
+      }
+      await chatRefresh(p.id);
+    }
+  }
+};
+
+function chatChoice(m, ta) {
+  const {a, b, both, kind} = m.meta.choice;
+  const group = el("div", null, "chat-choice"), ships = el("div", null, "choice-ships");
+  group.id = "chat-choice";
+  group.setAttribute("role", "group");
+  group.setAttribute("aria-labelledby", "choice-question");
+  if (kind === "optional") group.append(localText("span", "Optional improvement", "Mejora opcional", "choice-note"));
+  const more = el("div", null, "choice-actions");
+  const answers = { a, b, both: a + " + " + b, other: "" };
+  // Keep any typed notes when changing a selection. A click only prepares a reply.
+  function selection() {
+    return Object.keys(answers).find(k => answers[k] && (ta.value === answers[k] || ta.value.startsWith(answers[k] + "\n")));
+  }
+  function mark(key) {
+    group.dataset.pick = key || "";
+    for (const control of group.querySelectorAll("button")) {
+      control.setAttribute("aria-pressed", String(control.dataset.answer === key));
+    }
+  }
+  function select(key) {
+    if (!group.isConnected || chatState.sending.has(chatState.pid)) return;
+    const previous = answers[selection()];
+    const current = ta.value;
+    const notes = previous ? current.slice(previous.length + 1) : current;
+    const value = [answers[key], notes].filter(Boolean).join("\n");
+    if (value.length > ta.maxLength) {
+      toast(copy("Shorten the message first.", "Acorta el mensaje primero."), "bad"); ta.focus(); return;
+    }
+    mark(key);
+    ta.value = value;
+    ta.focus(); ta.setSelectionRange(value.length, value.length);
+    ta.dispatchEvent(new Event("input", {bubbles:true}));
+  }
+  for (const [key, label, asset] of [["a", a, "scout"], ["b", b, "orbiter"]]) {
+    const button = el("button", null, "choice-ship");
+    button.type = "button"; button.dataset.answer = key;
+    button.setAttribute("aria-pressed", "false");
+    const img = el("img");
+    img.src = `/ship-${asset}.png`; img.alt = "";
+    button.append(img, el("strong", key.toUpperCase()), el("span", label));
+    button.onclick = () => select(key);
+    ships.append(button);
+  }
+  for (const [key, en, es] of [["both", "Both", "Ambas"], ["other", "Other idea", "Otra idea"]]) {
+    if (key === "both" && both !== true) continue;
+    const control = localText("button", en, es, "secondary");
+    control.type = "button"; control.dataset.answer = key;
+    control.setAttribute("aria-pressed", "false");
+    control.onclick = () => select(key);
+    more.append(control);
+  }
+  group.append(ships, more, localText("span", "Edit your answer before sending.", "Puedes editar la respuesta antes de enviarla.", "choice-note"));
+  mark(selection());
+  return group;
+}
+
+// The chat polls while workers run. Keep the reader's place without carrying
+// disclosures into a different project, turn or candidate.
+function disclosures(...roots) {
+  const expanded = new Set(roots.flatMap(root =>
+    [...root.querySelectorAll("details[open][data-brief]")].map(node => node.dataset.brief)));
+  return (key, en, es, content, cls) => {
+    const details = el("details", null, "plan-fold " + cls);
+    details.dataset.brief = key;
+    details.open = expanded.has(key);
+    details.append(localText("summary", en, es), content);
+    return details;
+  };
+}
+
+function planSteps(p, plan, prog, fold) {
+  const ol = el("ol", null, "plan-steps");
+  const runs = new Map(((prog && prog.steps) || []).map((r) => [r.step, r]));
+  const actionNames = {modify_model:["Edit model", "Editar modelo"], make_3d:["Create 3D model", "Crear modelo 3D"],
+    animate:["Animate","Animar"], change:["Change","Modificar"], feature:["Add feature","Añadir función"],
+    research:["Research","Investigar"], art_pass:["Artwork","Arte"]};
+  // A proposal can contain incomplete worker data. Keep the comparison usable.
+  const list = value => Array.isArray(value) ? value : [];
+  const labels = values => list(values).filter(v => typeof v === "string" || Number.isInteger(v));
+  const string = value => typeof value === "string" ? value : "";
+  for (const s of list(plan.steps)) {
+    if (!string(s?.action)) {
+      ol.append(localText("li", "Step details unavailable.", "Detalles del paso no disponibles.", "muted"));
+      continue;
+    }
+    const li = el("li"), run = runs.get(s.step);
+    li.value = Number.isInteger(s.step) ? s.step : ol.children.length + 1;
+    if (run) li.className = "step-" + run.status;
+    const action = Object.hasOwn(actionNames, s.action) ? actionNames[s.action] : [s.action, s.action];
+    const title = string(s.target) || string(s.card) || labels(s.cards).join(", ") || string(s.title);
+    const animations = list(s.anims).filter(a => string(a?.name)).map(a =>
+      [a.name, string(a.what), string(a.when)].filter(Boolean).join(" — "));
+    const description = string(s.text) || animations.join("; ");
+    li.append(localText("b", ...action), el("span", " · " + title));
+    if (description) {
+      const text = el("div", description, "muted");
+      li.append(run ? fold(plan.turn + "/step/" + s.step, "Step details", "Detalles del paso", text, "step-description") : text);
+    }
+    const files = labels(s.attachments), refs = labels(s.references), uses = labels(s.derived_from);
+    if (files.length) li.append(localText("div", `The worker is given your file${files.length === 1 ? "" : "s"}: ${files.join(", ")}`, "Archivos para el agente · " + files.join(", "), "muted plan-files"));
+    if (refs.length) li.append(localText("div", `The worker is given the reference sheet${refs.length === 1 ? "" : "s"} of step ${refs.join(", ")}`, "Referencias de los pasos " + refs.join(", "), "muted plan-files"));
+    if (uses.length) li.append(localText("div", "Uses " + uses.join(", "), "Usa " + uses.join(", "), "muted"));
+    if (run) li.append(planStepRun(p, run, prog.busy || p.dispatching, plan));
+    ol.append(li);
+  }
+  return ol;
+}
+
+function gameplayChecks(container, checks, fold, key) {
+  if (!Array.isArray(checks)) return;
+  const list = el("ul");
+  const pair = v => Array.isArray(v) && v.length === 2 && v.every(s => typeof s === "string" && s.trim());
+  for (const entry of checks) {
+    if (!pair(entry?.why) || !pair(entry?.check)) continue;
+    const item = el("li");
+    item.append(localText("strong", ...entry.why), " ", localText("span", ...entry.check));
+    list.append(item);
+  }
+  if (list.childElementCount) container.append(fold(key + "/gameplay",
+    "What to check in game", "Qué probar en el juego", list, "plan-facts gameplay-checks"));
+}
+
+function planBrief(p, plan, fold, slot) {
+  const box = el("div", null, "plan-brief");
+  const key = slot + "/" + plan.turn;
+  const prog = plan.progress;
+  const skipped = skippedSteps(prog);
+  const outcomes = plan.outcomes;
+  const covered = new Set();
+  const valid = Array.isArray(outcomes) && outcomes.length && outcomes.every(item => {
+    if (!item || typeof item.summary !== "string" || !item.summary.trim() ||
+        !Array.isArray(item.details) || item.details.some(d => typeof d !== "string" || !d.trim()) ||
+        !Array.isArray(item.steps) || !item.steps.length) return false;
+    for (const n of item.steps) covered.add(n);
+    return true;
+  }) && plan.steps.every((step, i) => covered.has(step?.step ?? i + 1));
+  const result = typeof plan.result === "string" ? plan.result.trim() : "";
+  if (valid) {
+    outcomes.forEach(({summary, details, steps}, index) => {
+      const item = el("div", null, "plan-outcome");
+      item.append(el("div", summary, "plan-result"));
+      if (steps.some(n => skipped.includes(n))) item.append(localText("div",
+        "Incomplete · Part of this change was skipped.", "Incompleto · Se omitió parte de este cambio.", "plan-problems"));
+      if (details.length) {
+        const facts = el("ul");
+        for (const detail of details) facts.append(el("li", detail));
+        const more = fold(key + "/fact/" + index, "Details", "Detalles", facts, "plan-facts");
+        if (outcomes.length > 1) localize(more.firstChild, "Details · " + summary, "Detalles · " + summary, "aria-label");
+        item.append(more);
+      }
+      box.append(item);
+    });
+  } else if (result) box.append(el("div", result, "plan-result"));
+
+  if (plan.creator_brief) box.append(fold(key + "/edits", "Your approved edits", "Tus cambios aprobados",
+    briefSummary(plan.creator_brief), "plan-facts"));
+  gameplayChecks(box, plan.game_design, fold, key);
+  const count = plan.steps.length;
+  const inProgress = prog && (prog.state !== "done" || prog.steps.some(s => s.status !== "done"));
+  const steps = planSteps(p, plan, inProgress ? prog : null, fold);
+  const original = valid && result && !outcomes.some(o => o.summary === result) ? el("div", result, "muted") : null;
+  // Step controls, blockers, costs and files shared with workers stay visible.
+  if (inProgress || (!valid && !result)) {
+    if (original) box.append(fold(key + "/original", "Original proposal", "Propuesta original", original, "plan-original"));
+    box.append(steps);
+  }
+  else {
+    for (const file of steps.querySelectorAll(".plan-files")) {
+      const n = file.parentElement.value;
+      const note = el("div", null, "plan-sharing");
+      note.append(localText("span", "Step " + n + " · ", "Paso " + n + " · "), file);
+      box.append(note);
+    }
+    const full = fold(key + "/steps", count === 1 ? "View 1 development step" : `View ${count} development steps`,
+      count === 1 ? "Ver 1 paso de desarrollo" : `Ver ${count} pasos de desarrollo`, steps, "plan-development");
+    if (original) steps.before(original);
+    box.append(full);
+  }
+  if (plan.problems?.length) box.append(localText("div",
+    "Cannot run as written: " + plan.problems.join("; ") + " — tell the coordinator.",
+    "El plan necesita cambios. Informa al coordinador. " + plan.problems.join("; "), "plan-problems"));
+  return box;
+}
+
+function reviewBusy(p, view) {
+  return !view.review?.revision || !!(view.pending_turn || view.thinking || p.dispatching);
+}
+
+function planReview(p, view, fold) {
+  const {revision, candidate, brief, conflict, unsent} = view.review;
+  const box = el("div", null, "plan-review"), actions = el("div", null, "actions");
+  const body = el("div", null, "plan-scroll");
+  const busy = reviewBusy(p, view);
+  const ready = Array.isArray(candidate?.steps) && candidate.steps.length > 0;
+  body.append(localText("div",
+    ready ? "Choose a plan to keep. Nothing launches yet." : "Your current plan is saved. Continue in chat or keep this plan.",
+    ready ? "Elige el plan que quieres conservar. Aún no se ejecutará nada." : "Tu plan actual está guardado. Continúa en el chat o conserva este plan.", "review-note"));
+  if (brief) {
+    body.replaceChildren(localText("strong", "Your requested changes", "Cambios solicitados", "review-heading"), briefSummary(brief));
+    if (conflict === "workspace") body.append(localText("p",
+      "These edits belong to a previous workspace. Discard the edits to continue.",
+      "Estos cambios corresponden a otra versión del proyecto. Descártalos para continuar.", "plan-problems"));
+    else if (conflict === "excluded") body.append(localText("p",
+      "The proposal still includes a cost you excluded or leaves the work unchanged. Ask for a revision in chat.",
+      "La propuesta mantiene un coste que excluiste o deja el trabajo sin cambios. Pide una revisión en el chat.", "plan-problems"));
+    else if (conflict === "omitted") body.append(localText("p",
+      "The proposal still includes a feature you deferred. Ask for another revision in chat.",
+      "La propuesta aún incluye una función que dejaste para después. Pide otra revisión en el chat.", "plan-problems"));
+    else if (ready) body.append(localText("p",
+      "Compare the proposal below with your request. Approval saves this plan. Launch starts work separately.",
+      "Compara la propuesta con tu solicitud. Aprobar guarda el plan. Iniciar comienza el trabajo por separado.", "review-note"));
+    else if (unsent && !busy) {
+      const notice = localText("p",
+        "Saved locally. Send edits to " + runtimeName() + " to request a revision. This may use quota or incur charges.",
+        "Cambios guardados en este equipo. Envíalos a " + runtimeName() + " para pedir una revisión. Puede consumir cuota o tener coste.", "review-note");
+      notice.id = "brief-send-notice";
+      body.append(notice);
+    } else body.append(localText("p", "Continue in chat to finish the revision.", "Continúa en el chat para terminar la revisión.", "review-note"));
+  }
+  const current = planBrief(p, view.plan, fold, "current");
+  if (ready) {
+    const proposed = planBrief(p, candidate, fold, "candidate/" + revision);
+    // Keep comparison reachable even when the proposal is several screens long.
+    const compare = fold("compare/" + revision, "Compare with current plan", "Comparar con el plan actual", current, "plan-compare");
+    body.append(compare, localText("strong", "Revised plan", "Plan revisado", "review-heading"), proposed);
+  } else if (brief) body.append(fold("original/" + revision, "Current plan", "Plan actual", current, "plan-compare"));
+  else body.append(current);
+  box.append(body);
+  const decide = async decision => {
+    if (busy || !box.isConnected || !onProject(p) || !sameWorkspace(p) || chatState.sending.has(p.id)) return;
+    for (const button of actions.children) button.disabled = true;
+    try {
+      await api(`/api/project/${p.id}/chat-review`, {revision, decision});
+      if (onProject(p) && sameWorkspace(p)) toast(decision === "replace"
+        ? copy("Revised plan selected.", "Plan revisado seleccionado.")
+        : copy("Current plan kept.", "Se conservó el plan actual."), "ok");
+    } finally {
+      await chatRefresh(p.id);
+    }
+  };
+  if (ready && !conflict) {
+    const replace = localButton(...(brief ? ["Approve revision", "Aprobar revisión"] : ["Use revised plan", "Usar plan revisado"]), () => decide("replace"), "primary");
+    replace.id = "approve-revision";
+    actions.append(replace);
+  } else if (brief && unsent && !busy && !conflict && !dispatchBlocked()) actions.append(sendBriefButton(p, view));
+  const keep = localButton(...(brief ? ["Discard edits", "Descartar cambios"] : ["Keep current plan", "Conservar plan actual"]), () => decide("keep"), "secondary");
+  keep.id = "keep-plan";
+  actions.append(keep);
+  for (const button of actions.children) button.disabled = busy || chatState.sending.has(p.id);
+  box.append(actions);
+  return box;
+}
+
+function selectChatPane(pane) {
+  for (const button of qs("chat-panes").children)
+    button.setAttribute("aria-pressed", String(button.getAttribute("aria-controls") === pane));
+}
+for (const button of qs("chat-panes").children)
+  button.onclick = () => selectChatPane(button.getAttribute("aria-controls"));
 
 let chatRequest = 0;
 async function renderChat(p) {
   if (selected !== p.id || !isProjectView()) return;
   const box = qs("chat-messages"), planBox = qs("chat-plan"), ta = qs("chat-text"), send = qs("chat-send");
-  const request = ++chatRequest, draft = isIdea(p), switching = chatState.pid !== p.id;
+  const request = ++chatRequest, draft = isIdea(p), switching = chatState.pid !== p.id || chatState.workspace !== p.update?.key;
   if (switching) {
     if (chatState.pid && (ta.value || chatState.tasks.length)) chatState.drafts.set(chatState.pid,
       { text: ta.value, start: ta.selectionStart, end: ta.selectionEnd, tasks: chatState.tasks });
@@ -2024,15 +2833,16 @@ async function renderChat(p) {
     ta.value = saved?.text || ""; chatState.drafts.delete(p.id);
     if (saved) ta.setSelectionRange(saved.start, saved.end);
     clearTimeout(chatState.polling); closeMention();
-    Object.assign(chatState, { pid: p.id, polling: null, files: [], busy: 0, tasks: saved?.tasks || [], dock: false });
+    Object.assign(chatState, { pid: p.id, workspace: p.update?.key, polling: null, files: [], busy: 0, tasks: saved?.tasks || [], dock: false });
     box.replaceChildren(); planBox.replaceChildren(); renderChatFiles(); renderChatPoints();
   }
   if (switching || draft || ta.hasAttribute("data-idea")) {
+    selectChatPane("chat-messages");
     qs("idea-next").classList.toggle("hidden", !draft);
     document.querySelector(".chat-right").classList.add("hidden");
   }
   if (switching || visibleChat?.provider !== runtimeId) {
-    visibleChat = null; send.disabled = true;
+    visibleChat = null; send.disabled = qs("chat-scope").disabled = true;
     qs("chat-save").disabled = true;
     qs("chat-attach").classList.toggle("hidden", draft || !acceptsFiles());
   }
@@ -2051,7 +2861,11 @@ async function renderChat(p) {
   const current = () => selected === p.id && request === chatRequest && isProjectView();
   let v; try { v = await api(`/api/project/${p.id}/chat`); }
   catch (e) {
-    if (current()) box.replaceChildren(el("div", e.message, "bad"), localButton("Reload chat", "Recargar chat", () => chatRefresh(p.id)));
+    if (current()) {
+      planBox.replaceChildren();
+      document.querySelector(".chat-right").classList.add("hidden");
+      box.replaceChildren(el("div", e.message, "bad"), localButton("Reload chat", "Recargar chat", () => chatRefresh(p.id)));
+    }
     return;
   }
   if (!current()) return;
@@ -2073,20 +2887,73 @@ async function renderChat(p) {
   qs("chat-send").disabled ||= dispatchBlocked();
   renderProgress(p, v.plan || null);
   if (!draft) showConversationActions(p, v);
+  const revision = JSON.stringify([p.id, p.update?.key, v.plan?.turn, v.review?.revision, v.review?.candidate?.turn]);
+  const unchanged = !switching && planBox.dataset.revision === revision;
+  const scroll = planBox.querySelector(".plan-scroll");
+  const top = unchanged ? scroll?.scrollTop || 0 : 0, panelTop = unchanged ? planBox.scrollTop : 0;
+  const focused = unchanged && planBox.contains(document.activeElement) ? document.activeElement : null;
+  const focusedFold = focused?.matches("summary") && focused.parentNode.dataset.brief;
+  const revised = !!v.review?.candidate?.steps?.length;
+  const label = revised ? ["Revised plan", "Plan revisado"] : ["Current plan", "Plan actual"];
+  localize(qs("chat-plan-title"), ...label);
+  localize(qs("chat-panes").lastElementChild, ...label);
+  planBox.dataset.revision = revision;
+  const last = v.messages.at(-1);
+  const reply = last && ["coordinator", "interpreter"].includes(last.role) ? String(last.id ?? v.messages.length) : "";
+  const incoming = reply && reply !== box.dataset.reply;
+  box.dataset.reply = reply;
+  if (!v.plan?.steps?.length || incoming) selectChatPane("chat-messages");
   document.querySelector(".chat-right").classList.toggle("hidden", draft || !v.plan?.steps?.length);
   chatState.limits = v.file_limits || chatState.limits; fabState(v); chatNews(p, v); dockStatus(p, v);
   if (!chatState.busy && v.waiting_files) { chatState.files = v.waiting_files; renderChatFiles(); }   // files attached and not sent yet survive a reload
   const stick = box.scrollTop + box.clientHeight >= box.scrollHeight - 8;
+  const fold = disclosures(box, planBox);
   box.replaceChildren();
   if (!v.messages.length && !draft) box.append(localText("div", "No messages yet. Try: what you want to add, change or see in the game.", "Aún no hay mensajes. Describe lo que te gustaría añadir, cambiar o ver en el juego.", "placeholder-note"));
   const names = { user: ["You", "Tú"], interpreter: ["Interpreter", "Intérprete"], coordinator: ["Coordinator", "Coordinador"], system: ["BlockMinion", "BlockMinion"] };
   for (const m of v.messages) {
     const text = el("div", m.text, "chat-text");
-    if (m.role === "system" && /^Draft ready for review\.(?=\s|$)/.test(m.text)) {
+    if (m.role === "system" && m.meta?.completion) {
+      const {done, skipped, checks, model} = m.meta.completion;
+      const lines = [`${done} ${done === 1 ? "paso completado" : "pasos completados"}.`];
+      if (skipped.length) lines.push("Pasos omitidos · " + skipped.join(", "));
+      lines.push("Revisa los cambios. Aún no se han probado en el juego.");
+      if (checks.length) lines.push("Qué probar en el juego", ...checks.map(check => "• " + check));
+      if (model) lines.push("Revisa la vista previa del modelo en Más → Contenido → Mobs.");
+      lines.push("Cuando la compilación esté al día, pulsa Probar. Nada se inicia automáticamente.");
+      localize(text, m.text, lines.join("\n"));
+    } else if (m.role === "system" && m.meta?.brief_saved) {
+      localize(text, m.text, "Cambios guardados en este equipo. Envíalos para solicitar una revisión.");
+    } else if (m.role === "system" && m.meta?.plan_decision === "keep") {
+      localize(text, m.text, "Se conservó el plan actual.");
+    } else if (m.role === "system" && m.meta?.plan_decision === "replace") {
+      localize(text, m.text, "Se seleccionó el plan revisado. Todavía no ha comenzado la ejecución.");
+    } else if (m.role === "system" && m.meta?.gear_edit) {
+      localize(text, m.text, m.text.replace(/^Durability ·/, "Durabilidad ·").replace(/^Damage ·/, "Daño ·"));
+    } else if (m.role === "system" && /^Draft ready for review\.(?=\s|$)/.test(m.text)) {
       localize(text, m.text, m.text.replace(/^Draft ready for review\./, "Borrador listo para revisar."));
     }
     const d = el("div", null, `chat-msg ${m.role}`);
-    d.append(localText("div", ...(names[m.role] || ["Tool", "Herramienta"]), "chat-who"), text);
+    const choice = m.meta?.choice;
+    const author = choice?.fallback === true ? names.system : names[m.role];
+    d.append(localText("div", ...(author || ["Tool", "Herramienta"]), "chat-who"));
+    // Only fold a proven duplicate. Extra warnings or questions in a reply stay visible.
+    if (m.role === "coordinator" && m.meta?.plan && !choice && m.text.length > 360 &&
+        [v.plan, v.review?.candidate].some(plan => plan && !plan.outcomes?.length &&
+          plan.result === m.text.trim() && !plan.problems?.length)) {
+      d.append(fold("message/" + m.id, "Read full proposal", "Leer propuesta completa", text, "plan-message"));
+    } else d.append(text);
+    if (draft && ["interpreter", "system"].includes(m.role)) {
+      if (m === last && v.editor?.saved) d.append(fold("edits/" + v.editor.revision, "Your requested changes",
+        "Cambios solicitados", briefSummary(v.editor.fields), "plan-facts"));
+      gameplayChecks(d, m.meta?.game_design, fold, "message/" + m.id);
+    }
+    if (choice && ["interpreter", "coordinator"].includes(m.role)) {
+      if (m === v.messages.at(-1) && !v.thinking) {
+        text.id = "choice-question";
+        d.append(chatChoice(m, ta));
+      } else d.append(el("div", `A · ${choice.a}\nB · ${choice.b}`, "chat-text choice-note"));
+    }
     const pointed = (m.meta && m.meta.cards) || [], about = (m.meta && m.meta.tasks) || [];
     if (pointed.length || about.length) { const row = el("div", null, "chat-points sent"); for (const c of pointed.slice(0, 14)) row.append(cardChip(p.id, c)); if (pointed.length > 14) row.append(el("span", `+${pointed.length - 14} more`, "muted")); for (const t of about) row.append(taskChip(t)); d.append(row); }
     const sent = (m.meta && m.meta.attachments) || []; if (sent.length) { const row = el("div", null, "chat-files sent"); for (const f of sent) row.append(chatFileChip(p.id, f)); d.append(row); }
@@ -2098,46 +2965,98 @@ async function renderChat(p) {
   const plan = v.plan;
   if (!plan || !plan.steps?.length) {
     planBox.append(localText("div", "No plan yet. When the coordinator has understood enough, the steps appear here: what will be done, in what order, by whom, and what you will have at the end.", "Aún no hay un plan. Cuando el coordinador tenga suficiente información, aquí verás los pasos, quién los hará y qué obtendrás.", "placeholder-note"));
+  } else if (v.review) {
+    planBox.append(planReview(p, v, fold));
   } else {
-    planBox.append(el("div", plan.result || "", "plan-result"));
-    const ol = el("ol", null, "plan-steps");
-    const prog = plan.progress, runs = new Map(((prog && prog.steps) || []).map((r) => [r.step, r]));
-    const actionNames = {modify_model:["Edit model", "Editar modelo"], make_3d:["Create 3D model", "Crear modelo 3D"],
-      animate:["Animate","Animar"], change:["Change","Modificar"], feature:["Add feature","Añadir función"],
-      research:["Research","Investigar"], art_pass:["Artwork","Arte"]};
-    for (const s of plan.steps) { const li = el("li"), run = runs.get(s.step); if (run) li.className = "step-" + run.status; li.append(localText("b", ...(actionNames[s.action] || [s.action,s.action])), el("span", ` · ${s.target || s.card || (s.cards || []).join(", ") || s.title || ""}`), el("div", s.text || (s.anims || []).map((a) => `${a.name}: ${a.what} — ${a.when}`).join("; ") || "", "muted"));
-      if (s.attachments?.length) li.append(el("div", `The worker is given your file${s.attachments.length === 1 ? "" : "s"}: ${s.attachments.join(", ")}`, "muted plan-files"));
-      if (s.references?.length) li.append(el("div", `The worker is given the reference sheet${s.references.length === 1 ? "" : "s"} of step ${s.references.join(", ")}`, "muted plan-files"));
-      if (run) li.append(planStepRun(p, run, prog.busy));
-      ol.append(li); }
-    planBox.append(ol);
-    if (plan.problems?.length) planBox.append(el("div", "Cannot run as written: " + plan.problems.join("; ") + " — tell the coordinator.", "plan-problems"));
+    const prog = plan.progress;
+    const brief = planBrief(p, plan, fold, "current");
+    brief.classList.add("plan-scroll");
+    planBox.append(brief);
     const est = v.designer_cost || {}; const coders = plan.steps.filter((s) => ["change", "feature", "art_pass"].includes(s.action)).length, designers = plan.steps.filter((s) => ["make_3d", "animate", "modify_model"].includes(s.action)).length, researchers = plan.steps.filter((s) => s.action === "research").length;
     const n = plan.steps.length;
     const totals = (a,b,c) => [coders && a + " " + coders, designers && b + " " + designers, researchers && c + " " + researchers].filter(Boolean).join(" · ");
-    planBox.append(localText("div",
-      n + (n === 1 ? " step · " : " steps · ") + totals("Code", "Design", "Research") + (est.runs ? " · Average design cost $" + est.avg_usd : ""),
-      n + (n === 1 ? " paso · " : " pasos · ") + totals("Código", "Diseño", "Investigación") + (est.runs ? " · Coste medio de diseño $" + est.avg_usd : ""), "muted"));
+    const breakdown = localText("div",
+      n + (n === 1 ? " step · " : " steps · ") + totals("Code", "Design", "Research"),
+      n + (n === 1 ? " paso · " : " pasos · ") + totals("Código", "Diseño", "Investigación"), "muted");
+    (planBox.querySelector(".plan-development") || planBox).append(breakdown);
+    if (designers && est.runs) planBox.append(localText("div", "Average design cost $" + est.avg_usd,
+      "Coste medio de diseño $" + est.avg_usd, "muted"));
     const acts = el("div", null, "actions");
-    if (plan.launched && prog) planBox.append(planFooter(p, prog));
+    const review = plan.run;
+    const supportsPlan = () => plan.steps.every(s => capabilitiesFor().actions?.includes(s.action));
+    const hook = review?.hook_request;
+    const coding = review?.coding === true && review.bounded === true && !!review.revision
+      && Number.isInteger(review.max_runs) && review.max_runs > 0 && review.max_runs <= Math.min(n, 12)
+      && plan.steps.every(s => ["feature", "change"].includes(s.action));
+    const validHook = () => !hook || (coding && plan.launched && review.retry === true && review.fabric_hooks === true
+      && capabilitiesFor().fabric_hooks === true && ["common", "client", "both"].includes(hook.side)
+      && typeof hook.reason === "string" && hook.reason.trim() && plan.steps.some(s => s.step === review.step));
+    const canRun = () => review && validHook() && runtimeId === review.provider && !dispatchBlocked() && !plan.resume_blocked
+      && (coding ? capabilitiesFor().coding === "reviewed" && supportsPlan() : !review.coding && !executionBlocked());
+    const runPlan = async (button, resume) => {
+      const current = () => onProject(p) && button.isConnected && canRun() && !chatState.sending.has(p.id);
+      if (!current()) return;
+      const ok = resume ? copy("Resume plan", "Reanudar plan") : copy("Run plan", "Ejecutar plan");
+      const consent = coding ? {bounded:true, share_source:true, ...(hook ? {hook_side:hook.side} : {})}
+        : {max_cost_usd:await askAutopilotBudget(5, review.max_runs, ok)};
+      if ((!coding && consent.max_cost_usd == null) || !current()) return;
+      const started = await api(`/api/project/${p.id}/${resume ? "chat-resume" : "chat-launch"}`, {
+        turn: plan.turn, provider: review.provider, plan_revision: plan.launch?.revision,
+        automatic: true, run_revision: review.revision, max_runs: review.max_runs, ...consent
+      });
+      Activity.watch(p.id, started);
+      await chatRefresh(p.id);
+    };
+    if (!coding && canRun()) planBox.append(localText("p",
+      "Run this plan and its follow-up tasks in order. Pauses for decisions or after an hour. Building and testing need separate approval.",
+      "Ejecuta el plan y sus tareas derivadas en orden. Se pausa si hace falta una decisión o tras una hora. Compilar y probar requieren otra aprobación.", "muted"));
+    if (p.job?.running && p.job.run_revision && prog) {
+      planBox.append(runningPlanControls(p, prog));
+    } else if (plan.launched && prog) {
+      if (plan.launched.automatic && (prog.state === "ready" || (coding && review.retry))) {
+        planBox.append(localText("div", `${prog.done} of ${prog.total} steps complete`, `${prog.done} de ${prog.total} pasos completados`, "muted"));
+      } else planBox.append(planFooter(p, prog));
+      if (plan.resume_blocked || (review && !canRun())) planBox.append(planBlockNote(plan.resume_blocked));
+      else if (canRun() && !prog.busy && !p.dispatching && !v.pending_turn) {
+        if (coding) planBox.append(codingDisclosure(plan));
+        const label = hook ? ["Allow for this step", "Permitir para este paso"]
+          : coding && review.retry ? ["Retry and continue", "Reintentar y continuar"] : ["Resume plan", "Reanudar plan"];
+        const resume = localButton(...label, () => runPlan(resume, true), "primary");
+        resume.id = "chat-resume";
+        if (coding) resume.setAttribute("aria-describedby", "coding-disclosure");
+        acts.append(resume);
+        if (hook) {
+          // No run is active while permission is pending. Pausing shares nothing.
+          const pause = localButton("Pause", "Pausar", () => {
+            const paused = localText("span", "Plan paused.", "Plan en pausa.");
+            const show = localButton("Review permission", "Revisar permiso", () => {
+              acts.replaceChildren(resume, pause);
+              resume.focus();
+            }, "secondary");
+            acts.replaceChildren(paused, show);
+            show.focus();
+          }, "secondary");
+          acts.append(pause);
+        }
+      }
+    }
     else if (plan.launched) acts.append(el("div", "Launched. Follow the tasks in Now.", "ok-note"));
     else {
       const provider = runtimeId, policy = plan.launch;
-      const mediated = policy?.mode === "mediated" && planningRuntimes.includes(provider);
-      const reasons = {
-        pending: ["Finish the current conversation first.", "Termina la consulta actual primero."],
-        missing: ["The required model or its exports are missing. Check the original files in Features.", "Faltan el modelo o sus exportaciones. Revisa los archivos originales en Contenido."],
-        unsupported: ["This plan includes steps this provider cannot run. Revise the plan or choose a compatible provider in Settings.", "Este plan contiene pasos incompatibles con el proveedor. Revisa el plan o elige otro proveedor en Opciones."],
-        blocked: ["Check the provider and Node.js in Settings before starting.", "Comprueba el proveedor y Node.js en Opciones antes de iniciar."]
-      };
+      const mediated = policy?.mode === "mediated" && capabilitiesFor().design === "reviewed" && supportsPlan();
       const blocked = !plan.turn || v.pending_turn || policy?.mode === "blocked" || dispatchBlocked(provider)
-        || (executionBlocked(provider) && (!mediated || !policy.revision)) || (policy?.mode === "mediated" && !mediated);
-      if (blocked) planBox.append(localText("p", ...(v.pending_turn ? reasons.pending : reasons[policy?.reason] || reasons.unsupported), "muted"));
+        || (review && (!canRun() || policy?.mode !== (coding ? "coding" : "direct")))
+        || (executionBlocked(provider) && (!(mediated || coding) || !policy?.revision))
+        || (policy?.mode === "mediated" && !mediated) || (policy?.mode === "coding" && !coding);
+      if (blocked) planBox.append(planBlockNote(v.pending_turn ? "pending" : policy?.reason));
       else if (mediated) planBox.append(localText("p",
         "Review each design before starting it. Check the preview for unintended changes to colors or details.",
         "Revisa cada diseño antes de iniciarlo. Comprueba en la vista previa que los colores y detalles sean correctos.", "muted"));
-      const launch = localButton("Launch", "Iniciar", async () => {
+      if (coding && !blocked) planBox.append(codingDisclosure(plan));
+      const label = coding ? ["Launch plan", "Iniciar plan"] : ["Launch", "Iniciar"];
+      const launch = localButton(...label, async () => {
         if (blocked || provider !== runtimeId || !onProject(p) || !launch.isConnected || chatState.sending.has(p.id)) return;
+        if (review) return runPlan(launch, false);
         const out = await api(`/api/project/${p.id}/chat-launch`, {turn: plan.turn, provider, plan_revision: policy?.revision});
         if (!onProject(p) || provider !== runtimeId) return;
         if (mediated && out.first) return openDesignRequest(p, out.first, true);
@@ -2146,12 +3065,31 @@ async function renderChat(p) {
         await chatRefresh(p.id);
       }, "primary");
       launch.disabled = !!blocked || !!p.dispatching;
+      if (coding && !blocked) launch.setAttribute("aria-describedby", "coding-disclosure");
       launch.id = "chat-launch";
-      acts.append(launch, localButton("Discard plan", "Descartar plan", async () => { await api(`/api/project/${p.id}/chat-discard`, {}); await chatRefresh(p.id); }, "secondary"));
+      const discard = localButton("Discard plan", "Descartar plan", async () => {
+        if (!plan.discard_revision || !discard.isConnected || !onProject(p) || !sameWorkspace(p) || chatState.sending.has(p.id)) return;
+        try { await api(`/api/project/${p.id}/chat-discard`, {revision:plan.discard_revision}); }
+        finally { await chatRefresh(p.id); }
+      }, "secondary");
+      discard.disabled = !plan.discard_revision || !!v.pending_turn || !!v.thinking || !!p.dispatching;
+      acts.append(launch);
+      if (v.editor?.revision && !v.pending_turn && !v.thinking) acts.append(editPlanButton(p, v.editor));
+      acts.append(discard);
     }
     planBox.append(acts);
   }
-  const working = v.thinking || (plan && plan.progress && (plan.progress.state === "running" || plan.progress.busy));   // while something runs, the panel keeps itself current
+  const content = planBox.querySelector(".plan-scroll");
+  if (content) {
+    content.tabIndex = 0;
+    content.setAttribute("aria-labelledby", "chat-plan-title");
+    content.scrollTop = top;
+    planBox.scrollTop = panelTop;
+    const restore = focusedFold ? [...planBox.querySelectorAll("details")].find(d => d.dataset.brief === focusedFold)?.firstChild
+      : focused && focused === scroll ? content : focused?.id && qs(focused.id);
+    if (restore && planBox.contains(restore)) restore.focus({preventScroll:true});
+  }
+  const working = v.thinking || (p.job?.running && p.job.run_revision) || (plan && plan.progress && (plan.progress.state === "running" || plan.progress.busy));   // while something runs, the panel keeps itself current
   if (working && !chatState.polling) chatState.polling = setTimeout(() => { chatState.polling = null; chatRefresh(p.id); }, 3000);
 }
 // The chat refreshes on its own (the page-wide refresh waits while the cursor is in a field, and here it always is).
@@ -2166,6 +3104,123 @@ async function chatRefresh(id) {
     if (selected === id) toast(e.message, "bad");
   }
 }
+// Stable comparisons can start an isolated copy. Only a fresh comparison in
+// that copy can commit exact checked IDs. Other messages stay with the coordinator.
+function gearComparison(view) {
+  const table = el("div", null, "gear-comparison");
+  const count = el("span", null, "gear-count");
+  count.setAttribute("role", "status");
+  const inputs = [];
+  const impact = el("p", null, "muted");
+  const ids = () => inputs.filter(c => c.checked && !c.disabled).map(c => c.value);
+  table.append(count);
+  for (const row of view.rows) {
+    const line = el("label", null, "gear-row");
+    const input = el("input");
+    input.type = "checkbox";
+    input.value = row.id;
+    input.disabled = row.after == null;
+    input.checked = !view.ambiguous && !input.disabled;
+    inputs.push(input);
+    const name = el("span", row.label);
+    name.append(el("small", "@" + row.id, "muted"));
+    line.append(input, name);
+    if (row.after != null) {
+      const values = el("strong", row.before + " → " + row.after);
+      if (row.rounded) values.append(localText("small", "Rounded", "Redondeado", "muted"));
+      line.append(values);
+    } else {
+      line.append(localText("span", row.before == null ? "Needs review" : row.before + " · No valid change",
+        row.before == null ? "Requiere revisión" : row.before + " · Sin cambio válido", "muted"));
+    }
+    table.append(line);
+  }
+  if (view.rows.some(r => r.after == null)) table.append(localText("p",
+    "Unavailable rows stay unchanged. Check your number or ask the Coordinator to review custom gear.",
+    "Las filas no disponibles no cambiarán. Revisa la cifra o pide al coordinador que revise el equipo personalizado.", "muted"));
+  table.append(impact);
+  function update() {
+    const selected = new Set(ids()), rows = view.rows.filter(r => selected.has(r.id));
+    const shared = new Set(rows.flatMap(r => r.shared || []).filter(id => !selected.has(id)));
+    count.textContent = copy(selected.size + " selected", selected.size + " seleccionados");
+    impact.textContent = shared.size ? copy("Same material, unchanged", "Mismo material, sin cambios") +
+      " · " + [...shared].map(id => "@" + id).join(", ") : "";
+    if (rows.some(r => r.custom)) impact.append(localText("span",
+      "Powers that use durability as energy may last longer or run out sooner. Their rules stay the same.",
+      "Los poderes que consumen durabilidad pueden durar más o agotarse antes. Sus reglas no cambian."));
+  }
+  update();
+  table.addEventListener("change", update);
+  return {table, ids};
+}
+
+async function compareGear(p, text, direct = false) {
+  const current = () => onProject(p) && sameWorkspace(p);
+  const ta = qs("chat-text");
+  const original = ta.value;
+  const view = await api(`/api/project/${p.id}/gear-preview`, {text});
+  if (!current() || ta.value !== original) return true;
+  if (!view.matched) {
+    if (direct) toast(copy("Try an item name and one number, or ask the Coordinator.",
+      "Usa el nombre de un objeto y una cifra o pide ayuda al coordinador."));
+    return direct;
+  }
+  const title = view.stat === "damage" ? copy("Attack damage", "Daño de ataque") : copy("Durability", "Durabilidad");
+  if (view.rows.every(row => row.after == null)) {
+    await Dlg.show({title, content:gearComparison(view).table, hideCancel:true, ok:copy("Close", "Cerrar")});
+    return true;
+  }
+  if (view.pending || !view.draft && !p.update?.next_version) {
+    await noticeBox(view.pending ? copy("Finish pending tasks before editing gear.",
+      "Completa las tareas pendientes antes de editar el equipo.") : copy(
+      "Build this version first so you can edit a copy without changing the original.",
+      "Compila esta versión para editar una copia sin cambiar el original."), {title:copy("Edit gear", "Editar equipo")});
+    return true;
+  }
+  if (!view.draft) {
+    if (lastProject?.update?.next_version !== p.update.next_version || qs("update-draft").disabled) return true;
+    await qs("update-draft").onclick();
+    if (!onProject(p) || !lastProject.update?.key || lastProject.update.base_revision !== p.release.revision) return true;
+    // Keep the typed request on cancel, even after entering the fresh draft.
+    if (!ta.value) ta.value = original;
+    if (direct) gearDrafts.set(p.id, text);
+    return compareGear(lastProject, text, true);
+  }
+  const {table, ids} = gearComparison(view);
+  const message = view.ambiguous ? copy("Which items did you mean? Choose the ones to change.",
+    "¿Qué objetos quieres cambiar? Selecciona los que correspondan.") : copy(
+    "Only checked items in your update draft will change.", "Solo cambiarán los objetos marcados en el borrador.");
+  const ok = await Dlg.show({title, message, review:true, content:table,
+    canSubmit:() => ids().length > 0, ok:copy("Apply to draft", "Aplicar al borrador"), cancel:copy("Cancel", "Cancelar")});
+  if (!ok || !current()) return true;
+  await api(`/api/project/${p.id}/gear-apply`, {text, ids:ids(), revision:view.revision, confirmed:true});
+  if (current()) {
+    if (gearDrafts.get(p.id) === text) gearDrafts.delete(p.id);
+    if (ta.value === original && original.trim() === text) {
+      ta.value = "";
+      closeMention();
+      renderChatPoints();
+    }
+    toast(copy("Draft updated. Use Test to try it.", "Borrador actualizado. Usa Probar para comprobarlo."), "ok");
+    selectChatPane("chat-messages");
+    await refreshProject(p.id, true);
+  }
+  return true;
+}
+
+// Keep failed and cancelled comparisons separate from a creator's chat draft.
+// Cleared when the active workspace changes or the project is removed.
+const gearDrafts = new Map();
+async function gearRequest(p) {
+  const text = await promptBox(copy(
+    "Compare damage or durability locally, without using AI. Try “Increase the durability of all shields by 20%” or “Set ruby axe damage to 9”.",
+    "Compara daño o durabilidad localmente sin usar IA. Prueba «Aumenta la durabilidad de todos los escudos un 20%» o «Sube el daño de la espada en 2»."),
+    gearDrafts.get(p.id) ?? qs("chat-text").value, {title:copy("Edit gear", "Editar equipo"), ok:copy("Compare", "Comparar"), multiline:true});
+  if (!text?.trim() || !onProject(p) || !sameWorkspace(p)) return;
+  gearDrafts.set(p.id, text.trim());
+  await compareGear(p, text.trim(), true);
+}
+
 async function submitChat({task, retry, local = false} = {}) {
   const ta = qs("chat-text"), p = lastProject, original = ta.value, text = original.trim(), consent = visibleChat;
   if (!p || !onProject(p) || chatState.sending.has(p.id) || (local ? qs("chat-save") : qs("chat-send")).disabled) return;
@@ -2186,26 +3241,41 @@ async function submitChat({task, retry, local = false} = {}) {
   payload.request_id = prior?.key === key ? prior.id :
     Array.from(crypto.getRandomValues(new Uint8Array(16)), n => n.toString(16).padStart(2,"0")).join("");
   chatState.sending.add(p.id);
-  for (const button of document.querySelectorAll("#chat-send, #chat-save, #idea-next button, #chat-launch")) button.disabled = true;
+  for (const button of document.querySelectorAll("#chat-send, #chat-save, #gear-edit, #chat-scope, #idea-next button, #chat-launch, .plan-review button")) button.disabled = true;
   try {
     if (local && p.spec_state === "APPROVED" && !await confirmBox(copy(
       "Saving this change puts your approved plan back in draft. You’ll review it again before generation.",
       "Guardar el cambio devuelve el plan aprobado a borrador. Tendrás que revisarlo antes de generar el mod."
     ), { title: copy("Edit the approved plan?", "¿Editar el plan aprobado?"), ok: copy("Save change", "Guardar cambio"), cancel: copy("Cancel", "Cancelar") })) return;
+    if (!sameWorkspace(p)) return;
+    if (!task && !local && !isIdea(p) && !prior && !chatState.files.length && !tasks.length && !consent.v.pending_attachments
+        && !consent.v.pending_turn && !consent.v.review && (!consent.v.plan || consent.v.plan.progress?.state === "done")
+        && /\b(durability|durabilidad|damage|daño|dano)\b/i.test(text) && /\d/.test(text)) {
+      try {
+        if (await compareGear(p, text)) return;
+      } catch (e) {
+        if (onProject(p)) toast(e.message, "bad");
+        return;
+      }
+      if (!onProject(p) || !sameWorkspace(p) || consent.provider !== runtimeId || ta.value !== original) return;
+    }
     const out = local ? await api(`/api/project/${p.id}/answer`, {text}) :
       await api(`/api/project/${p.id}/chat-send`, payload);
+    if (!sameWorkspace(p)) return;
     if (!local && !out.started && !out.saved) throw new Error("Unknown response");
     uncertainTurns.delete(p.id);
     chatIssues.delete(p.id);
     if (!local && !out.started) chatIssues.set(p.id, [
       "Saved. The result is uncertain. Check the conversation before retrying. Another call may cost money.",
       "Guardado. Resultado incierto. Revisa la conversación antes de reintentar. Otra consulta puede tener coste."]);
+    if (chatState.pid === p.id) selectChatPane("chat-messages");
     if (!task && chatState.pid === p.id) {
       if (ta.value === original) ta.value = "";
       chatState.tasks = chatState.tasks.filter(t => !tasks.includes(t.id)); closeMention(); renderChatPoints();
       chatState.files = chatState.files.filter(f => !files.includes(f.id)); renderChatFiles();
     } else if (!task && chatState.drafts.get(p.id)?.text === original) chatState.drafts.delete(p.id);
   } catch (e) {
+    if (!sameWorkspace(p)) return;
     if (local || e.rejected) chatIssues.set(p.id, [e.message, e.message]);
     else {
       uncertainTurns.set(p.id, {key, id:payload.request_id, task, original, tasks});
@@ -2223,6 +3293,9 @@ async function submitChat({task, retry, local = false} = {}) {
         if (isIdea(lastProject)) showIdeaActions(lastProject);
         else showConversationActions(lastProject, v);
         chatConsent(lastProject, v);
+        // A reply or a rejected request may have rendered review actions while Send held its lock.
+        if (v.review) for (const button of document.querySelectorAll(".plan-review > .actions > button"))
+          button.disabled = reviewBusy(lastProject, v);
       }
     }
   }
@@ -2529,7 +3602,12 @@ qs("am-id").oninput = () => { qs("am-id").dataset.touched = "1"; };
 // ---------- items & blocks ----------
 // ---------- art direction ----------
 let artMap = {};
-async function loadArt(pid) { try { artMap = await api(`/api/project/${pid}/art`); } catch (e) { artMap = {}; } }
+async function loadArt(pid, current) {
+  const key = workspaceKeys.get(pid);
+  let art;
+  try { art = await api(`/api/project/${pid}/art`); } catch (e) { art = {}; }
+  if (selected === pid && key === workspaceKeys.get(pid) && (!current || current())) artMap = art;
+}
 function artLine(a) {
   const wrap = el("div", null, "art-line");
   if (!a) return wrap;
@@ -2565,25 +3643,38 @@ async function editArt(pid, kind, identifier, onDone) {
 const featuresView = { q: "", page: 1, size: 12 };
 const featureMatches = (f) => !featuresView.q || `${f.label || ""} ${f.identifier || ""} ${f.kind || ""} ${f.material || ""}`.toLowerCase().includes(featuresView.q);
 const pageSlice = (arr) => { const pages = Math.max(1, Math.ceil(arr.length / featuresView.size)); if (featuresView.page > pages) featuresView.page = pages; const s = (featuresView.page - 1) * featuresView.size; return arr.slice(s, s + featuresView.size); };
-function drawFeaturesPager(p, total) {
+function drawFeaturesPager(redraw, total) {
   const pager = qs("features-pager"); if (!pager) return; pager.replaceChildren();
   const pages = Math.max(1, Math.ceil(total / featuresView.size)); if (total <= featuresView.size && !featuresView.q) return;
   const from = total ? (featuresView.page - 1) * featuresView.size + 1 : 0, to = Math.min(total, featuresView.page * featuresView.size);
-  pager.append(btn("‹", () => { featuresView.page = Math.max(1, featuresView.page - 1); renderFeatures(featuresView.p); }, "mini secondary"),
+  pager.append(btn("‹", () => { featuresView.page = Math.max(1, featuresView.page - 1); redraw(); }, "mini secondary"),
                el("span", `${from}–${to} of ${total}${featuresView.q ? " matching" : ""}`, "muted"),
-               btn("›", () => { featuresView.page = Math.min(pages, featuresView.page + 1); renderFeatures(featuresView.p); }, "mini secondary"));
+               btn("›", () => { featuresView.page = Math.min(pages, featuresView.page + 1); redraw(); }, "mini secondary"));
   pager.querySelector("button").disabled = featuresView.page <= 1; pager.querySelectorAll("button")[1].disabled = featuresView.page >= pages;
 }
 async function renderFeatures(p) {
+  if (!inventoryActive(p)) return;
+  const request = ++featuresRequest, current = () => request === featuresRequest && inventoryActive(p);
   const list = qs("features-list"); list.replaceChildren();
-  featuresView.p = p;   // the search re-renders whichever project is on screen now, not the one that wired it
-  const search = qs("features-search"); if (search && !search.dataset.wired) { search.dataset.wired = "1"; search.oninput = () => { featuresView.q = search.value.trim().toLowerCase(); featuresView.page = 1; return renderFeatures(featuresView.p); }; }
-  let feats = []; try { feats = await api(`/api/project/${p.id}/features`); } catch (e) { list.append(el("p", e.message, "muted")); return; }
-  featureCache = feats;
-  await loadArt(p.id);
+  featureCache = [];
+  qs("features-pager").replaceChildren();
+  qs("sheet-box").classList.add("hidden");
+  qs("restore-sprites-btn")?.remove();
+  const search = qs("features-search");
+  if (featuresView.pid !== p.id || featuresView.key !== p.update?.key) {
+    Object.assign(featuresView, {pid: p.id, key: p.update?.key, q: "", page: 1});
+    search.value = "";
+  }
+  search.oninput = null;
+  let feats = []; try { feats = await api(`/api/project/${p.id}/features`); } catch (e) { if (current()) list.append(el("p", e.message, "muted")); return; }
+  if (!current()) return;
+  featureCache = feats.filter(f => !f.made); // Sprite batches are limited to generator-owned items.
+  await loadArt(p.id, current);
+  if (!current()) return;
   const bar = document.querySelector("#sub-items .add-bar");
   if (bar && !bar.querySelector("#restore-sprites-btn")) { const rb = btn("Restore designer icons", async () => { const out = await api(`/api/project/${p.id}/restore-sprites`, {}); toast(`Restored ${out.installed.length} file(s)${Object.keys(out.rejected || {}).length ? "; rejected: " + Object.keys(out.rejected).join(", ") : ""}. Rebuild to apply.`, "ok"); await openProject(p.id); }, "secondary"); rb.id = "restore-sprites-btn"; bar.append(rb); }
-  try { const sheet = await api(`/api/project/${p.id}/contact-sheet`); const box = qs("sheet-box"); if (sheet.path) { box.classList.remove("hidden"); qs("sheet-img").src = fileUrl(p.id, sheet.path); qs("sheet-preview").onclick = () => openLightbox(qs("sheet-img").src, "sprites contact sheet"); } else box.classList.add("hidden"); } catch {}
+  try { const sheet = await api(`/api/project/${p.id}/contact-sheet`); if (!current()) return; const box = qs("sheet-box"); if (sheet.path) { box.classList.remove("hidden"); qs("sheet-img").src = fileUrl(p.id, sheet.path); qs("sheet-preview").onclick = () => openLightbox(qs("sheet-img").src, "sprites contact sheet"); } else box.classList.add("hidden"); } catch {}
+  if (!current()) return;
   const generated = ["SOURCE_GENERATED_UNVERIFIED", "BUILD_PASSED_GAME_UNTESTED", "BUILD_FAILED", "GAME_VERIFIED"].includes(p.status);
   if (generated) {   // Ask: say what you want; a planner turns it into the ordered requests
     const ask = el("div", null, "ask-box"); const ta = el("textarea"); ta.className = "ask-text"; ta.rows = 2; ta.maxLength = 2000;
@@ -2599,13 +3690,24 @@ async function renderFeatures(p) {
     list.append(ask);
   }
   if (generated && feats.some((f) => f.model3d && f.kind !== "block")) {   // at least one 3D item: offer the project-wide hold tuning
-    try { list.append(holdStylePanel(p, await api(`/api/project/${p.id}/hold-styles`))); } catch (e) { /* the items still render */ }
+    try {
+      const styles = await api(`/api/project/${p.id}/hold-styles`);
+      if (current()) list.append(holdStylePanel(p, styles));
+    } catch (e) { /* the items still render */ }
+    if (!current()) return;
   }
   const uploadInput = (onFile) => { const up = el("input"); up.type = "file"; up.accept = "image/png"; up.style.display = "none"; up.onchange = async () => { const file = up.files[0]; if (!file) return; const b64 = await new Promise((res, rej) => { const r = new FileReader(); r.onload = () => res(r.result.split(",")[1]); r.onerror = rej; r.readAsDataURL(file); }); try { await onFile(b64); } catch (err) { toast(err.message, "bad"); } up.value = ""; }; return up; };
   const featureRow = (f) => {
     const row = el("div", null, "feature"); const img = el("img"); img.alt = "";
     if (f.texture) img.src = fileUrl(p.id, f.texture); else img.style.visibility = "hidden";
     const mid = el("div"); const nm = el("div", null, "fname"); nm.append(document.createTextNode(f.label), el("span", f.kind, "fk")); mid.append(nm, el("div", `${p.id}:${f.identifier}`, "fid"));
+    if (f.made) {
+      row.dataset.id = f.identifier;
+      localize(nm.lastChild, f.kind, f.kind === "block" ? "bloque" : "objeto");
+      dragToChat(nm, {card: f.identifier});
+      row.append(img, mid, madeActions(p, f.identifier));
+      return row;
+    }
     const bits = []; if (f.recipes?.length) bits.push("recipes: " + f.recipes.join(", ")); if (f.drop) bits.push(`drops ${f.drop.item} ${f.drop.count_min}-${f.drop.count_max}`);
     if (f.food) bits.push(`nutrition ${f.food.nutrition} · saturation ${f.food.saturation}` + (f.food.effects?.length ? " · " + f.food.effects.map(e => e.effect.replace("minecraft:", "")).join(", ") : ""));
     if (f.ore) bits.push(`worldgen: ${f.ore.vein_size}-block veins ×${f.ore.veins_per_chunk}/chunk, y ${f.ore.min_y}..${f.ore.max_y}`);
@@ -2636,6 +3738,7 @@ async function renderFeatures(p) {
   };
   // Material sets: one card per material with the set-level actions once, pieces inside.
   const materials = [...new Set(feats.filter(f => f.material).map(f => f.material))];
+  const sets = [];
   for (const mat of materials) {
     const pieces = feats.filter(f => f.material === mat); const hasArmor = pieces.some(f => f.kind === "armor");
     const card = el("div", null, "mob"); card.dataset.focus = "set:" + mat; const head = el("div", null, "mob-head"); head.append(el("h4", `${mat} set · ${pieces.length} piece(s)`));
@@ -2660,12 +3763,28 @@ async function renderFeatures(p) {
       else card.append(el("div", "Worn armor: tinted placeholder. Use Design worn armor (designer, renders it worn) or upload your own layers.", "placeholder-note"));
     } else { head.append(acts); card.append(head); }
     for (const f of pieces) card.append(featureRow(f));
-    if (!featuresView.q || pieces.some(featureMatches) || mat.toLowerCase().includes(featuresView.q)) list.append(card);
+    sets.push({pieces, card});
   }
   const plain = feats.filter(f => !f.material);
   if (!plain.length && !materials.length) list.append(el("p", "No items or blocks yet.", "muted"));
-  for (const f of pageSlice(plain.filter(featureMatches))) list.append(featureRow(f));
-  drawFeaturesPager(p, plain.filter(featureMatches).length);
+  // Filter this refresh's data locally. Keep the editor and hold controls intact.
+  let visible = [];
+  const redraw = () => {
+    if (!current()) return;
+    for (const node of visible) node.remove();
+    const matches = plain.filter(featureMatches);
+    visible = sets.filter(set => set.pieces.some(featureMatches)).map(set => set.card);
+    visible.push(...pageSlice(matches).map(featureRow));
+    list.append(...visible);
+    drawFeaturesPager(redraw, matches.length);
+  };
+  search.oninput = () => {
+    featuresView.q = search.value.trim().toLowerCase();
+    featuresView.page = 1;
+    redraw();
+  };
+  if (featuresView.q !== search.value.trim().toLowerCase()) search.oninput();
+  else redraw();
   const addForm = qs("addfeature-form");
   addForm.onsubmit = async (e) => {
     e.preventDefault();
@@ -2874,14 +3993,14 @@ function renderObservation(p) {
     submit.disabled = true;
     try {
       await api(`/api/project/${p.id}/evidence`, observation);
-      if (observationDrafts.get(p.id)?.text === observation.note) {
+      if (sameWorkspace(p) && observationDrafts.get(p.id)?.text === observation.note) {
         observationDrafts.delete(p.id);
         if (form.dataset.pid === p.id) note.value = "";
       }
       if (onProject(p)) toast(copy("Observation recorded.", "Observación registrada."), "ok");
     } catch (err) { toast(err.message, "bad"); }
     finally {
-      if (form.dataset.pid === p.id) update();
+      if (form.dataset.pid === p.id && sameWorkspace(p)) update();
       await refreshProject(p.id, true);
     }
   };

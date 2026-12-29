@@ -166,6 +166,9 @@ def approve_spec(store: Store, pid: str, *, ui_revision: str | None = None) -> N
         raise StateError("Open questions remain; answer them with: craftctl answer " + pid + ' "<answer>" — ' + " | ".join(spec.questions))
     if project["spec_state"] != "DRAFT":
         raise StateError("Spec is already approved")
+    from .plan_brief import draft_conflict
+    if conflict := draft_conflict(store, pid, project["spec"]):
+        raise StateError(conflict)
     # Approval applies to this exact snapshot and the graph derived from it.
     _plan(store, pid, project, approve=True, require_original=require_original)
     store.refresh_ready(pid)
@@ -242,6 +245,8 @@ def delete_project(store: Store, pid: str, *, remove_workspace: bool) -> dict:
     project = store.project(pid)
     if store.get_setting(pid, "execution_lock"):
         raise StateError("Finish or reconcile the current execution before deleting the project.")
+    if store.get_setting(pid, "update_draft"):
+        raise StateError("Discard the update draft before deleting this project.")
     root = Path(project["root"]).resolve()
     existed = root.is_dir()
     removed = False

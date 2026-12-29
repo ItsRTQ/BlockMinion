@@ -68,15 +68,33 @@ It prints a `http://127.0.0.1:8765/#<token>` link; open it in your browser (the 
 
 1. Enter a **Mod Name** and an idea such as “a sky crystal and a block made of nine crystals”. **Start chat** saves your draft locally. The ID and Java package are automatic.
 2. Request a plan when ready. Calls to your selected provider can use quota. Answer any questions, review and approve the spec, then generate the source. Finish pending edits before building. For a project you already generated, open it from the project list and continue below.
-3. In the project header choose **Build** for a first build or **Rebuild** after a change. Check the project, version, revision and tools. Expand **Paths, dependencies and checksums** for the full review. Gradle runs code without a sandbox, can download dependencies and replaces previous outputs. Choose **Approve and build** only if you trust those inputs. You can stay in chat during the build.
+3. Choose **Test** in the project header. If a build is needed, check the project, version, revision and tools. Expand **Paths, dependencies and checksums** for the full review. Gradle runs code without a sandbox, can download dependencies and replaces previous outputs. Choose **Approve and build** only if you trust those inputs. Use **Build** or **Rebuild** separately to stop after preparing the JAR.
 4. **Review build** resumes a pending request. If you already granted permission in Activity, choose **Run build**. After a failure, **Review error** explains what happened. A retry needs a fresh approval.
-5. When the build is current, **Test** opens a separate review. **Open the game** launches the isolated client once. Check what changed in the game. Use **More → Verification** to record what you observed. **Package** downloads the current JAR.
+5. **Test** offers a separate game review once the build is current. **Open the game** launches the isolated client once. Check what changed in the game. Use **More → Verification** to record what you observed. **Package** downloads the current JAR.
 
 If the header shows **Review changes**, open it to see what blocked the build. Keep a separate copy of your edits and compare unexpected changes with a trusted backup. Avoid following links or running unfamiliar scripts. **Check again** refreshes the checks after you resolve the issue. It does not approve files or start a build. A normal `.gradle` cache directory can stay in place.
 
+Each Test uses a separate game directory. Finish Minecraft’s welcome screen and quit normally to carry the supported accessibility choices into the next test of that project. You can revisit them in Minecraft’s **Options → Accessibility Settings**. Normal Minecraft saves stay separate.
+
+### Change a plan before you start
+
+1. Choose **Edit plan**. Describe what to include, what to leave out, what you want to try first and how you’ll know it works. If the plan lists several outcomes, uncheck any you want to save for later.
+2. Choose **Save edits** to keep the changes locally. In an existing mod, **Send edits** asks the Coordinator for a revision. Sending a message in chat also includes your saved edits. To keep your original plan, choose **Discard edits** before sending. For a new mod, use **Plan my mod** to request a fresh proposal. Provider calls may use quota.
+3. Read the revised plan and check your exclusions. Choose **Approve revision** for an existing mod or **Approve plan** for a new one. You still decide when to launch or generate.
+
+### Change gear in an update draft
+
+With a current build and no pending plan, choose **Edit gear** in Chat. Try “Increase the durability of all shields by 20%” or “Increase the damage of the Ovis Sword by 2” using an item in your mod. **Compare** reads the current values locally. If needed, BlockMinion offers to create an update draft first.
+
+Check the before and after values, uncheck anything you want to leave alone, then choose **Apply to draft**. The change covers only those pieces. Choose **Test** to try the updated mod. For gear with custom behavior, check whether changing durability also affects an ability. This editor supports recognized tools and shields. You can discuss other changes with the Coordinator.
+
+### Older generated mobs
+
+If a generated mob reports a missing data fixer at startup, open **More → Features → Mobs**. Use **Fix startup warning** when available, check the selected mob and confirm. Then choose **Test** to review the updated build. The repair keeps the mob’s ID. Custom registrations need individual review.
+
 ### If Minecraft needs game files
 
-1. If **Prepare game files** appears, the last attempt to start this build failed during Loom’s asset download. Open the review. Check the project, version, build and tools. Declining leaves the game closed.
+1. If **Prepare game files** appears, BlockMinion detected missing game files before launch or recognized an offline download failure. Open the review. Check the project, version, build and tools. Declining leaves the game closed.
 2. **Allow once and prepare** permits a single online Gradle operation. Project and plugin code run without a sandbox. Gradle may contact Minecraft services and dependency repositories, use bandwidth and write to the project's isolated cache. Only proceed if you trust the project and tools.
 3. Wait for **Preparing Minecraft…** to finish. After success, choose **Test** and review **Open the game** separately. Starting the client uses offline Gradle. Preparation does not launch Minecraft, regenerate your mod or request another design.
 4. **Starting Minecraft…** means startup is in progress. Check that a window opens and the expected content appears before recording your observation. If startup fails, review the project message and Activity. A different failure may need a different remedy. A failed attempt spends its permission.
@@ -126,7 +144,7 @@ A mob's **body plan** (quadruped, biped, bird, fish, serpent, insect) picks the 
 
 **Gemini CLI** is the alternative runtime: install it, run `gemini` once to log in with your Google account, then pick it under *Environment → Agent runtime* in the UI (saved on this machine, used by every role and by the CLI), or set `CRAFTCTL_PROVIDER=gemini-cli`, or pass `--provider gemini-cli` to one `craftctl dispatch` / `orchestrate` call. Precedence: `--provider` > the UI choice > `CRAFTCTL_PROVIDER` > Claude Code.
 
-**Antigravity CLI** (`agy`) is Google's successor to Gemini CLI for personal accounts (June 2026) and is a separate runtime here (`antigravity-cli`, alias `agy`): install it from antigravity.google, run `agy` once to sign in, then pick it under *Environment → Agent runtime*. Headless output needs **agy 1.1.8 or newer** (`agy --version`, `agy update`); the run uses `--dangerously-skip-permissions` (headless has nobody to answer prompts; the MCP server still refuses USER-ONLY operations), writes the MCP servers to the workspace's `.agents/mcp_config.json` and the task to `.agents/craftctl_task.md` for the run, and removes both afterwards. `CRAFTCTL_AGY_BIN` points at a binary that is not on PATH. By default `agy` picks its own model; if a run fails with `NOT_FOUND (code 404): Requested entity was not found`, Google is saying your account cannot use the model it asked for. Run `agy models`, then type one you have into *Environment → Agent runtime → Model* (saved per runtime, passed as `--model`) or set `CRAFTCTL_AGY_MODEL`. `agy` keeps its own log at `~/.gemini/antigravity-cli/cli.log`. In the UI, every run card has a *Raw log* button, and the summary lists every event agy emitted. `craftctl doctor` reports it under `gemini_cli`; `CRAFTCTL_GEMINI_BIN` points at a binary that is not on PATH (also the way to use a compatible fork), `CRAFTCTL_GEMINI_MODEL` pins a model, `CRAFTCTL_GEMINI_APPROVAL` overrides the `--approval-mode` (`yolo` by default: a headless run has nobody to answer a confirmation prompt; the MCP server still refuses USER-ONLY operations itself). Each run writes the two MCP servers into the workspace's `.gemini/settings.json` and restores the file afterwards; the role definition and skills are inlined in the prompt because Gemini CLI has no `--agents`. Everything else (controller, MCP servers, generator, builds, UI) is runtime-agnostic — the `AgentProvider` interface in `src/mod_orchestra/provider.py` is the whole contract.
+**Antigravity CLI** (`agy`). Sign in using the [Google CLI](https://antigravity.google/docs/cli/headless/) and select it under *Environment → Agent runtime*. Set `CRAFTCTL_AGY_BIN` for a binary outside PATH or `CRAFTCTL_AGY_MODEL` for an available model. BlockMinion runs restricted text sessions. See [execution approvals](EXECUTION_APPROVALS.md#restricted-providers-and-3d-design) for provider restrictions, data shared with Google and per-plan limits.
 
 ## 8. Security model in one paragraph
 

@@ -12,7 +12,7 @@ from mod_orchestra.faults import inject_fault, FAULTS
 from mod_orchestra.provider import FakeProvider
 from mod_orchestra.repair import open_repair_task, MAX_ATTEMPTS
 from mod_orchestra.state import Store, StateError
-from release_fixture import fake_jdk, synthetic_build
+from release_fixture import fake_jdk, seed_game_files, synthetic_build
 
 GOOD = {"task": "t", "status": "DONE", "scope": "s", "changed_files": [], "checks_run": [],
         "evidence": {"level": "STATIC", "pointer": "source review"}, "risks": [], "unknowns": [], "needs_user": [], "next_agent": "none"}
@@ -189,6 +189,7 @@ class ServerSmoke(Base):
 
     def test_run_client_reports_mod_loaded_and_next_steps(self):
         self.build_pass()
+        seed_game_files(self.root)
         srv = self.fake_server(["[main/INFO] (FabricLoader) Loading 56 mods:", "\t- r_mod 1.0.0",
                                 "[Render thread/INFO]: Sound engine started"])
         a = smoke_mod.request_client(self.store, "r_mod")
