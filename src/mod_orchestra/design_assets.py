@@ -164,13 +164,30 @@ def _replace(root, relative, data):
         temp.unlink(missing_ok=True)
 
 
+def _local_original(path):
+    """A manual import can repair empty or damaged files. No bytes go to a provider."""
+    if not path.exists():
+        return None
+    limit = 16 * 1024 * 1024
+    with path.open("rb") as f:
+        original = f.read(limit + 1)
+    if len(original) > limit:
+        raise StateError(f"Cannot safely back up {path.name} for this import (over 16 MiB).")
+    return original
+
+
 class _Delivery:
     """Keep the current model and its installed exports intact on a rejected delivery."""
-    def __init__(self, envelope, run_id):
-        self.ws = envelope.workspace
-        self.info = info = _assignment(envelope)
+    def __init__(self, workspace, project_id, info, run_id, *, local_import=False):
+        self.ws = workspace
+        self.info = info
         _check_installer_paths(self.ws, info)
-        self.original = _read_set(self.ws, info)
+        self.local_import = local_import
+        if local_import:
+            source = safe_path(self.ws, info["folder"])
+            self.original = {ext: _local_original(safe_path(source, info["stem"] + ext)) for ext in _EXPORTS}
+        else:
+            self.original = _read_set(self.ws, info)
         self.installed = {}
         self.written = {}
         self.history = None
@@ -179,15 +196,26 @@ class _Delivery:
             if safe_path(self.ws, self.history).exists():
                 raise StateError("Preview history already exists for this run.")
         for folder, ext in (("geo", ".geo.json"), ("animations", ".animation.json"), ("textures", ".png")):
-            rel = Path("src/main/resources/assets") / envelope.project_id / folder / _PART[info["target"]] / (info["id"] + ext)
+            rel = Path("src/main/resources/assets") / project_id / folder / _PART[info["target"]] / (info["id"] + ext)
             self._track(rel)
         self._track(Path(".mod-orchestra/generation-manifest.json"))
-        if info["target"] in ("item", "projectile", "block"):
-            self._track_wiring(envelope)
+
+    def promote(self, assets):
+        files = []
+        try:
+            for ext, data in assets.items():
+                rel = Path(self.info["folder"]) / (self.info["stem"] + ext)
+                _replace(self.ws, rel, data)
+                self.written[ext] = data
+                files.append(rel.as_posix())
+        except BaseException:
+            self.rollback()
+            raise
+        return files
 
     def _track(self, rel):
         path = safe_path(self.ws, rel)
-        self.installed[rel] = _read(path) if path.exists() else None
+        self.installed[rel] = _local_original(path) if self.local_import else (_read(path) if path.exists() else None)
 
     def _track_wiring(self, envelope):
         # These are the controller's own destinations. No source or project
@@ -224,25 +252,30 @@ class _Delivery:
         for ext, written in self.written.items():
             rel = Path(self.info["folder"]) / (self.info["stem"] + ext)
             path = safe_path(self.ws, rel)
-            if path.exists() and _read(path) == written:
+            if path.is_file() and path.stat().st_size == len(written) and path.read_bytes() == written:
                 _replace(self.ws, rel, self.original[ext])
         for rel, previous in self.installed.items():
             path = safe_path(self.ws, rel)
             if (not path.is_file() and previous is not None) or (path.is_file() and
                     (previous is None or path.stat().st_size != len(previous) or path.read_bytes() != previous)):
                 _replace(self.ws, rel, previous)
-        if self.history:
-            history = safe_path(self.ws, self.history)
-            if history.is_dir():
-                for child in history.iterdir():
-                    safe_path(history, child.name).unlink()
-                history.rmdir()
+        # The archive writer rolls back only files it created, never an entire history directory.
         self.written.clear()
 
 
 def snapshot_delivery(envelope, *, run_id=None):
-    delivery = _Delivery(envelope, run_id)
+    info = _assignment(envelope)
+    delivery = _Delivery(envelope.workspace, envelope.project_id, info, run_id)
+    if info["target"] in ("item", "projectile", "block"):
+        delivery._track_wiring(envelope)
     envelope._delivery = delivery
+    return delivery.rollback
+
+
+def import_delivery(workspace, pid, mob, run_id, assets):
+    info = {"target": "mob", "id": mob, "stem": mob, "folder": models.MODEL_DIR}
+    delivery = _Delivery(workspace, pid, info, run_id, local_import=True)
+    delivery.promote(assets)
     return delivery.rollback
 
 
@@ -319,7 +352,7 @@ def _snapshot(envelope, info):
     else:
         base = Path(EDIT_DIR) / info["id"]
         rel = Path(req["snapshot"]).relative_to(envelope.workspace)
-    if rel.parent != base or not re.fullmatch(r"\d{8}-\d{6}(?:-[0-9a-f]{4})?", rel.name):
+    if rel.parent != base or not re.fullmatch(r"\d{8}-\d{6}(?:-[0-9a-f]{4})?|[0-9a-f]{24}", rel.name):
         raise StateError("Invalid design checkpoint.")
     snap = safe_path(envelope.workspace, rel)
     for ext in (".geo.json", ".png", ".animation.json"):
@@ -425,14 +458,4 @@ def promote_assets(envelope, temporary_root, info):
         # Re-exported and compared above. Preserve the exact original files.
         for ext in (".geo.json", ".animation.json"):
             del assets[ext]
-    files = []
-    try:
-        for ext, data in assets.items():
-            rel = Path(info["folder"]) / (info["stem"] + ext)
-            _replace(delivery.ws, rel, data)
-            delivery.written[ext] = data
-            files.append(rel.as_posix())
-    except BaseException:
-        delivery.rollback()
-        raise
-    return files
+    return delivery.promote(assets)

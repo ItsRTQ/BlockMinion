@@ -1,6 +1,6 @@
 // Starts the real `craftctl ui` server on a seeded home and loads the real page (index.html + kit.js + app.js) into jsdom.
 import {spawn, execFileSync} from 'node:child_process';
-import {mkdtempSync, readFileSync} from 'node:fs';
+import {lstatSync, mkdtempSync, readFileSync, rmSync, unlinkSync, writeFileSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import net from 'node:net';
 import path from 'node:path';
@@ -16,21 +16,67 @@ const freePort = () => new Promise((resolve, reject) => { const s = net.createSe
 
 export async function startServer() {
   const home = mkdtempSync(path.join(tmpdir(), 'orchestra-ui-'));
-  const env = {...process.env, CRAFTCTL_HOME: home, PYTHONUNBUFFERED: '1'};
-  execFileSync(PY, [path.join(ROOT, 'tests/ui/seed.py')], {env, cwd: ROOT, stdio: ['ignore', 'inherit', 'inherit']});
-  const port = await freePort();
+  const original = lstatSync(home, {bigint: true});
+  const ownsHome = () => {
+    const current = lstatSync(home, {bigint: true, throwIfNoEntry: false});
+    return current?.isDirectory() && current.dev === original.dev && current.ino === original.ino;
+  };
+  const clean = () => {
+    if (ownsHome()) rmSync(home, {recursive: true, maxRetries: 5, retryDelay: 100});
+  };
+  const marker = path.join(home, '.ui-running');
+  const env = {...process.env, CRAFTCTL_HOME: home, PYTHONUNBUFFERED: '1', BM_TEST_PARENT: String(process.pid)};
+  let child, port;
   // Keep the real CLI and server, but never open a browser for a disposable jsdom home.
-  // BROWSER alone does not suppress the Windows default browser.
-  const start = 'import webbrowser; webbrowser.open = lambda *a, **kw: False; from mod_orchestra.cli import main; raise SystemExit(main())';
-  const child = spawn(PY, ['-c', start, 'ui', '--port', String(port)], {env, cwd: ROOT});
-  let log = '';
-  const url = await new Promise((resolve, reject) => {
-    const timer = setTimeout(() => reject(new Error('the UI server did not start:\n' + log)), 30000 * SLOW);
-    child.stdout.on('data', (d) => { log += d; const m = log.match(/Local app URL: (\S+)/); if (m) { clearTimeout(timer); resolve(m[1]); } });
-    child.stderr.on('data', (d) => { log += d; });
-    child.on('exit', (c) => { clearTimeout(timer); reject(new Error(`the UI server exited (${c}):\n${log}`)); });
-  });
-  return {base: `http://127.0.0.1:${port}`, token: url.split('#')[1], home, stop: () => child.kill()};
+  // A file marker reaches the actual interpreter behind a Windows venv launcher.
+  // Blocking on stdin here can deadlock subprocess launches during diagnostics.
+  const start = `import os, threading, time, webbrowser
+webbrowser.open = lambda *a, **kw: False
+from mod_orchestra.cli import main
+from mod_orchestra.execution import _alive
+def wait_for_parent():
+    marker = os.path.join(os.environ['CRAFTCTL_HOME'], '.ui-running')
+    parent = int(os.environ['BM_TEST_PARENT'])
+    while os.path.exists(marker) and _alive(parent):
+        time.sleep(0.1)
+    os._exit(0)
+threading.Thread(target=wait_for_parent, daemon=True).start()
+raise SystemExit(main())`;
+  try {
+    execFileSync(PY, [path.join(ROOT, 'tests/ui/seed.py')], {env, cwd: ROOT, stdio: ['ignore', 'inherit', 'inherit']});
+    port = await freePort();
+    writeFileSync(marker, '', {flag: 'wx'});
+    child = spawn(PY, ['-c', start, 'ui', '--port', String(port)], {env, cwd: ROOT, stdio: ['ignore', 'pipe', 'pipe']});
+  } catch (error) {
+    clean();
+    throw error;
+  }
+  // Many callers do not await stop(). Always release SQLite handles before cleanup.
+  const closed = new Promise(resolve => child.once('close', () => { clean(); resolve(); }));
+  let stopped = false;
+  const stop = () => {
+    if (!stopped && ownsHome()) {
+      try { unlinkSync(marker); } catch (error) { if (error.code !== 'ENOENT') throw error; }
+    }
+    stopped = true;
+    return closed;
+  };
+  let log = '', timer;
+  try {
+    const url = await new Promise((resolve, reject) => {
+      timer = setTimeout(() => reject(new Error('the UI server did not start:\n' + log)), 30000 * SLOW);
+      child.once('error', reject);
+      child.stdout.on('data', (d) => { log += d; const m = log.match(/Local app URL: (\S+)/); if (m) resolve(m[1]); });
+      child.stderr.on('data', (d) => { log += d; });
+      child.once('exit', (c) => reject(new Error(`the UI server exited (${c}):\n${log}`)));
+    });
+    return {base: `http://127.0.0.1:${port}`, token: url.split('#')[1], home, stop};
+  } catch (error) {
+    await stop();
+    throw error;
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 // Loads the page. `overrides` maps an API path to a JSON body (or a function returning one) and is read on every request, so a test can change it later;

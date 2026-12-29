@@ -8,6 +8,7 @@ import shutil
 import time
 from contextlib import contextmanager
 from pathlib import Path
+from . import runtime_storage
 from .fabric import DEFAULT_MOD_VERSION, current_hashes, mod_version, validate_generated, workspace_generation_info
 from .broker import controlled_env, run_logged
 from .config import PROFILE, WRAPPER_FILES
@@ -451,7 +452,9 @@ def build_project(store: Store, pid: str, approval_id: str) -> dict:
         env = gradle_env(root)
         if not store.consume_approval(approval_id, pid, OPERATIONS["build"], args):
             raise StateError("An unexpired, one-use, specifically approved build is required")
+        passed = False
         try:
+            runtime_storage.protect_release(store, pid, root, jar, _last_pass(store, pid))
             cmd = [args["toolchain"]["launcher"], *BUILD_FLAGS]
             run = active.run(run_logged, cmd, cwd=root, log=log, env=env)
             ok = run["exit_code"] == 0 and not run["killed"]
@@ -501,12 +504,16 @@ def build_project(store: Store, pid: str, approval_id: str) -> dict:
                 except StateError as exc:
                     result["repair"] = {"exhausted": True, "error": str(exc)}
             store.add_event(pid, "build", "BUILD_RESULT", result | {"pid": run["pid"], "approval_id": approval_id})
+            passed = ok
             return result
         except Exception as exc:
             store.update_project(pid, status="BUILD_FAILED")
             store.add_event(pid, "build", "BUILD_RESULT", {"status": "BUILD_FAILED", "error": str(exc), "log": str(log),
                                                            "approval_id": approval_id})
             raise
+        finally:
+            if not active.lock.get("child") and not active.lock.get("uncertain"):
+                runtime_storage.finish_build(store, pid, root, jar, passed)
 
 
 def _target(root: Path, task: str) -> Path:
@@ -514,11 +521,19 @@ def _target(root: Path, task: str) -> Path:
     for relative in ("run/saves", "run/world", "run/mods", "run/server.properties", "run/eula.txt",
                      "build/gametest/junit.xml", "build/gametest/eula.txt", "build/gametest/server.properties"):
         safe_path(root, relative)
-    for number in range(1, 10001):
-        path = safe_path(root, f"run/blockminion-{task}-{number}")
-        if not path.exists():
-            return path
-    raise StateError("No unused test directory is available.")
+    # Approval digests include this path. Pruning a previous run must not make
+    # an old, still-unspent approval usable again by filling a hole in the sequence.
+    directory = safe_path(root, "run")
+    pattern = re.compile(f"blockminion-{task}-([1-9][0-9]{{0,4}})", re.IGNORECASE)
+    last = 0
+    if directory.is_dir():
+        for child in directory.iterdir():
+            if match := pattern.fullmatch(child.name):
+                safe_path(root, child.relative_to(root))
+                last = max(last, int(match[1]))
+    if last >= 99999:
+        raise StateError("No unused test directory is available.")
+    return safe_path(root, f"run/blockminion-{task}-{last + 1}")
 
 
 # Loom runs development classes, not the remapped production JAR. The launch uses
@@ -722,7 +737,9 @@ def launch(store: Store, pid: str, approval_id: str, task: str, runner, **option
             active.lock.update(client_dir=target.name, version=args["source"]["version"])
             with store.tx() as con:
                 active._save(con)
+        seed = runtime_storage.run_seed(root, target, task)
         rec = active.run(runner, [args["toolchain"]["launcher"], *args["args"]], cwd=root, log=log, env=env, **options)
+        runtime_storage.finish_run(store, pid, root, task, target, seed)
         _, current = _verified(store, pid, held=True)
         if current != args["outputs"]:
             raise StateError("Build outputs changed during launch. Request a new build.")

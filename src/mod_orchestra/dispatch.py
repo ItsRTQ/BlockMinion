@@ -628,6 +628,10 @@ def provider_for(store: Store | None) -> AgentProvider:
     return provider
 
 
+class _RejectedDesign(Exception):
+    """Discard partial installer writes before persisting an ordinary designer failure."""
+
+
 class _OutcomeStore:
     """Record only tasks this outcome creates, without observing another process's queue changes."""
     def __init__(self, store):
@@ -759,13 +763,23 @@ def dispatch(store: Store, pid: str, *, task_id: str | None = None, provider: Ag
                     result.errors.append(str(exc))
         if mediated and result.handoff:
             check_design()
-        if coding:
+        if coding or mediated:
             from .conversation import ConversationTransaction
-            with store.tx() as connection:
-                tracked = _OutcomeStore(ConversationTransaction(store, connection))
-                outcome = apply_outcome(tracked, pid, task, lease, run, result)
-                if outcome["task_state"] == "DONE":
-                    outcome["source_revision"] = delivery.verified_revision()
+            try:
+                with store.tx() as connection:
+                    tracked = _OutcomeStore(ConversationTransaction(store, connection))
+                    outcome = apply_outcome(tracked, pid, task, lease, run, result)
+                    if coding and outcome["task_state"] == "DONE":
+                        outcome["source_revision"] = delivery.verified_revision()
+                    if mediated and outcome["task_state"] == "FAILED" and (result.handoff or {}).get("status") == "DONE":
+                        raise _RejectedDesign
+            except _RejectedDesign:
+                tracked = _OutcomeStore(store)
+                error = outcome.get("error") or "Design installation failed."
+                store.set_task_state(task["id"], worker, lease["version"], "FAILED", error=error[:500])
+                store.finish_run(run["id"], state="FAILED", exit_code=result.exit_code, duration_s=result.duration_s,
+                                 log_path=str(log_path), session_id=result.session_id, cost_usd=result.cost_usd,
+                                 turns=result.turns, handoff=result.handoff, error=error)
         else:
             tracked = _OutcomeStore(store)
             outcome = apply_outcome(tracked, pid, task, lease, run, result)

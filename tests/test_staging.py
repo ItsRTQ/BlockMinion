@@ -1,4 +1,5 @@
 """SEC-001: atomic staging install."""
+import os
 import tempfile
 import time
 import unittest
@@ -37,6 +38,87 @@ class Staging(unittest.TestCase):
         self.assertFalse(self.root.exists())
         self.assertEqual(list((self.projects / STAGING_DIRNAME).iterdir()), [])
 
+    @staticmethod
+    def lock(code=5):
+        error = PermissionError("locked")
+        error.winerror = code
+        return error
+
+    def test_transient_windows_locks_on_install_and_marker_removal(self):
+        replace, unlink = os.replace, Path.unlink
+        attempts = []
+
+        def transient(source, target):
+            attempts.append(source)
+            if len(attempts) == 1:
+                raise self.lock()
+            replace(source, target)
+
+        marker_calls = []
+        def locked_marker(path, *args, **kwargs):
+            if path == self.root / fabric._STAGE_RECEIPT:
+                marker_calls.append(path)
+                if len(marker_calls) == 1:
+                    raise self.lock(32)
+            unlink(path, *args, **kwargs)
+
+        with patch.object(fabric.os, "replace", transient), patch.object(Path, "unlink", locked_marker):
+            workflow.generate_project(self.store, "cf_mod")
+        self.assertEqual(len(attempts), 2)
+        self.assertEqual(len(marker_calls), 2)
+        self.assertFalse((self.root / fabric._STAGE_RECEIPT).exists())
+        self.assertTrue((self.root / "build.gradle").is_file())
+
+    def test_persistent_lock_preserves_pre_generation_files_and_surfaces_error(self):
+        logs = self.root / ".mod-orchestra/runs"
+        logs.mkdir(parents=True)
+        (logs / "keep.log").write_text("before")
+        with patch.object(fabric.os, "replace", side_effect=self.lock(33)) as install, patch.object(time, "sleep"):
+            with self.assertRaisesRegex(PermissionError, "locked"):
+                workflow.generate_project(self.store, "cf_mod")
+        self.assertEqual(install.call_count, 6)
+        self.assertEqual((logs / "keep.log").read_text(), "before")
+        self.assertEqual(list((self.projects / STAGING_DIRNAME).iterdir()), [])
+
+    def test_retry_rechecks_for_destination_and_changed_staging(self):
+        for collision in ("destination", "marker"):
+            def collision_during_wait(source, target):
+                if collision == "destination":
+                    target.mkdir()
+                else:
+                    (source / fabric._STAGE_RECEIPT).write_bytes(b"changed")
+                raise self.lock()
+
+            with patch.object(fabric.os, "replace", side_effect=collision_during_wait) as install:
+                with self.assertRaises(FileExistsError if collision == "destination" else StateError):
+                    workflow.generate_project(self.store, "cf_mod")
+            self.assertEqual(install.call_count, 1)
+            if collision == "destination":
+                self.assertEqual(list(self.root.iterdir()), [])
+                self.root.rmdir()
+
+    def test_retry_rechecks_manifest_and_generated_sources_and_preserves_logs(self):
+        logs = self.root / ".mod-orchestra/runs"
+        logs.mkdir(parents=True)
+        (logs / "keep.log").write_text("before")
+        for relative in (fabric._MANIFEST, "build.gradle", "extra.gradle"):
+            def changed(source, target):
+                (source / relative).write_bytes(b"changed")
+                raise self.lock()
+
+            with patch.object(fabric.os, "replace", side_effect=changed) as install:
+                with self.assertRaisesRegex(StateError, "Staged files changed"):
+                    workflow.generate_project(self.store, "cf_mod")
+            self.assertEqual(install.call_count, 1)
+            self.assertEqual((logs / "keep.log").read_text(), "before")
+            self.assertFalse((self.root / "build.gradle").exists())
+
+    def test_unrelated_permissions_error_is_not_retried(self):
+        with patch.object(fabric.os, "replace", side_effect=PermissionError("denied")) as install:
+            with self.assertRaisesRegex(PermissionError, "denied"):
+                workflow.generate_project(self.store, "cf_mod")
+        self.assertEqual(install.call_count, 1)
+
     def test_simulated_crash_leaves_only_staging_and_sweep_removes_old_ones(self):
         # A crash = exception that skips our cleanup; emulate by raising BaseException subclass we don't catch.
         class Crash(BaseException):
@@ -52,9 +134,40 @@ class Staging(unittest.TestCase):
         # Fresh staging is kept; an old one is swept.
         self.assertEqual(sweep_orphan_stagings(self.projects, max_age=3600), [])
         old = time.time() - 7200
-        import os; os.utime(leftovers[0], (old, old))
+        os.utime(leftovers[0], (old, old))
         self.assertEqual(sweep_orphan_stagings(self.projects, max_age=3600), [leftovers[0].name])
         self.assertEqual(list((self.projects / STAGING_DIRNAME).iterdir()), [])
+
+    def test_collision_never_deletes_existing_staging(self):
+        stage = self.projects / STAGING_DIRNAME / "cf_mod-20261212-123456-eac1"
+        stage.mkdir(parents=True)
+        (stage / "keep").write_text("user")
+        with patch.object(fabric, "staging_dir_for", return_value=stage), self.assertRaises(FileExistsError):
+            fabric.generate(workflow.read_spec(self.store.project("cf_mod")["spec"]), self.root)
+        self.assertEqual((stage / "keep").read_text(), "user")
+
+    def test_mismatched_unknown_and_linked_stagings_are_preserved(self):
+        class Crash(BaseException):
+            pass
+        spec = workflow.read_spec(self.store.project("cf_mod")["spec"])
+        root = self.projects / STAGING_DIRNAME
+        for n, item in enumerate(("saves", "backup.zip", "README.md", "alias", "unmarked")):
+            stage = root / f"cf_mod-20261212-123456-000{n}"
+            with patch.object(fabric, "staging_dir_for", return_value=stage), patch.object(fabric.os, "replace", side_effect=Crash), self.assertRaises(Crash):
+                fabric.generate(spec, self.root)
+            if item == "saves":
+                (stage / item).mkdir()
+            elif item == "alias":
+                os.link(stage / "README.md", self.projects / item)
+            elif item == "unmarked":
+                (stage / fabric._STAGE_RECEIPT).unlink()
+            else:
+                (stage / item).write_text("mine")
+            old = time.time() - 7200
+            os.utime(stage, (old, old))
+        self.assertEqual(sweep_orphan_stagings(self.projects), [])
+        self.assertEqual(len(list(root.iterdir())), 5)
+        self.assertTrue(all((d / "README.md").is_file() for d in root.iterdir()))
 
     def test_staging_name_omits_slug_when_equal_to_id(self):
         spec = interpret(name="Crystal Example", mod_id="crystal_example", package="com.x.c", idea="items: a_gem", profile=SUPPORTED_PROFILE)

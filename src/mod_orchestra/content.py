@@ -16,6 +16,7 @@ from .fabric import accept_changes, loot_table_json, placeholder_png, feature_te
 from .textures import tinted_item_png, armor_layer_png, material_colors, palette_from_png
 from .spec import Feature, TOOL_KINDS, check_java_name_collisions, read_spec, validate_spec_content
 from .state import Store, StateError
+from .model_storage import preview_paths
 from .validation import InputError, normalize_id
 
 GENERATED_STATUSES = ("SOURCE_GENERATED_UNVERIFIED", "BUILD_PASSED_GAME_UNTESTED", "BUILD_FAILED", "GAME_VERIFIED")
@@ -25,6 +26,11 @@ def _armor_previews(store: Store, pid: str, ws: Path, material: str) -> list[str
     root = ws / ".mod-orchestra" / "previews"
     if not root.is_dir():
         return []
+    entries = store.events_of(pid, "ARMOR_INSTALLED") + store.events_of(pid, "ARMOR3D_INSTALLED")
+    for event in sorted(entries, key=lambda e: e["id"], reverse=True):
+        data = event["payload"]
+        if data.get("material") == material and (images := preview_paths(ws, data.get("archive", []))):
+            return images
     runs = {r["id"]: r.get("created_at", 0) for r in store.runs(pid)}
     dirs = sorted((d for d in root.iterdir() if d.is_dir()), key=lambda d: runs.get(d.name, 0))
     for d in reversed(dirs):
@@ -36,6 +42,10 @@ def _armor_previews(store: Store, pid: str, ws: Path, material: str) -> list[str
 
 def latest_contact_sheet(store: Store, pid: str) -> str | None:
     root = Path(store.project(pid)["root"]) / ".mod-orchestra" / "previews"
+    for event in reversed(store.events_of(pid, "SPRITES_INSTALLED")):
+        sheet = event["payload"].get("contact_sheet")
+        if sheet and preview_paths(root.parent.parent, [sheet]):
+            return sheet
     runs = {r["id"]: r.get("created_at", 0) for r in store.runs(pid)}
     sheets = sorted(root.glob("*/sprites_contact_sheet.png"), key=lambda p: runs.get(p.parent.name, 0)) if root.is_dir() else []
     return f".mod-orchestra/previews/{sheets[-1].parent.name}/sprites_contact_sheet.png" if sheets else None

@@ -18,11 +18,11 @@ import base64
 import json
 import re
 import secrets
-import shutil
 import subprocess
-import time
+import tempfile
 from pathlib import Path
 
+from . import model_storage
 from .state import Store, StateError
 from .validation import InputError
 
@@ -86,14 +86,15 @@ def request_model_edit(store: Store, pid: str, mob: str, text: str, *, may_chang
     unknown = [b for b in allowed if b not in bones]
     if unknown:
         raise InputError(f"These are not parts of the current model: {unknown}; its bones are {bones}")
-    edit = time.strftime("%Y%m%d-%H%M%S", time.gmtime()) + "-" + secrets.token_hex(2)
-    snap = Path(store.project(pid)["root"]) / EDIT_DIR / mob / edit
-    snap.mkdir(parents=True, exist_ok=True)
-    for _, ext in EXPORTS:
-        shutil.copyfile(models / f"{mob}.{ext}", snap / f"before.{ext}")
-    (snap / "request.json").write_text(json.dumps({"text": text, "may_change": allowed}, indent=2) + "\n", encoding="utf8")
-    task_id = _requeue_model(store, pid, mob, "model modification")
-    store.add_event(pid, "user", "MODEL_EDIT_REQUESTED", {"mob": mob, "edit": edit, "text": text[:600], "may_change": allowed, "task": task_id})
+    previous = pending_edit(store, pid, mob)
+    files = {f"before.{ext}": models / f"{mob}.{ext}" for _, ext in EXPORTS}
+    files["request.json"] = (json.dumps({"text": text, "may_change": allowed}, indent=2) + "\n").encode()
+    with model_storage.baseline(store, models.parent, Path(EDIT_DIR) / mob, files) as (snap, hashes):
+        edit = snap.name
+        task_id = _requeue_model(store, pid, mob, "model modification")
+        store.add_event(pid, "user", "MODEL_EDIT_REQUESTED", {"mob": mob, "edit": edit, "text": text[:600],
+                        "may_change": allowed, "task": task_id, "baseline": hashes})
+    retire_edit(store, pid, previous)
     return {"mob": mob, "edit": edit, "task": task_id, "may_change": allowed, "state": "READY",
             "next": {"action": "dispatch", "payload": {"task": task_id}}}
 
@@ -324,11 +325,17 @@ def grow_texture(store: Store, pid: str, mob: str) -> dict:
             "next": "place the new cubes' UV in the new rows, paint them with orchestra_paint_skin only_bones, then set the texture and re-export"}
 
 
+def retire_edit(store, pid, edit):
+    if edit:
+        model_storage.release(store, Path(store.project(pid)["root"]), Path(EDIT_DIR) / edit["mob"], edit["edit"], edit)
+
+
 def cancel_model_edit(store: Store, pid: str, mob: str) -> dict:
     edit = pending_edit(store, pid, mob)
     if edit is None:
         raise InputError(f"No modification pending for {mob}")
     store.add_event(pid, "user", "MODEL_EDIT_CANCELLED", {"mob": mob, "edit": edit["edit"]})
+    retire_edit(store, pid, edit)
     return {"mob": mob, "cancelled": edit["edit"]}
 
 
@@ -369,7 +376,7 @@ def import_model(store: Store, pid: str, mob: str, files: dict[str, bytes]) -> d
     when the texture is not embedded. The model is exported, validated like a designer delivery and installed as a user revision;
     models/<mob>.* become this model, so Open in Blockbench, Modify and Redesign work on it."""
     from .content import GENERATED_STATUSES
-    from .models import MODEL_DIR, install_model, _safe_dirname
+    from .models import install_model
     if mob not in _mob_ids(store, pid):
         raise InputError(f"Unknown mob {mob!r}")
     proj = store.project(pid)
@@ -386,10 +393,29 @@ def import_model(store: Store, pid: str, mob: str, files: dict[str, bytes]) -> d
         raise InputError("That is not a .bbmodel (Blockbench project JSON)") from None
     if meta.get("box_uv") is False:
         raise InputError("This model uses per-face UV; only box-UV models are supported here (Blockbench: a GeckoLib or Modded Entity model with Box UV)")
-    ws = Path(proj["root"])
-    models = ws / MODEL_DIR
-    stage = ws / ".mod-orchestra" / "imports" / _safe_dirname(time.strftime("%Y%m%d-%H%M%S", time.gmtime()) + "-" + secrets.token_hex(2))
-    stage.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="bm-import-") as temp:
+        exported, assets = _validate_import(store, pid, mob, files, Path(temp))
+    run_id = f"import:{mob}:{secrets.token_hex(12)}"
+    from .conversation import ConversationTransaction
+    from .design_assets import import_delivery
+    from .dispatch import _source_changed, _reopen_build
+    with store.tx() as con:
+        local = ConversationTransaction(store, con)
+        if local.project(pid)["root"] != proj["root"]:
+            raise StateError("The active workspace changed. Review the import again.")
+        con.after_rollback.append(import_delivery(Path(proj["root"]), pid, mob, run_id, assets))
+        installed = install_model(local, pid, mob, run_id=run_id, actor="user")
+        _source_changed(local, pid); _reopen_build(local, pid)
+        local.add_event(pid, "user", "MODEL_IMPORTED", {"mob": mob, "run": run_id, "bones": installed["bones"], "animations": installed["animations"], **exported})
+    return {"mob": mob, "installed": installed["installed"], "bones": installed["bones"], "animations": installed["animations"],
+            "texture": installed["texture"], "note": "Installed as your model. Rebuild to see it in the game."}
+
+
+def _validate_import(store, pid, mob, files, probe):
+    from .models import MODEL_DIR, validate_model_files
+    stage = probe / MODEL_DIR
+    stage.mkdir()
+    raw = files["bbmodel"]
     (stage / "source.bbmodel").write_bytes(raw)
     exported = export_bbmodel(stage / "source.bbmodel", stage, mob, pid)
     if files.get("png"):   # a PNG the user gave explicitly wins over the embedded one
@@ -399,27 +425,12 @@ def import_model(store: Store, pid: str, mob: str, files: dict[str, bytes]) -> d
     if not (stage / f"{mob}.png").is_file():
         raise InputError("The .bbmodel has no embedded texture: give its PNG too")
     _embed_texture(stage / "out.bbmodel", stage / f"{mob}.png", stage / f"{mob}.bbmodel")
-    from .models import validate_model_files
     from .specedit import _load
     from .geckolib import held_item_for
     spec = _load(store, pid)
     m = next(x for x in spec.mobs if x.identifier == mob)
-    probe = stage / "probe"
-    (probe / MODEL_DIR).mkdir(parents=True, exist_ok=True)
-    for ext in ("bbmodel", "geo.json", "animation.json", "png"):
-        shutil.copyfile(stage / f"{mob}.{ext}", probe / MODEL_DIR / f"{mob}.{ext}")
     validate_model_files(probe, mob, m.behavior, needs_held_item=bool(held_item_for(spec, m)))   # raises with the reason, nothing installed yet
-    models.mkdir(parents=True, exist_ok=True)
-    for ext in ("bbmodel", "geo.json", "animation.json", "png"):
-        shutil.copyfile(stage / f"{mob}.{ext}", models / f"{mob}.{ext}")
-    shutil.rmtree(probe, ignore_errors=True)
-    run_id = f"import:{mob}:{stage.name}"
-    installed = install_model(store, pid, mob, run_id=run_id, actor="user")
-    from .dispatch import _source_changed, _reopen_build
-    _source_changed(store, pid); _reopen_build(store, pid)
-    store.add_event(pid, "user", "MODEL_IMPORTED", {"mob": mob, "run": run_id, "bones": installed["bones"], "animations": installed["animations"], **exported})
-    return {"mob": mob, "installed": installed["installed"], "bones": installed["bones"], "animations": installed["animations"],
-            "texture": installed["texture"], "note": "Installed as your model. Rebuild to see it in the game."}
+    return exported, {f".{ext}": (stage / f"{mob}.{ext}").read_bytes() for _, ext in EXPORTS}
 
 
 def reinstall_from_blockbench(store: Store, pid: str, mob: str) -> dict:

@@ -190,8 +190,9 @@ class Migration(unittest.TestCase):
         import sqlite3, tempfile
         from pathlib import Path
         from mod_orchestra.state import MIGRATIONS, Store
-        db = Path(tempfile.mkdtemp()) / "s.sqlite"
-        con = sqlite3.connect(db)
+        from contextlib import closing
+        db = Path(self.enterContext(tempfile.TemporaryDirectory())) / "s.sqlite"
+        con = self.enterContext(closing(sqlite3.connect(db)))
         for version, _, sql in MIGRATIONS:
             if version > 8:
                 break
@@ -201,4 +202,5 @@ class Migration(unittest.TestCase):
         con.execute("PRAGMA user_version=8"); con.commit(); con.close()
         store = Store(db)
         self.assertEqual(store.chat_messages("nope"), [])
-        self.assertEqual(sqlite3.connect(db).execute("PRAGMA user_version").fetchone()[0], 9)
+        with closing(sqlite3.connect(db)) as reopened:
+            self.assertEqual(reopened.execute("PRAGMA user_version").fetchone()[0], 9)

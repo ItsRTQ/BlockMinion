@@ -9,7 +9,6 @@ import json
 import os
 import re
 import secrets
-import shutil
 import struct
 import time
 import zlib
@@ -70,6 +69,8 @@ def placeholder_png(name: str, size: int = 16, height: int | None = None) -> byt
 
 STAGING_DIRNAME = ".staging"
 STAGING_ORPHAN_AGE = 3600  # seconds; stagings older than this are leftovers of a dead process
+_STAGE_RECEIPT = ".mod-orchestra/.staging-owner"
+_MANIFEST = ".mod-orchestra/generation-manifest.json"
 
 
 def staging_dir_for(spec: Spec, directory: Path) -> Path:
@@ -82,18 +83,98 @@ def staging_dir_for(spec: Spec, directory: Path) -> Path:
     return directory.parent / STAGING_DIRNAME / f"{label}-{stamp}"
 
 
+def _stage_receipt(folder: Path, manifest_hash: str) -> bytes:
+    info = folder.lstat()
+    return json.dumps([folder.name, info.st_dev, info.st_ino, manifest_hash]).encode()
+
+
+def _stage_inventory(projects_root: Path, folder: Path, written: dict[str, str], *, moved=()):
+    """Verify against our original writes, never a manifest reloaded from disk."""
+    safe_path(projects_root, folder.relative_to(projects_root))
+    dirs = {p for name in written for p in Path(name).parents}
+    controller_files = {target for target, _ in moved}
+    todo, seen = [folder], []
+    while todo:
+        for child in todo.pop().iterdir():
+            safe_path(projects_root, child.relative_to(projects_root))
+            if child in controller_files:
+                continue
+            rel = child.relative_to(folder)
+            if child.is_dir():
+                if rel not in dirs:
+                    return None
+                todo.append(child)
+            elif rel.as_posix() not in written or written[rel.as_posix()] != hashlib.sha256(child.read_bytes()).hexdigest():
+                return None
+            else:
+                seen.append(child)
+    return (seen, dirs) if len(seen) == len(written) else None
+
+
+def _remove_staging(projects_root: Path, folder: Path, written: dict[str, str]) -> bool:
+    """Verify the entire tree before unlinking only files written by the generator."""
+    inventory = _stage_inventory(projects_root, folder, written)
+    if inventory is None:
+        return False
+    seen, dirs = inventory
+    for child in seen:
+        safe_path(projects_root, child.relative_to(projects_root)).unlink()
+    for rel in sorted(dirs - {Path(".")}, key=lambda p: len(p.parts), reverse=True):
+        safe_path(projects_root, folder.relative_to(projects_root) / rel).rmdir()
+    folder.rmdir()
+    return True
+
+
 def sweep_orphan_stagings(projects_root: Path, max_age: int = STAGING_ORPHAN_AGE) -> list[str]:
-    """Remove stagings older than max_age (a crashed generate never got to rename). Returns what was removed."""
-    staging_root = projects_root / STAGING_DIRNAME
+    """An old folder name alone never authorizes deletion."""
+    staging_root = safe_path(projects_root, STAGING_DIRNAME)
     removed: list[str] = []
     if not staging_root.is_dir():
         return removed
     now = time.time()
     for entry in staging_root.iterdir():
-        if entry.is_dir() and not entry.is_symlink() and now - entry.stat().st_mtime > max_age:
-            shutil.rmtree(entry, ignore_errors=True)
-            removed.append(entry.name)
+        if not re.fullmatch(r"[a-z0-9_-]+-\d{8}-\d{6}-[0-9a-f]{4}", entry.name):
+            continue
+        try:
+            safe_path(staging_root, entry.name)
+            if not entry.is_dir() or now - entry.stat().st_mtime <= max_age:
+                continue
+            marker = safe_path(entry, _STAGE_RECEIPT).read_bytes()
+            raw = safe_path(entry, _MANIFEST).read_bytes()
+            digest = hashlib.sha256(raw).hexdigest()
+            if marker != _stage_receipt(entry, digest):
+                continue
+            manifest = json.loads(raw)
+            files = manifest.get("files")
+            if (manifest.get("generator") != "mod-orchestra 0.1.0" or manifest.get("revisions")
+                    or not isinstance(files, dict) or not WRAPPER_FILES.items() <= files.items()
+                    or any(k not in WRAPPER_FILES and k not in {
+                        "build.gradle", "settings.gradle", "gradle.properties", "gradle/wrapper/gradle-wrapper.properties",
+                        ".gitignore", "README.md", "fabric-profile.lock.json",
+                    } and not k.startswith("src/main/") for k in files)):
+                continue
+            known = files | {_MANIFEST: digest, _STAGE_RECEIPT: hashlib.sha256(marker).hexdigest()}
+            if _remove_staging(projects_root, entry, known):
+                removed.append(entry.name)
+        except (OSError, UnsafePath, ValueError, TypeError, AttributeError):
+            continue
     return removed
+
+
+def _retry_windows_lock(operation) -> None:
+    """Briefly tolerate access, sharing and lock violations from Windows file scanners."""
+    delays = iter((0.025, 0.05, 0.1, 0.2, 0.4))
+    retry = False
+    while True:
+        try:
+            operation(retry=retry)
+            return
+        except OSError as exc:
+            delay = next(delays, None)
+            if delay is None or getattr(exc, "winerror", None) not in (5, 32, 33):
+                raise
+            time.sleep(delay)
+            retry = True
 
 
 def generate(spec: Spec, directory: Path) -> dict:
@@ -106,7 +187,9 @@ def generate(spec: Spec, directory: Path) -> dict:
     """
     directory = Path(directory).expanduser()
     controller_dir = None
+    original = None
     if directory.exists():
+        original = safe_path(directory.parent, directory.name).lstat()
         # The controller may already own <workspace>/.mod-orchestra (run logs from an interpreter pass made before
         # generation). That is not user content: keep it and treat the directory as empty otherwise.
         entries = [e for e in directory.iterdir()] if not directory.is_symlink() else [None]
@@ -117,28 +200,75 @@ def generate(spec: Spec, directory: Path) -> dict:
     sweep_orphan_stagings(directory.parent)
     staging = staging_dir_for(spec, directory)
     staging.parent.mkdir(parents=True, exist_ok=True)
+    safe_path(directory.parent, staging.relative_to(directory.parent))
+    staging.mkdir()  # An existing directory, even if empty, is not this attempt's to clean.
+    owned = staging.lstat()
+    moved = []
+    cleared = False
+    written: dict[str, str] = {}
     try:
-        output = _generate_into(spec, staging)
+        output = _generate_into(spec, staging, written=written)
         checked = validate_generated(staging)
         if checked["status"] != "PASS":
             raise StateError("Staged source failed integrity validation before install: " + str(checked["problems"][:5]))
+        marker = _stage_receipt(staging, written[_MANIFEST])
+        with safe_path(staging, _STAGE_RECEIPT).open("xb") as record:
+            record.write(marker)
+        written[_STAGE_RECEIPT] = hashlib.sha256(marker).hexdigest()
+        if original is not None and not os.path.samestat(original, safe_path(directory.parent, directory.name).lstat()):
+            raise FileExistsError("The destination changed during generation.")
         if controller_dir is not None:
             # merge the controller's pre-generation files (runs/) into the staged .mod-orchestra, then clear the dir
+            safe_path(directory, ".mod-orchestra")
             for item in controller_dir.iterdir():
                 target = staging / ".mod-orchestra" / item.name
                 if target.exists():
-                    for sub in item.iterdir():
-                        shutil.move(str(sub), str(target / sub.name))
-                    shutil.rmtree(item, ignore_errors=True)
-                else:
-                    shutil.move(str(item), str(target))
-            shutil.rmtree(controller_dir)
-        if directory.exists():
+                    raise FileExistsError("A pre-generation file conflicts with the staging manifest.")
+                item.rename(target)
+                moved.append((target, item))
+            controller_dir.rmdir()
+        if original is not None:
             directory.rmdir()  # known empty now
-        os.replace(staging, directory)
+            cleared = True
+
+        def install(*, retry):
+            safe_path(directory.parent, staging.relative_to(directory.parent))
+            if (_stage_receipt(staging, written[_MANIFEST]) != marker
+                    or safe_path(staging, _STAGE_RECEIPT).read_bytes() != marker):
+                raise StateError("Staging ownership changed during generation.")
+            if retry and _stage_inventory(directory.parent, staging, written, moved=moved) is None:
+                raise StateError("Staged files changed during generation.")
+            if safe_path(directory.parent, directory.name).exists():
+                raise FileExistsError("The destination appeared during generation.")
+            os.replace(staging, directory)
+
+        _retry_windows_lock(install)
     except Exception:
-        shutil.rmtree(staging, ignore_errors=True)
+        try:
+            if os.path.samestat(owned, safe_path(directory.parent, staging.relative_to(directory.parent)).lstat()):
+                if moved:
+                    if cleared:
+                        directory.mkdir()  # Never merge into an unexpected new destination.
+                    elif not os.path.samestat(original, safe_path(directory.parent, directory.name).lstat()):
+                        raise FileExistsError("The destination changed during generation.")
+                    safe_path(directory, ".mod-orchestra").mkdir(exist_ok=True)
+                    for source, target in moved:
+                        if not safe_path(directory, target.relative_to(directory)).exists():
+                            safe_path(staging, source.relative_to(staging)).rename(target)
+                _remove_staging(directory.parent, staging, written)
+        except (OSError, UnsafePath):
+            pass
         raise
+
+    def remove_marker(*, retry):
+        installed_marker = safe_path(directory, _STAGE_RECEIPT)
+        if os.path.samestat(owned, directory.lstat()) and installed_marker.read_bytes() == marker:
+            installed_marker.unlink()
+
+    try:
+        _retry_windows_lock(remove_marker)
+    except (OSError, UnsafePath):
+        pass  # Installation has committed; do not turn an inaccessible marker into a failed generation.
     output["path"] = str(directory)
     output["manifest"] = str(directory / ".mod-orchestra" / "generation-manifest.json")
     output["staged_as"] = staging.name
@@ -146,7 +276,7 @@ def generate(spec: Spec, directory: Path) -> dict:
     return output
 
 
-def _generate_into(spec: Spec, directory: Path) -> dict:
+def _generate_into(spec: Spec, directory: Path, *, written: dict[str, str] | None = None) -> dict:
     if spec.questions:
         raise InputError("Cannot generate until blocking questions are resolved: " + "; ".join(spec.questions))
     from .spec import has_content
@@ -157,7 +287,8 @@ def _generate_into(spec: Spec, directory: Path) -> dict:
     directory = Path(directory).expanduser()
     ensure_new_directory(directory)
     directory.mkdir(parents=True, exist_ok=True)
-    written: dict[str, str] = {}
+    if written is None:
+        written = {}
 
     def put(relative: str, content: str | bytes) -> None:
         target = safe_inside(directory, relative)

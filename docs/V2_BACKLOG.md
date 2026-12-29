@@ -2,6 +2,8 @@
 
 ## Beyond the first release
 
+- Offer a storage review for legacy imports, old launches and backups whose original project has been removed. Show the owner, size, and recovery impact before the creator chooses what to remove. Keep automatic cleanup limited to disposable files BlockMinion can identify.
+
 - Extend saved-world comparisons beyond verified recipe unlocks to other reviewed progression changes. Require separate reconnect and rollback evidence for multiplayer.
 
 - Extend shared-base verification to indirect registrations and multi-class factories when their relationship can be established reliably.

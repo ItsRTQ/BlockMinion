@@ -132,6 +132,14 @@ def _token(nbytes: int) -> str:
             return token
 
 
+class _Connection(sqlite3.Connection):
+    """Defer filesystem cleanup until the outer transaction has settled."""
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.after_commit = []
+        self.after_rollback = []
+
+
 class Store:
     def __init__(self, path: Path | None = None):
         if path is None:
@@ -143,7 +151,7 @@ class Store:
 
     @contextmanager
     def tx(self) -> Iterator[sqlite3.Connection]:
-        con = sqlite3.connect(self.path, timeout=15)
+        con = sqlite3.connect(self.path, timeout=15, factory=_Connection)
         con.row_factory = sqlite3.Row
         con.execute("PRAGMA foreign_keys=ON")
         con.execute("PRAGMA busy_timeout=15000")
@@ -151,9 +159,14 @@ class Store:
             con.execute("BEGIN IMMEDIATE")
             yield con
             con.commit()
-        except Exception:
+        except BaseException:
             con.rollback()
+            for clean in reversed(con.after_rollback):
+                clean()
             raise
+        else:
+            for clean in con.after_commit:
+                clean()
         finally:
             con.close()
 

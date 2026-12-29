@@ -78,9 +78,8 @@ def _skin_tool(store: Store, name: str, a: dict) -> object:
         raise InputError("only_bones is a non-empty list of bone names")
     png, report = skin.paint_skin(model, palette=a["palette"], zones=zones, face=a.get("face", {}), scale=int(a.get("scale", 2)), seed=str(a.get("seed") or mob)[:64], surface=a.get("surface"),
                                   only_bones=only, base_png=target.read_bytes() if only is not None and target.is_file() else None)
-    tmp = target.with_suffix(".png.tmp")
-    tmp.write_bytes(png)
-    tmp.replace(target)
+    from .model_storage import replace_bytes
+    replace_bytes(target, png)
     report["file"] = f"{MODEL_DIR}/{mob}.png"
     report["next"] = f"bbmodel_geckolib_set_texture {{file: \"{mob}.bbmodel\", png_file: \"{mob}.png\", expected_revision}} then bbmodel_render to look at it"
     return report

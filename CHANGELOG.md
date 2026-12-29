@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- **Project storage.** Model imports use temporary files, repeated previews share unchanged artwork, and closed edits release their working copies. New backups and update drafts leave out old import scratch files.
+- **Build and test cleanup.** BlockMinion protects the last verified release JAR during a rebuild and keeps the newest test log for each operation. Older temporary runs are eligible for cleanup only when their files are recognized and unchanged. A saved world protects the whole run.
+- **Windows project recovery.** Generation briefly retries temporary file locks after checking the staged files and destination again. When a discarded draft stays locked, the next app startup can remove its verified leftovers without touching a newer draft.
+
 - **Sample requests in chat.** Ask in English or Spanish to try part of a plan first. When that plan has a safe stopping point, the sample choice appears above the steps and the full launch stays separate.
 - **Test an update with the same player.** The isolated Minecraft client reuses the saved host identity. The world check reports newly unlocked recipes separately and still flags missing items, XP, player records and existing progress.
 
