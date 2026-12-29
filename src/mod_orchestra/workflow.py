@@ -166,6 +166,9 @@ def approve_spec(store: Store, pid: str, *, ui_revision: str | None = None) -> N
         raise StateError("Open questions remain; answer them with: craftctl answer " + pid + ' "<answer>" — ' + " | ".join(spec.questions))
     if project["spec_state"] != "DRAFT":
         raise StateError("Spec is already approved")
+    from .plan_brief import draft_conflict
+    if conflict := draft_conflict(store, pid, project["spec"]):
+        raise StateError(conflict)
     # Approval applies to this exact snapshot and the graph derived from it.
     _plan(store, pid, project, approve=True, require_original=require_original)
     store.refresh_ready(pid)

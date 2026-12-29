@@ -90,8 +90,44 @@ class DraftScope(Draft):
             ("Give my shield an energy barrier with no energy cost", "Do not spend energy on the barrier", None),
             ("Give my shield an energy barrier with a cooldown", "Add a cooldown to the barrier", None),
             ("Add a spell with a cooldown", "Each spell costs 8 durability", "wear"),
+            ("Recolor the barrier. Preserve all other abilities, effects and costs.",
+             "Keep existing abilities, cooldowns and recipes.", None),
+            ("Improve my existing ability.",
+             "Keep normal blocking with a 15s cooldown for the ability.", "limit"),
+            ("Improve my existing ability.",
+             "Keep all abilities and recipes unchanged and spend 15 energy per use.", "limit"),
+            ("Mejora la habilidad. Conserva su color y añade una recarga de 15 segundos.",
+             "Incluye una recarga para la habilidad.", None),
+            ("Improve my spell.",
+             "Keep the old animation and put the spell on a 15-second cooldown.", "limit"),
+            ("Mejora mi habilidad.",
+             "Mantén el color y pon la habilidad en recarga durante 15 segundos.", "limitar"),
+            ("Improve my spell.",
+             "Keep the color, impose a cooldown on the spell and leave damage unchanged.", "limit"),
+            ("Improve my spell.",
+             "Keep the spell's old animation, the spell now has a cooldown.", "limit"),
+            ("Improve my spell and put it on a 15-second cooldown.",
+             "Keep the original color and put the spell on a 15-second cooldown.", None),
+            ("Improve my spell.", "Keep the spell’s 15-second cooldown unchanged.", None),
+            ("Improve my spell.", "Keep the Alien Shield's cooldown unchanged.", None),
+            ("Improve my spell.", "Recolor the spell. Keep the Alien Shield's cooldown unchanged.", None),
+            ("Mejora mi habilidad.", "Mantén la recarga de 15 segundos sin cambios. Mejora la habilidad.", None),
+            ("Improve my spell.",
+             "Keep the spell's color and increase the Alien Shield's cooldown.", "limit"),
+            ("Mejora la durabilidad del escudo. Conserva todas las habilidades.",
+             "Mantén las habilidades, la recarga y las recetas sin cambios.", None),
+            ("Add a new spell. Keep the shield's cooldown and damage unchanged.",
+             "Keep the shield's cooldown unchanged, but add a cooldown for the new spell.", "limit"),
+            ("Preserve existing abilities, cooldowns and recipes. Add an energy barrier.",
+             "Create the energy barrier.", "limit"),
+            ("Improve my shield, preserve existing abilities.",
+             "Keep existing abilities, add a 15s cooldown and leave recipes unchanged.", "limit"),
+            ("Mejora mi habilidad y mantén la recarga actual sin cambios.",
+             "Conserva la recarga original y añade un coste de energía a la habilidad.", "limitar"),
+            ("Add a spell and keep the shield unchanged.",
+             "Keep the old ability, cooldown and recipe unchanged. Each spell spends 10 energy.", "limit"),
         ]:
-            with self.subTest(request=request):
+            with self.subTest(request=request, proposed=proposed):
                 pid = workflow.start_from_idea(self.store, request)["id"]
                 choice = creative.clarify(self.store, pid, {}, proposal={"assumptions": [proposed]})
                 if kind:
@@ -160,6 +196,29 @@ class DraftScope(Draft):
 
 
 class ProjectScope(Generated):
+    def test_gear_comparison_does_not_ask_how_to_limit_an_unchanged_ability(self):
+        pid = "s_mod"
+        prompt = ("Plan two independent changes for Ovis Moon. Raise the Ovis Sword’s normal attack damage "
+                  "by 2, and increase the durability of both the Alien Shield and Moon Sentinel Shield by 20%. "
+                  "Give each change its own outcome and separate step. Preserve all other items, costs, recipes "
+                  "and abilities. No extra features.")
+        plan = {"steps": [
+            {"action": "feature", "title": "Sword", "text": "Increase sword damage by 2."},
+            {"action": "feature", "title": "Shields", "text": "Increase shield durability by 20%. "
+             "Keep existing abilities, cooldowns and recipes unchanged."}]}
+        for level in creative.RULES:
+            with self.subTest(level=level):
+                set_scope(self.store, pid, level)
+                task = chat.send(self.store, pid, prompt)["task"]
+                worker = provider(task, status="DONE", plan=plan)
+                dispatch(self.store, pid, task_id=task, provider=worker)
+                view = chat.view(self.store, pid)
+                self.assertNotIn("choice", view["messages"][-1]["meta"])
+                self.assertEqual(len(view["plan"]["steps"]), 2)
+                self.assertIsNone(view["plan"]["launched"])
+                self.assertEqual(len(worker.envelopes), 1)
+                chat.discard(self.store, pid)
+
     def test_explanatory_question_preserves_choice_even_if_worker_plans(self):
         pid = "s_mod"
         proposal = {"steps": [{"action": "feature", "title": "Energy barrier",

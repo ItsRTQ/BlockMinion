@@ -2,6 +2,13 @@
 
 ## Conversational start follow-ups
 
+- Expand preservation checks to more ways of describing unchanged mechanics as new creator examples surface. Keep real changes to costs and cooldowns visible during review.
+
+- Extend local gear comparisons to more registration patterns and stats after verifying how each contributes to the actual gameplay value. Arbitrary handwritten item logic and modded equipment modifiers need separate support.
+- Investigate stronger comparison of paraphrased or split outcomes during plan review. The current review catches direct carryovers and leaves interpretation of broader changes to the creator.
+
+- Consider deeper economy analysis for chains of recipes, mixed inputs, fuel, tags and interactions with other installed mods. Keep the scope of the current planning checks clear.
+
 - Test older worlds separately from custom mob registration. Cross-version data conversion and support for handwritten registration patterns remain deferred.
 
 - Evaluate a dedicated development client path that can compile changed inputs under explicit approval. Today Test uses the reviewed build and a separate client decision. Keep live animation playback and management of archived mob previews for later.
@@ -30,7 +37,7 @@
 - Advanced options displays the active Minecraft and loader versions. Selecting a different profile remains deferred.
 
 - Retest the shared chat view on existing projects. Version history with independently editable copies remains future work. Package downloads the current JAR. Installation guides, dependency bundles and a clean installation rehearsal remain open.
-- Continue the [role review](CONVERSATION_ROLES.md) with scope choices, editable summaries and sample checkpoints. Keep each [execution approval](EXECUTION_APPROVALS.md) separate from the agent budget. Gemini and Antigravity support restricted planning and manual controller-mediated 3D design. Antigravity also supports reviewed coding steps in feature and change plans. Retest the nine-step Ovis-Moon plan with a real account. Mixed coding and design runs, coupled player animation and direct file attachments remain deferred for these adapters.
+- Continue the [role review](CONVERSATION_ROLES.md) with playable sample checkpoints after plan approval. Keep each [execution approval](EXECUTION_APPROVALS.md) separate from the agent budget. Gemini and Antigravity support restricted planning and manual controller-mediated 3D design. Antigravity also supports reviewed coding steps in feature and change plans. Retest the nine-step Ovis-Moon plan with a real account. Mixed coding and design runs, coupled player animation and direct file attachments remain deferred for these adapters.
 - Exercise the [update contract](UPDATE_COMPATIBILITY.md) with real isolated saves and multiplayer rollback. The compatibility check now requires a trusted rehearsal for the selected pair. It cannot produce that evidence itself.
 
 ## Other deferred work

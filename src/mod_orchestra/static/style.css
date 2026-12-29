@@ -752,6 +752,16 @@ body:has(#view-project:not(.hidden) #tab-chat:not(.hidden) #chat-launch) #toast{
 #update-draft{min-height:34px;margin-top:4px;white-space:normal}
 
 /* Keep an open change plan beside its conversation. The floating chat uses the same composer. */
+.brief-editor{display:grid;gap:14px;min-width:0}
+.brief-editor fieldset{display:grid;gap:8px;min-width:0;margin:0;border:1px solid #66517e;border-radius:10px;padding:10px 14px}
+.brief-editor legend{padding:0 6px;color:#dfcaff;font-weight:600}
+.brief-editor fieldset label{display:flex;align-items:flex-start;gap:10px;line-height:1.45;cursor:pointer;overflow-wrap:anywhere}
+.brief-editor input[type=checkbox]{flex:none;width:18px;height:18px;margin:2px 0;accent-color:#cdabff}
+.brief-editor textarea{min-height:3.5rem;resize:vertical;line-height:1.45}
+.brief-editor .dlg-label{color:#ddbeff;letter-spacing:.02em;font-size:14px;text-transform:none}
+.creator-summary{display:grid;gap:2px;line-height:1.45;margin:10px 0 14px;overflow-wrap:anywhere}
+.creator-summary dt{color:var(--accent);font-weight:600;font-size:14px}
+.creator-summary dd{margin:0 0 6px;white-space:pre-wrap}
 #chat-panes{display:none}
 #tab-chat .chat-right{
   background:linear-gradient(154deg,#241e39ce,#171529b8 62%);border:1px solid #514268;
@@ -824,3 +834,16 @@ body:has(#view-project:not(.hidden) #tab-chat:not(.hidden) #chat-launch) #toast{
   #tab-chat #chat-panes:has(:last-child[aria-pressed=true])+.chat-left #chat-text{height:46px;min-height:46px}
   #chat-plan .plan-scroll{margin-block:0}
 }
+
+.gear-comparison { display:grid; gap:8px; }
+.gear-row { display:grid; align-items:center; grid-template-columns:auto 1fr auto; gap:12px;
+  padding:10px; border-radius:9px; background:#101f39; border:1px solid #304664; cursor:pointer }
+.gear-row:has(:checked) { background:#132b44; border-color:#327d9b }
+.gear-row:has(:disabled) { cursor:default }
+.gear-row:focus-within { outline:2px solid var(--accent); outline-offset:1px }
+.gear-row input { accent-color:var(--accent); width:18px; height:18px }
+.gear-row strong { font-variant-numeric:tabular-nums; color:var(--accent) }
+.gear-row span,.gear-comparison p { overflow-wrap:anywhere }
+.gear-row small,.gear-comparison p span { display:block; margin-top:4px }
+.gear-comparison p { margin:0; line-height:1.45 }
+.gear-count { color:var(--muted); font-size:13px }

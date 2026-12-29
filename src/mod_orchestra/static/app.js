@@ -386,6 +386,7 @@ qs("del-go").onclick = async () => {
     const gone = deleteTarget.id, wasOpen = gone === selected;
     const out = await api(`/api/project/${gone}/delete`, { confirm: gone, workspace: qs("del-workspace").checked });
     chatState.drafts.delete(gone);
+    gearDrafts.delete(gone);
     observationDrafts.delete(gone);
     workspaceKeys.delete(gone);
     uncertainTurns.delete(gone);
@@ -808,6 +809,7 @@ const sameWorkspace = p => workspaceKeys.get(p.id) === p.update?.key;
 function syncWorkspace(p) {
   if (sameWorkspace(p)) return;
   const id = p.id;
+  gearDrafts.delete(id);
   if (workspaceKeys.has(id)) {
     // Only text and task selections from the saved version may carry forward
     // when an update starts. Never carry them out of a discarded draft.
@@ -2276,6 +2278,151 @@ async function chatAttach(fileList) {
 // Before generation the conversation belongs to SPEC. Saving a message is local.
 // Starting the interpreter is a separate, explicit choice and never approves the result.
 const coordinatorPlaceholder = qs("chat-text").placeholder;
+const briefLabels = {
+  summary:["What to include", "Qué incluir"],
+  exclude:["What to leave out", "Qué dejar fuera"],
+  sample:["What to try first", "Qué probar primero"],
+  criteria:["How to tell it works", "Cómo saber si funciona"],
+  omitted:["For later", "Para después"]
+};
+
+function briefSummary(request) {
+  const list = el("dl", null, "creator-summary");
+  for (const [key, label] of Object.entries(briefLabels)) {
+    const value = key === "omitted" ? request.omitted?.join("\n") : request[key];
+    if (value) list.append(localText("dt", ...label), el("dd", value));
+  }
+  return list;
+}
+
+function editPlanButton(p, editor) {
+  const button = localButton("Edit plan", "Editar plan", async () => {
+    if (!onProject(p) || !sameWorkspace(p) || !button.isConnected || chatState.sending.has(p.id)) return;
+    const content = el("div", null, "brief-editor"), inputs = {};
+    const targets = editor.targets || [], choices = [];
+    if (targets.length) {
+      const group = el("fieldset");
+      group.append(localText("legend", "Keep in this version", "Incluir en esta versión"),
+        localText("span", "Uncheck a feature to leave it for later.", "Desmarca una función para dejarla para después.", "dlg-help"));
+      for (const text of targets) {
+        const label = el("label"), check = el("input");
+        check.type = "checkbox"; check.checked = true;
+        choices.push(check);
+        label.append(check, el("span", text));
+        group.append(label);
+      }
+      content.append(group);
+    }
+    for (const key of ["summary", "exclude", "sample", "criteria"]) {
+      const label = el("label", null, "dlg-field");
+      const input = inputs[key] = el("textarea");
+      input.name = key; input.maxLength = 1200; input.value = editor.fields[key] || "";
+      input.rows = key === "summary" ? 3 : 2;
+      input.required = key === "summary";
+      if (!input.required) localize(input, "Optional", "Opcional", "placeholder");
+      label.append(localText("span", ...briefLabels[key], "dlg-label"), input);
+      content.append(label);
+    }
+    let custom = false;
+    inputs.summary.oninput = () => { custom = true; };
+    for (const check of choices) check.onchange = () => {
+      if (!custom) inputs.summary.value = choices.every(c => c.checked) ? editor.fields.summary
+        : targets.filter((_, i) => choices[i].checked).join("\n");
+    };
+    const issue = el("span", null, "dlg-help");
+    issue.setAttribute("role", "status");
+    content.append(issue);
+    const omitted = () => choices.flatMap((c,i) => c.checked ? [] : [i]);
+    const fields = () => Object.fromEntries(Object.entries(inputs).map(([k, node]) => [k, node.value.trim()]));
+    const canSubmit = () => {
+      const values = fields(), omit = omitted();
+      const length = Object.values(values).join("").length + omit.reduce((n, i) => n + targets[i].length + 3, 0);
+      if (choices.length && omit.length === choices.length) localize(issue, "Keep at least one feature.", "Conserva al menos una función.");
+      else if (!values.summary) localize(issue, "Describe what to include.", "Describe qué incluir.");
+      else if (values.summary.length > 1200 || length > 3800) localize(issue, "Shorten the summary or notes to fit one message.", "Acorta el resumen o las notas para que quepan en un mensaje.");
+      else {
+        localize(issue, "", "");
+        return !!omit.length || Object.keys(values).some(key => values[key] !== editor.fields[key]);
+      }
+      return false;
+    };
+    const approved = isIdea(p) && p.spec_state === "APPROVED";
+    const notice = approved ? copy("Saving reopens this draft for approval.", "Guardar vuelve a abrir este borrador para su aprobación.")
+      : copy("You’ll review the revised plan before starting.", "Revisarás el plan actualizado antes de empezar.");
+    const message = copy("Save locally. Send later to request a revision. ", "Guarda en este equipo. Envía después para pedir una revisión. ") + notice;
+    let failure = "";
+    while (onProject(p)) {
+      // Reuse the original controls and revision on rejection. Never rebase unsaved fields onto a newer plan.
+      const stale = !sameWorkspace(p) || visibleChat?.v.editor?.revision !== editor.revision;
+      const wrapper = el("div");
+      if (failure) wrapper.append(el("p", failure, "dlg-error"));
+      wrapper.append(content);
+      if (stale) {
+        for (const input of Object.values(inputs)) input.readOnly = true;
+        for (const choice of choices) choice.disabled = true;
+        await formBox({title:copy("Your unsaved edits", "Tus cambios sin guardar"), content:wrapper, review:true,
+          message:copy("The plan changed. Copy any edits you want to keep before closing.",
+            "El plan cambió. Copia los cambios que quieras conservar antes de cerrar."),
+          ok:copy("Close", "Cerrar"), hideCancel:true});
+        return;
+      }
+      if (!await formBox({title:copy("Edit plan", "Editar plan"), content:wrapper, canSubmit, review:true, message,
+        ok:copy("Save edits", "Guardar cambios"), cancel:copy("Cancel","Cancelar")})) return;
+      if (!onProject(p)) return;
+      if (!sameWorkspace(p) || visibleChat?.v.editor?.revision !== editor.revision) continue;
+      if (chatState.sending.has(p.id)) {
+        failure = copy("Wait for the current message before saving.", "Espera a que termine el envío para guardar.");
+        continue;
+      }
+      try {
+        await api("/api/project/" + p.id + "/chat-brief", {revision:editor.revision, fields:fields(), omit:omitted(),
+          language:document.documentElement.lang});
+        if (onProject(p) && sameWorkspace(p)) toast(copy("Edits saved locally.", "Cambios guardados en este equipo."), "ok");
+        return;
+      } catch (error) {
+        failure = error.message;
+      } finally {
+        await chatRefresh(p.id);
+      }
+    }
+  }, "secondary");
+  button.id = "edit-plan";
+  button.disabled = !!p.dispatching;
+  return button;
+}
+
+function approveDraftButton(p, editor) {
+  const button = localButton("Approve plan", "Aprobar plan", async () => {
+    if (!onProject(p) || !sameWorkspace(p) || !button.isConnected || chatState.sending.has(p.id)) return;
+    try {
+      await api("/api/project/" + p.id + "/chat-approve-draft",
+        {revision:editor.revision, spec_revision:editor.spec_revision});
+    } finally {
+      await chatRefresh(p.id);
+    }
+  }, "primary");
+  button.id = "approve-draft";
+  return button;
+}
+
+function sendBriefButton(p, view) {
+  const button = localButton("Send edits", "Enviar cambios", async () => {
+    const input = qs("chat-text");
+    if (!onProject(p) || !sameWorkspace(p) || !button.isConnected || visibleChat?.v !== view ||
+        visibleChat.provider !== runtimeId || qs("chat-send").disabled) return;
+    if (input.value || chatState.tasks.length || chatState.busy || chatState.files.length || view.pending_attachments) {
+      selectChatPane("chat-messages");
+      toast(copy("Use Send in chat to include your message or files.", "Usa Enviar en el chat para incluir tu mensaje o tus archivos."));
+      input.focus(); return;
+    }
+    input.value = copy("Revise this plan using my saved edits.", "Revisa este plan con mis cambios guardados.");
+    await submitChat();
+  }, "primary");
+  button.id = "send-plan-edits";
+  button.setAttribute("aria-describedby", "brief-send-notice");
+  return button;
+}
+
 function showIdeaActions(p) {
   const box = qs("idea-next"), tid = p.id + ":SPEC";
   const state = p.tasks.find(t => t.id === tid)?.state;
@@ -2287,6 +2434,8 @@ function showIdeaActions(p) {
     localize(note, "Working on this project… Your messages are saved.", "Trabajando en este proyecto… Tus mensajes están guardados.");
     return;
   }
+  const editor = visibleChat?.pid === p.id && visibleChat.v.editor?.spec_revision === p.spec_revision
+    ? visibleChat.v.editor : null;
   if (p.spec_state === "APPROVED") {
     localize(note, "You approved this plan. You can generate the mod from Activity or revise your idea below.", "Plan aprobado. Puedes generar el mod desde Actividad o cambiar tu idea abajo.");
     box.append(localButton("Open Activity", "Abrir Actividad", () => goTo(p.id, {tab: "activity"}), "primary"));
@@ -2303,8 +2452,13 @@ function showIdeaActions(p) {
     localize(note, "Reply in the chat below.", "Responde en el chat de abajo.");
   } else {
     localize(note, "Check the details in Plan. Approve in Activity when ready.", "Revisa los detalles en Plan y apruébalo en Actividad cuando quieras.");
-    box.append(localButton("Review plan", "Revisar plan", () => goTo(p.id, {tab: "spec"}), "primary"));
+    if (editor) {
+      localize(note, "Review the proposal. Approval saves your choice without starting work.", "Revisa la propuesta. Aprobar guarda tu decisión sin iniciar el trabajo.");
+      box.append(approveDraftButton(p, editor));
+    }
+    box.append(localButton("Review plan", "Revisar plan", () => goTo(p.id, {tab: "spec"}), editor ? "secondary" : "primary"));
   }
+  if (editor) box.append(editPlanButton(p, editor));
 }
 
 // Provider and revision are captured when consent is shown, never inferred from
@@ -2344,8 +2498,13 @@ function chatConsent(p, v) {
     else if (!draft && (chatState.files.length || v.pending_attachments))
       note.append(localText("span", "Includes attached files.", "Incluye los archivos adjuntos."));
   }
+  if (v.review?.brief) note.append(localText("span", "Send includes your saved edits.", "Enviar incluye tus cambios guardados."));
   if (draft && p.spec_state === "APPROVED") note.append(localText("span", "Sending changes reopens this draft.",
     "Enviar cambios vuelve a abrir este borrador."));
+  const gearAction = qs("gear-edit");
+  gearAction.classList.toggle("hidden", draft || !p.update?.key && !p.update?.next_version);
+  gearAction.disabled = busy || !!(v.pending_turn || v.review || v.plan && v.plan.progress?.state !== "done");
+  gearAction.onclick = () => gearRequest(p).catch(err => toast(err.message, "bad"));
   const warning = qs("chat-warning");
   warning.replaceChildren();
   if (chatIssues.has(p.id)) warning.append(localText("span", ...chatIssues.get(p.id)));
@@ -2510,6 +2669,20 @@ function planSteps(p, plan, prog, fold) {
   return ol;
 }
 
+function gameplayChecks(container, checks, fold, key) {
+  if (!Array.isArray(checks)) return;
+  const list = el("ul");
+  const pair = v => Array.isArray(v) && v.length === 2 && v.every(s => typeof s === "string" && s.trim());
+  for (const entry of checks) {
+    if (!pair(entry?.why) || !pair(entry?.check)) continue;
+    const item = el("li");
+    item.append(localText("strong", ...entry.why), " ", localText("span", ...entry.check));
+    list.append(item);
+  }
+  if (list.childElementCount) container.append(fold(key + "/gameplay",
+    "What to check in game", "Qué probar en el juego", list, "plan-facts gameplay-checks"));
+}
+
 function planBrief(p, plan, fold, slot) {
   const box = el("div", null, "plan-brief");
   const key = slot + "/" + plan.turn;
@@ -2542,6 +2715,9 @@ function planBrief(p, plan, fold, slot) {
     });
   } else if (result) box.append(el("div", result, "plan-result"));
 
+  if (plan.creator_brief) box.append(fold(key + "/edits", "Your approved edits", "Tus cambios aprobados",
+    briefSummary(plan.creator_brief), "plan-facts"));
+  gameplayChecks(box, plan.game_design, fold, key);
   const count = plan.steps.length;
   const inProgress = prog && (prog.state !== "done" || prog.steps.some(s => s.status !== "done"));
   const steps = planSteps(p, plan, inProgress ? prog : null, fold);
@@ -2569,22 +2745,49 @@ function planBrief(p, plan, fold, slot) {
   return box;
 }
 
+function reviewBusy(p, view) {
+  return !view.review?.revision || !!(view.pending_turn || view.thinking || p.dispatching);
+}
+
 function planReview(p, view, fold) {
-  const {revision, candidate} = view.review;
+  const {revision, candidate, brief, conflict, unsent} = view.review;
   const box = el("div", null, "plan-review"), actions = el("div", null, "actions");
   const body = el("div", null, "plan-scroll");
-  const busy = !revision || view.pending_turn || view.thinking || p.dispatching || chatState.sending.has(p.id);
+  const busy = reviewBusy(p, view);
   const ready = Array.isArray(candidate?.steps) && candidate.steps.length > 0;
   body.append(localText("div",
     ready ? "Choose a plan to keep. Nothing launches yet." : "Your current plan is saved. Continue in chat or keep this plan.",
     ready ? "Elige el plan que quieres conservar. Aún no se ejecutará nada." : "Tu plan actual está guardado. Continúa en el chat o conserva este plan.", "review-note"));
+  if (brief) {
+    body.replaceChildren(localText("strong", "Your requested changes", "Cambios solicitados", "review-heading"), briefSummary(brief));
+    if (conflict === "workspace") body.append(localText("p",
+      "These edits belong to a previous workspace. Discard the edits to continue.",
+      "Estos cambios corresponden a otra versión del proyecto. Descártalos para continuar.", "plan-problems"));
+    else if (conflict === "excluded") body.append(localText("p",
+      "The proposal still includes a cost you excluded or leaves the work unchanged. Ask for a revision in chat.",
+      "La propuesta mantiene un coste que excluiste o deja el trabajo sin cambios. Pide una revisión en el chat.", "plan-problems"));
+    else if (conflict === "omitted") body.append(localText("p",
+      "The proposal still includes a feature you deferred. Ask for another revision in chat.",
+      "La propuesta aún incluye una función que dejaste para después. Pide otra revisión en el chat.", "plan-problems"));
+    else if (ready) body.append(localText("p",
+      "Compare the proposal below with your request. Approval saves this plan. Launch starts work separately.",
+      "Compara la propuesta con tu solicitud. Aprobar guarda el plan. Iniciar comienza el trabajo por separado.", "review-note"));
+    else if (unsent && !busy) {
+      const notice = localText("p",
+        "Saved locally. Send edits to " + runtimeName() + " to request a revision. This may use quota or incur charges.",
+        "Cambios guardados en este equipo. Envíalos a " + runtimeName() + " para pedir una revisión. Puede consumir cuota o tener coste.", "review-note");
+      notice.id = "brief-send-notice";
+      body.append(notice);
+    } else body.append(localText("p", "Continue in chat to finish the revision.", "Continúa en el chat para terminar la revisión.", "review-note"));
+  }
   const current = planBrief(p, view.plan, fold, "current");
   if (ready) {
     const proposed = planBrief(p, candidate, fold, "candidate/" + revision);
     // Keep comparison reachable even when the proposal is several screens long.
     const compare = fold("compare/" + revision, "Compare with current plan", "Comparar con el plan actual", current, "plan-compare");
     body.append(compare, localText("strong", "Revised plan", "Plan revisado", "review-heading"), proposed);
-  } else body.append(current);
+  } else if (brief) body.append(fold("original/" + revision, "Current plan", "Plan actual", current, "plan-compare"));
+  else body.append(current);
   box.append(body);
   const decide = async decision => {
     if (busy || !box.isConnected || !onProject(p) || !sameWorkspace(p) || chatState.sending.has(p.id)) return;
@@ -2598,9 +2801,15 @@ function planReview(p, view, fold) {
       await chatRefresh(p.id);
     }
   };
-  if (ready) actions.append(localButton("Use revised plan", "Usar plan revisado", () => decide("replace"), "primary"));
-  actions.append(localButton("Keep current plan", "Conservar plan actual", () => decide("keep"), "secondary"));
-  for (const button of actions.children) button.disabled = !!busy;
+  if (ready && !conflict) {
+    const replace = localButton(...(brief ? ["Approve revision", "Aprobar revisión"] : ["Use revised plan", "Usar plan revisado"]), () => decide("replace"), "primary");
+    replace.id = "approve-revision";
+    actions.append(replace);
+  } else if (brief && unsent && !busy && !conflict && !dispatchBlocked()) actions.append(sendBriefButton(p, view));
+  const keep = localButton(...(brief ? ["Discard edits", "Descartar cambios"] : ["Keep current plan", "Conservar plan actual"]), () => decide("keep"), "secondary");
+  keep.id = "keep-plan";
+  actions.append(keep);
+  for (const button of actions.children) button.disabled = busy || chatState.sending.has(p.id);
   box.append(actions);
   return box;
 }
@@ -2713,10 +2922,14 @@ async function renderChat(p) {
       if (model) lines.push("Revisa la vista previa del modelo en Más → Contenido → Mobs.");
       lines.push("Cuando la compilación esté al día, pulsa Probar. Nada se inicia automáticamente.");
       localize(text, m.text, lines.join("\n"));
+    } else if (m.role === "system" && m.meta?.brief_saved) {
+      localize(text, m.text, "Cambios guardados en este equipo. Envíalos para solicitar una revisión.");
     } else if (m.role === "system" && m.meta?.plan_decision === "keep") {
       localize(text, m.text, "Se conservó el plan actual.");
     } else if (m.role === "system" && m.meta?.plan_decision === "replace") {
       localize(text, m.text, "Se seleccionó el plan revisado. Todavía no ha comenzado la ejecución.");
+    } else if (m.role === "system" && m.meta?.gear_edit) {
+      localize(text, m.text, m.text.replace(/^Durability ·/, "Durabilidad ·").replace(/^Damage ·/, "Daño ·"));
     } else if (m.role === "system" && /^Draft ready for review\.(?=\s|$)/.test(m.text)) {
       localize(text, m.text, m.text.replace(/^Draft ready for review\./, "Borrador listo para revisar."));
     }
@@ -2730,6 +2943,11 @@ async function renderChat(p) {
           plan.result === m.text.trim() && !plan.problems?.length)) {
       d.append(fold("message/" + m.id, "Read full proposal", "Leer propuesta completa", text, "plan-message"));
     } else d.append(text);
+    if (draft && ["interpreter", "system"].includes(m.role)) {
+      if (m === last && v.editor?.saved) d.append(fold("edits/" + v.editor.revision, "Your requested changes",
+        "Cambios solicitados", briefSummary(v.editor.fields), "plan-facts"));
+      gameplayChecks(d, m.meta?.game_design, fold, "message/" + m.id);
+    }
     if (choice && ["interpreter", "coordinator"].includes(m.role)) {
       if (m === v.messages.at(-1) && !v.thinking) {
         text.id = "choice-question";
@@ -2855,7 +3073,9 @@ async function renderChat(p) {
         finally { await chatRefresh(p.id); }
       }, "secondary");
       discard.disabled = !plan.discard_revision || !!v.pending_turn || !!v.thinking || !!p.dispatching;
-      acts.append(launch, discard);
+      acts.append(launch);
+      if (v.editor?.revision && !v.pending_turn && !v.thinking) acts.append(editPlanButton(p, v.editor));
+      acts.append(discard);
     }
     planBox.append(acts);
   }
@@ -2884,6 +3104,123 @@ async function chatRefresh(id) {
     if (selected === id) toast(e.message, "bad");
   }
 }
+// Stable comparisons can start an isolated copy. Only a fresh comparison in
+// that copy can commit exact checked IDs. Other messages stay with the coordinator.
+function gearComparison(view) {
+  const table = el("div", null, "gear-comparison");
+  const count = el("span", null, "gear-count");
+  count.setAttribute("role", "status");
+  const inputs = [];
+  const impact = el("p", null, "muted");
+  const ids = () => inputs.filter(c => c.checked && !c.disabled).map(c => c.value);
+  table.append(count);
+  for (const row of view.rows) {
+    const line = el("label", null, "gear-row");
+    const input = el("input");
+    input.type = "checkbox";
+    input.value = row.id;
+    input.disabled = row.after == null;
+    input.checked = !view.ambiguous && !input.disabled;
+    inputs.push(input);
+    const name = el("span", row.label);
+    name.append(el("small", "@" + row.id, "muted"));
+    line.append(input, name);
+    if (row.after != null) {
+      const values = el("strong", row.before + " → " + row.after);
+      if (row.rounded) values.append(localText("small", "Rounded", "Redondeado", "muted"));
+      line.append(values);
+    } else {
+      line.append(localText("span", row.before == null ? "Needs review" : row.before + " · No valid change",
+        row.before == null ? "Requiere revisión" : row.before + " · Sin cambio válido", "muted"));
+    }
+    table.append(line);
+  }
+  if (view.rows.some(r => r.after == null)) table.append(localText("p",
+    "Unavailable rows stay unchanged. Check your number or ask the Coordinator to review custom gear.",
+    "Las filas no disponibles no cambiarán. Revisa la cifra o pide al coordinador que revise el equipo personalizado.", "muted"));
+  table.append(impact);
+  function update() {
+    const selected = new Set(ids()), rows = view.rows.filter(r => selected.has(r.id));
+    const shared = new Set(rows.flatMap(r => r.shared || []).filter(id => !selected.has(id)));
+    count.textContent = copy(selected.size + " selected", selected.size + " seleccionados");
+    impact.textContent = shared.size ? copy("Same material, unchanged", "Mismo material, sin cambios") +
+      " · " + [...shared].map(id => "@" + id).join(", ") : "";
+    if (rows.some(r => r.custom)) impact.append(localText("span",
+      "Powers that use durability as energy may last longer or run out sooner. Their rules stay the same.",
+      "Los poderes que consumen durabilidad pueden durar más o agotarse antes. Sus reglas no cambian."));
+  }
+  update();
+  table.addEventListener("change", update);
+  return {table, ids};
+}
+
+async function compareGear(p, text, direct = false) {
+  const current = () => onProject(p) && sameWorkspace(p);
+  const ta = qs("chat-text");
+  const original = ta.value;
+  const view = await api(`/api/project/${p.id}/gear-preview`, {text});
+  if (!current() || ta.value !== original) return true;
+  if (!view.matched) {
+    if (direct) toast(copy("Try an item name and one number, or ask the Coordinator.",
+      "Usa el nombre de un objeto y una cifra o pide ayuda al coordinador."));
+    return direct;
+  }
+  const title = view.stat === "damage" ? copy("Attack damage", "Daño de ataque") : copy("Durability", "Durabilidad");
+  if (view.rows.every(row => row.after == null)) {
+    await Dlg.show({title, content:gearComparison(view).table, hideCancel:true, ok:copy("Close", "Cerrar")});
+    return true;
+  }
+  if (view.pending || !view.draft && !p.update?.next_version) {
+    await noticeBox(view.pending ? copy("Finish pending tasks before editing gear.",
+      "Completa las tareas pendientes antes de editar el equipo.") : copy(
+      "Build this version first so you can edit a copy without changing the original.",
+      "Compila esta versión para editar una copia sin cambiar el original."), {title:copy("Edit gear", "Editar equipo")});
+    return true;
+  }
+  if (!view.draft) {
+    if (lastProject?.update?.next_version !== p.update.next_version || qs("update-draft").disabled) return true;
+    await qs("update-draft").onclick();
+    if (!onProject(p) || !lastProject.update?.key || lastProject.update.base_revision !== p.release.revision) return true;
+    // Keep the typed request on cancel, even after entering the fresh draft.
+    if (!ta.value) ta.value = original;
+    if (direct) gearDrafts.set(p.id, text);
+    return compareGear(lastProject, text, true);
+  }
+  const {table, ids} = gearComparison(view);
+  const message = view.ambiguous ? copy("Which items did you mean? Choose the ones to change.",
+    "¿Qué objetos quieres cambiar? Selecciona los que correspondan.") : copy(
+    "Only checked items in your update draft will change.", "Solo cambiarán los objetos marcados en el borrador.");
+  const ok = await Dlg.show({title, message, review:true, content:table,
+    canSubmit:() => ids().length > 0, ok:copy("Apply to draft", "Aplicar al borrador"), cancel:copy("Cancel", "Cancelar")});
+  if (!ok || !current()) return true;
+  await api(`/api/project/${p.id}/gear-apply`, {text, ids:ids(), revision:view.revision, confirmed:true});
+  if (current()) {
+    if (gearDrafts.get(p.id) === text) gearDrafts.delete(p.id);
+    if (ta.value === original && original.trim() === text) {
+      ta.value = "";
+      closeMention();
+      renderChatPoints();
+    }
+    toast(copy("Draft updated. Use Test to try it.", "Borrador actualizado. Usa Probar para comprobarlo."), "ok");
+    selectChatPane("chat-messages");
+    await refreshProject(p.id, true);
+  }
+  return true;
+}
+
+// Keep failed and cancelled comparisons separate from a creator's chat draft.
+// Cleared when the active workspace changes or the project is removed.
+const gearDrafts = new Map();
+async function gearRequest(p) {
+  const text = await promptBox(copy(
+    "Compare damage or durability locally, without using AI. Try “Increase the durability of all shields by 20%” or “Set ruby axe damage to 9”.",
+    "Compara daño o durabilidad localmente sin usar IA. Prueba «Aumenta la durabilidad de todos los escudos un 20%» o «Sube el daño de la espada en 2»."),
+    gearDrafts.get(p.id) ?? qs("chat-text").value, {title:copy("Edit gear", "Editar equipo"), ok:copy("Compare", "Comparar"), multiline:true});
+  if (!text?.trim() || !onProject(p) || !sameWorkspace(p)) return;
+  gearDrafts.set(p.id, text.trim());
+  await compareGear(p, text.trim(), true);
+}
+
 async function submitChat({task, retry, local = false} = {}) {
   const ta = qs("chat-text"), p = lastProject, original = ta.value, text = original.trim(), consent = visibleChat;
   if (!p || !onProject(p) || chatState.sending.has(p.id) || (local ? qs("chat-save") : qs("chat-send")).disabled) return;
@@ -2904,13 +3241,24 @@ async function submitChat({task, retry, local = false} = {}) {
   payload.request_id = prior?.key === key ? prior.id :
     Array.from(crypto.getRandomValues(new Uint8Array(16)), n => n.toString(16).padStart(2,"0")).join("");
   chatState.sending.add(p.id);
-  for (const button of document.querySelectorAll("#chat-send, #chat-save, #chat-scope, #idea-next button, #chat-launch, .plan-review button")) button.disabled = true;
+  for (const button of document.querySelectorAll("#chat-send, #chat-save, #gear-edit, #chat-scope, #idea-next button, #chat-launch, .plan-review button")) button.disabled = true;
   try {
     if (local && p.spec_state === "APPROVED" && !await confirmBox(copy(
       "Saving this change puts your approved plan back in draft. You’ll review it again before generation.",
       "Guardar el cambio devuelve el plan aprobado a borrador. Tendrás que revisarlo antes de generar el mod."
     ), { title: copy("Edit the approved plan?", "¿Editar el plan aprobado?"), ok: copy("Save change", "Guardar cambio"), cancel: copy("Cancel", "Cancelar") })) return;
     if (!sameWorkspace(p)) return;
+    if (!task && !local && !isIdea(p) && !prior && !chatState.files.length && !tasks.length && !consent.v.pending_attachments
+        && !consent.v.pending_turn && !consent.v.review && (!consent.v.plan || consent.v.plan.progress?.state === "done")
+        && /\b(durability|durabilidad|damage|daño|dano)\b/i.test(text) && /\d/.test(text)) {
+      try {
+        if (await compareGear(p, text)) return;
+      } catch (e) {
+        if (onProject(p)) toast(e.message, "bad");
+        return;
+      }
+      if (!onProject(p) || !sameWorkspace(p) || consent.provider !== runtimeId || ta.value !== original) return;
+    }
     const out = local ? await api(`/api/project/${p.id}/answer`, {text}) :
       await api(`/api/project/${p.id}/chat-send`, payload);
     if (!sameWorkspace(p)) return;
@@ -2945,6 +3293,9 @@ async function submitChat({task, retry, local = false} = {}) {
         if (isIdea(lastProject)) showIdeaActions(lastProject);
         else showConversationActions(lastProject, v);
         chatConsent(lastProject, v);
+        // A reply or a rejected request may have rendered review actions while Send held its lock.
+        if (v.review) for (const button of document.querySelectorAll(".plan-review > .actions > button"))
+          button.disabled = reviewBusy(lastProject, v);
       }
     }
   }

@@ -53,6 +53,11 @@ the player-visible tradeoff, never about implementation details. A name like "en
 not imply an energy meter, extra durability loss or an activation cost. Never treat a proposed detail
 as an answer. Respect A, B, Both, rejections and free text even after a scope change.
 If the creator asks what an option means, explain it briefly without choosing for them or proposing work.
+Run Game Design Validation in every scope, even for a small change. Trace each new rule against the
+existing mod and vanilla mechanics. For each applicable risk, put one observable check into acceptance.
+Test a complete gain/spend/refund cycle on paper. Compare costs, duration and power when repeated.
+Explain material risks with a short gameplay example and ask before changing what the creator requested.
+If a choice is explicit, keep it. Do not claim these planning checks prove anything works in game.
 Use applicable vanilla notes. Check normal controls, conflicting cooldowns, what consumes or produces
 resources, stacking, duplication, swapping equipment, death and reconnects. Prefer compatible vanilla
 behavior, verify uncertain interactions against the target version and flag unverified claims.
@@ -97,29 +102,36 @@ class DecisionConflict(InputError):
 
 
 def _words(text):
-    return "".join(c for c in unicodedata.normalize("NFD", text.casefold())
+    return _plain(text.casefold())
+
+
+def _plain(text):
+    return "".join(c for c in unicodedata.normalize("NFD", text)
                    if not unicodedata.combining(c)).replace("_", " ")
 
 
-def _proposal_text(proposal):
+def _proposal_text(proposal, *, include_checks=False):
     # Only proposed gameplay, never IDs, model metadata, file contents or chat commentary.
     for key in ("result", "steps", "behaviors", "assumptions", "outcomes"):
         rows = proposal.get(key)
-        for row in rows if isinstance(rows, list) else [rows]:
+        for row in rows if isinstance(rows, (list, tuple)) else [rows]:
             if isinstance(row, str):
                 yield row
             elif isinstance(row, dict):
-                fields = ("summary", "details") if key == "outcomes" else ("title", "text", "description", "acceptance")
+                fields = ("summary", "details") if key == "outcomes" else ("title", "text", "description")
+                # A test of a possible outcome is not a proposal to make it happen.
+                if include_checks and key != "outcomes":
+                    fields += ("acceptance",)
                 for field in fields:
                     value = row.get(field)
-                    for item in value if isinstance(value, list) else [value]:
+                    for item in value if isinstance(value, (list, tuple)) else [value]:
                         if isinstance(item, str):
                             yield item
 
 
 def _asks_for_explanation(text):
     return bool(re.match(
-        r"^(?:what (?:does|do|is|are|would)|how (?:does|do|would)|(?:can|could) you (?:explain|clarify)|"
+        r"^(?:why|por que|what (?:does|do|is|are|would)|how (?:does|do|would)|(?:can|could) you (?:explain|clarify)|"
         r"explain|que (?:es|son|significa|quiere decir|hace)|como funciona|puedes explicar\w*|explicame)\b",
         _words(text).lstrip("¿ ")))
 
@@ -133,10 +145,23 @@ def _discussion(store, pid):
         if meta.get("plan") or meta.get("proposal") or meta.get("plan_decision"):
             start = i + 1
     requests, answers = [], []
+    # Old drafts kept the initial idea in the spec without an opening chat row.
+    # Recover that request for the first exchange only. Never manufacture chat history.
+    if not start and (not messages or messages[0]["role"] != "user"):
+        project = store.project(pid)
+        if project["status"] in ("IDEA", "PLAN_READY"):
+            idea = project["spec"]["idea"].split("\n\n[user answer]", 1)[0].strip()
+            if idea:
+                requests.append(idea)
     pending = None
     for msg in messages[start:]:
         if msg["role"] == "user":
-            text = msg["text"].strip()
+            # A deferred feature or acceptance check is not an opt-in to a gameplay cost.
+            text = msg["meta"].get("brief_summary", msg["text"]).strip()
+            if not text and "brief_summary" in msg["meta"]:
+                # An edit with an unchanged summary still needs proposal-side gameplay checks.
+                requests.append("")
+                continue
             if pending:
                 if _asks_for_explanation(text):
                     continue
@@ -218,9 +243,48 @@ _PRESERVED_COSTS = re.compile(
     r"(?=[,.;]|$| and )")
 
 
+# Only for the activation question. A cooldown in a preserved list is neither a
+# new rule nor permission for one. Match known properties, so a second action
+# after "and" or a comma stays visible even if its verb is unfamiliar.
+_PRESERVED_PROPERTY = (
+    r"(?:(?:all|other|the|its|old|spell|ability|shield|(?:energy )?barrier|existing|current|original|"
+    r"(?-i:(?:[A-Z][\w-]*\s+){0,3})[\w-]+['’]s|"
+    r"tod[oa]s?|otr[oa]s?|el|las?|los|sus?|actual(?:es)?|existentes?)\s+){0,5}"
+    r"(?:abilit(?:y|ies)|spells?|effects?|animations?|colou?rs?|recipes?|items?|costs?|damage|durability|"
+    r"(?:\d{1,5}[- ]?(?:seconds?|s|ticks?)\s+)?cooldowns?|recharge|energy (?:costs?|pool|meter)|mana|"
+    r"habilidad(?:es)?|hechizos?|efectos?|animacion(?:es)?|color(?:es)?|recetas?|objetos?|cost[eo]s?(?: de energia)?|"
+    r"dano|durabilidad|(?:tiempos? de )?(?:recargas?|enfriamientos?)"
+    r"(?: de \d{1,5} (?:segundos?|ticks?))?)\b"
+    r"(?:\s+(?:actual(?:es)?|original(?:es)?|existentes?))?"
+    r"(?=\s*(?:$|[,.;!?]|\b(?:and|y|but|pero|unchanged|as is|intact[oa]?s?|sin cambios)\b))")
+_PRESERVED_LIMITS = re.compile(
+    r"\b(?:keep(?:ing)?|preserv(?:e|ing|a|ar)|retain(?:ing)?|leav(?:e|ing)|"
+    r"manten(?:er|iendo)?|conserv(?:a|ar|ando)|deja(?:r)?|without changing|sin cambiar)\s+"
+    + _PRESERVED_PROPERTY + r"(?:(?:,\s*|,?\s+(?:and|y)\s+)" + _PRESERVED_PROPERTY + r")*", re.I)
+
+
+def _limit_changes(parts):
+    # Keep capitalization until we recognize multi-word owners like “Alien Shield's”.
+    return " ".join(_PRESERVED_LIMITS.sub(" ", _plain(part)) for part in parts).casefold()
+
+
 def _spending(text):
     text = _PRESERVED_COSTS.sub("", text)
     return re.sub(r"\b(?:" + _FREE + "|" + _NO_WEAR + r")\b", "", text)
+
+
+def excluded_cost(exclusion, proposal):
+    """Match an explicit fee in Leave out, excluding negative rules in the new proposal."""
+    excluded = _words(exclusion)
+    proposed = _spending(_words(" ".join(_proposal_text(proposal))))
+    for pattern in (_ENERGY, _EXTRA_WEAR, _RECURRING):
+        declined = re.findall(r"\b(?:" + pattern + r")\b", excluded)
+        offered = re.findall(r"\b(?:" + pattern + r")\b", proposed)
+        if declined and offered:
+            prices = {n for text in declined for n in re.findall(r"\d+", text)}
+            if not prices or any(prices.intersection(re.findall(r"\d+", text)) for text in offered):
+                return True
+    return False
 
 
 def _new_energy_charge(previous, proposed):
@@ -275,16 +339,16 @@ def clarify(store, pid, handoff, *, proposal):
     if not explicit and (not isinstance(proposal, dict) or not proposal or handoff.get("questions")):
         return None
     requested = _words(" ".join(requests))
-    spanish = _has(r"quiero|anade|agrega|crea|dame|ponle|dale|escudo|barrera|clases|niveles|habilidad|experiencia", requested)
+    spanish = _has(r"quiero|anade|agrega|crea|dame|ponle|dale|escudo|barrera|clases|niveles|habilidad|experiencia|reemplaza\w*|monedas?|yunque|recarga|morir", requested)
     if explicit:
         if any(all(_words(explicit[k]) == _words(prev[k]) for k in ("question", "a", "b")) for prev in answers):
             raise DecisionConflict("Ya respondiste. Pide una propuesta que respete tu respuesta." if spanish else
                                    "You already answered this. Ask for a proposal that follows your answer.")
         return explicit
-    if not requested:
+    if not requests:
         return None
     proposed = _words(" ".join(_proposal_text(proposal)))
-    if not proposed:
+    if not proposed and not proposal.get("recipes"):
         return None
     spending = _spending(proposed)
     _limit_conflict(requests, spending, spanish)
@@ -299,13 +363,10 @@ def clarify(store, pid, handoff, *, proposal):
 
     # Require paired evidence from the creator and the proposal. These checks
     # suggest choices, never default values or permission to change anything.
-    xp = r"xp|experience|experiencia"
-    if (_has(xp, requested) and _has(xp, proposed)
-            and _has(r"level(?:s|ing)?|niveles|progresion|progression|rpg", requested)
-            and _has(r"replace\w*|reemplaz\w*|separat\w*|aparte|parallel|paralel\w*|vanilla xp", proposed)
-            and not _has(r"replace\w*|reemplaz\w*|separat\w*|aparte|parallel|paralel\w*|keep vanilla xp", requested)
-            and unresolved(_XP)):
-        return ask(_XP, False)
+    from .game_design import decision
+    namespace = store.project(pid)["spec"]["mod_id"] if proposal.get("recipes") else ""
+    if labels := decision(proposal, requests, answers, spanish, mod_id=namespace):
+        return ask(labels, False)
     if (_has(r"class(?:es)?|clases?", requested)
             and _has(r"powers?|abilit(?:y|ies)|poderes|habilidades|rpg", requested)
             and _has(r"equipment|gear|armo[u]?r|equipo|armadura", proposed)
@@ -332,10 +393,9 @@ def clarify(store, pid, handoff, *, proposal):
     if _has(ability, requested) and _has(ability, proposed):
         new_barrier = _has(r"(?:give|add|create|grant|dale|agrega|anade|crea) "
                            r"(?:[\w'-]+ ){0,5}(?:an? energy barrier|una barrera de energia)", requested)
-        changed = re.sub(r"\b(?:keep|preserve|retain|mantener|conservar)\b[^.,;!?\n]{0,90}"
-                         r"\b(?:unchanged|as is|intact|sin cambios)\b", "", proposed)
+        changed = _limit_changes(_proposal_text(proposal))
         if (_has(limits, changed) or new_barrier) and (
-                not _has(limits, requested) and unresolved(_LIMIT)):
+                not _has(limits, _limit_changes(requests)) and unresolved(_LIMIT)):
             return ask(_LIMIT, True)
         if (_has(_EXTRA_WEAR, spending)
                 and not _has(r"durability|durabilidad|wear|desgaste", requested) and unresolved(_WEAR)):

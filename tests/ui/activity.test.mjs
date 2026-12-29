@@ -16,6 +16,20 @@ test.before(async () => { server = await startServer(); page = await loadPage(se
 test.after(async () => { if (page) await page.close(); if (server) server.stop(); });
 test.beforeEach(async () => { page.overrides['/api/activity'] = idleFeed(); await page.eval('openProject("infect")'); await poll(); });
 
+test('a closed window ignores pending activity responses and request failures', async () => {
+  const closing = await loadPage(server);
+  await closing.idle();
+  let resolveFeed, rejectFeed;
+  closing.overrides['/api/activity'] = () => new Promise(resolve => { resolveFeed = resolve; });
+  const success = closing.eval('Activity.poll()');
+  closing.overrides['/api/activity'] = () => new Promise((_, reject) => { rejectFeed = reject; });
+  const failure = closing.eval('Activity.poll()');
+  closing.w.close();
+  resolveFeed(runningFeed());
+  rejectFeed(new Error('closed'));
+  await Promise.all([success, failure]);
+});
+
 test('with nothing going on the banner is hidden and no project is marked', () => {
   assert.ok(bar().classList.contains('hidden')); assert.ok(page.$$('#project-list .pwork').every((n) => n.hidden)); assert.ok(!page.doc.title.startsWith('●'));
 });

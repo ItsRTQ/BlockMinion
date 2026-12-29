@@ -1,5 +1,29 @@
 # Architecture: implemented foundation versus target
 
+## Reviewing edits before launch
+
+[Plan edits](../src/mod_orchestra/plan_brief.py) belong to the creator. A saved request records what to include, what to leave out, the scope of the first playable sample and how to check the result. A structured plan also allows the creator to defer individual outcomes. The controller preserves the complete original proposal while the Coordinator revises dependencies. A deferred outcome or an unchanged assignment unique to it cannot simply be carried over. The creator still reviews the wording and the full revised proposal, since different wording can express the same behavior.
+
+For an idea, editing reopens its specification and clears the previous approval. For an existing project the pending review blocks Launch until the creator chooses between the current and revised plans. Saving alone starts no worker. A separate request sends the changes for planning. The interpreter and Coordinator apply gameplay validation again. Approval checks the reviewed version against the active workspace and conversation. Selecting a proposal does not grant permission to launch, build or run the game.
+
+## Comparing and editing gear
+
+[Gear edits](../src/mod_orchestra/gear_edits.py) use the mod map for identity and read the corresponding Java registrations from the current managed source for values. A request such as “Increase the durability of all shields by 20%” produces a comparison. A selection contains concrete IDs. New members of the category do not inherit the edit. A preview can be discarded without writing source. Ambiguous names require a selection.
+
+The local editor supports damage and durability for recognized generated tools and durability for recognized shields. Damage describes ordinary unenchanted attacks. The preview accounts for the tier bonus and the player's base attack, including any rounding required for the item. A selected tool can have its own durability while the original tier remains the default for all siblings. Changes to maximum durability can also affect abilities powered by durability.
+
+Only a confirmed selection in an isolated update draft can be applied. The controller recomputes the comparison, checks source and conversation revisions, and rereads the resulting stats for selected and unselected pieces. It records the edited files in the generation manifest, reopens the build checks and records the comparison in chat. A failed verification rolls back this edit. The saved version stays separate. See [plan tests](../tests/test_plan_brief.py) and [gear tests](../tests/test_gear_edits.py).
+
+## Game Design Validation
+
+The Interpreter and Coordinator consider repeated use, normal controls, balance and existing mechanics in every scope. The controller also [reviews the proposal locally](../src/mod_orchestra/game_design.py). It derives reasons and suggested playtests from the proposed behavior and selected recipe data. A provider cannot supply its own approval or mark the checks passed. Draft checks travel with the proposal message and the `SPEC_PROPOSED` event. A change plan carries its own checks, including when it is compared with the original.
+
+A consequential unresolved choice uses the existing conversation flow. For example, when a shield power would disable blocking, the creator can choose a separate recharge or intentionally disable the whole shield. A pending question keeps the unselected revision out of execution. A routine reminder, such as trying both hands, stays in the review. Choosing a design never grants permission to run code.
+
+The local ability check distinguishes a list of properties to preserve from a proposed gameplay change. For example, increasing durability while keeping abilities, cooldowns and recipes unchanged requires no new limit decision. Adding a new shield power in the same request can still require one.
+
+These checks use English and Spanish cues. They can catch simple resource gains from reversing single-ingredient recipes, but cannot prove arbitrary Java code balanced. Existing builds, QA and playtests remain separate evidence. See [gameplay regressions](../tests/test_game_design.py).
+
 ## Conversational project start (UI-01)
 
 The landing page asks for the display name and the idea. The [workflow](../src/mod_orchestra/workflow.py) derives the Mod ID from the name. The chat starts with the original idea. The stored ID owns the conversation, project path and tasks. Reopening uses that ID even when display names match. Identity derivation runs only for new projects. Existing projects keep their IDs and paths.
@@ -124,6 +148,8 @@ Each client launch keeps a fresh working directory. Only supported settings from
 Custom mobs keep their namespaced registry IDs. Fabric’s object builder mixin accepts a null vanilla data fixer key, which skips the vanilla schema lookup for a mod-defined type and keeps entity saving enabled. This does not supply a data migration. A reviewed legacy edit must preserve all unrelated source and invalidate earlier build evidence.
 
 The [client recovery controller](../src/mod_orchestra/game_assets.py) matches the latest client attempt after the current build to the consumed launch approval, selected project, exact output digests, toolchain and isolated run directory. For previously unclassified failures it reads a bounded portion of that attempt's controller log. **Prepare game files** handles two failures before mod loading. Loom can fail at `:downloadAssets`, or `:runClient` can fail to resolve the approved Fabric launch libraries on the offline runtime classpath. An unrelated crash or insufficient evidence leaves the ordinary Test retry available.
+
+On Windows, cache checks use extended paths for directory traversal, asset reads and runtime library validation. The project path used for build approvals and Gradle remains unchanged. Missing or corrupt files still require preparation. Unsafe links still block the check.
 
 Preparation has its own one-use online approval and project execution lock. The approval includes the fixed Gradle init script, so a previous asset-only grant cannot authorize library resolution. The script limits the task graph to Loom’s `:downloadAssets`, checks the version, resource base and destination, and selects two existing `runtimeClasspath` artifacts for Loom 1.18.4. They are `net.fabricmc:dev-launch-injector:0.2.1+build.8` and `net.fabricmc:fabric-log4j-util:1.0.2`. The log cannot supply dependencies. Revisit both coordinates when changing the version profile.
 

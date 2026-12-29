@@ -45,6 +45,58 @@ def fake_run(text, code=0, *, killed=False):
     return run
 
 
+class LongCachePaths(unittest.TestCase):
+    def test_cache_path_preserves_identity_and_handles_network_shares(self):
+        if os.name != "nt":
+            self.assertEqual(game_assets._cache_root(Path("/project")), Path("/project"))
+            return
+        for source, expected in [(r"C:\project", r"\\?\C:\project"),
+                                 (r"\\server\share\project", r"\\?\UNC\server\share\project")]:
+            path = game_assets._cache_root(Path(source))
+            self.assertEqual(path, Path(expected))
+            self.assertEqual(game_assets._cache_root(path), path)
+
+    def test_preflight_and_preparation_validate_deep_cache_entries(self):
+        # Exercise both a long JAR name and a tree with directories beyond MAX_PATH.
+        for length in (269, 390):
+            with self.subTest(length=length):
+                base = Path(self.enterContext(tempfile.TemporaryDirectory()))
+                name = "dev-launch-injector"
+                padding = length - len(str(library_path(base, name))) - 1
+                root = base / ("x" * max(1, padding))
+                self.assertGreaterEqual(len(str(library_path(root, name))), length)
+                # Seed independently of the code under test, even on Windows without long paths enabled.
+                storage = Path("\\\\?\\" + str(root)) if os.name == "nt" else root
+                storage.mkdir()
+                self.addCleanup(workflow.rmtree_long, root)
+                for script in ("gradle.properties", "settings.gradle", "build.gradle"):
+                    (storage / script).touch()
+                seed_game_files(storage)
+
+                def status(fresh):
+                    return game_assets._preflight(root, 1, "test", fresh=fresh)["phase"]
+
+                game_assets._check_cache(root)
+                self.assertTrue(game_assets._materialized(root))
+                self.assertTrue(game_assets._runtime_materialized(root, MARKERS))
+                self.assertEqual(status(False), "idle")
+                self.assertEqual(status(True), "idle")
+
+                jar = library_path(storage, name)
+                data = jar.read_bytes()
+                jar.write_bytes(data[:-1] + bytes([data[-1] ^ 1]))
+                self.assertEqual(status(False), "assets_required")
+                self.assertFalse(game_assets._runtime_materialized(root, MARKERS))
+                jar.unlink()
+                self.assertEqual(status(True), "assets_required")
+                other = storage / "other.jar"
+                other.write_bytes(data)
+                os.link(other, jar)
+                self.assertEqual(status(True), "blocked")
+                with self.assertRaises(StateError):
+                    game_assets._check_cache(root)
+
+
 class GameAssets(unittest.TestCase):
     pid = "pearl"
 

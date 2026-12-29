@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- **Windows game files.** Test now recognizes valid cached Minecraft assets and Fabric libraries in deeply nested update drafts.
+- **Fewer interruptions for stat changes.** Keeping existing abilities, cooldowns and recipes unchanged no longer prompts a choice about adding a new ability limit.
+
+- **Edit a plan before approving it.** Choose what to include or postpone, describe the first playable sample and add your own checks. Save locally, request a revision and compare it with the original before launching.
+- **Edit individual pieces or groups of gear.** Compare damage or durability, choose the exact pieces and apply the change in an update draft. The saved version remains available.
+
+- **Gameplay checks.** Across all scopes, BlockMinion can flag a tradeoff before a proposed change goes ahead. For example, a cooldown on a shield could also stop ordinary blocking. Review the relevant checks in English or Spanish.
+
 - **Prepare game files before testing.** BlockMinion checks the project cache before opening Minecraft. Downloads and client launches still have separate approvals.
 - **Remember accessibility setup.** After a successful test session, the next isolated client can reuse completed onboarding and supported accessibility settings from the same project.
 - **Custom mobs.** New Fabric mobs use Fabric’s custom entity registration path. Older generated registrations can be updated from Mobs while preserving registry IDs and saving behavior.

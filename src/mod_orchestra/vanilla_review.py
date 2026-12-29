@@ -12,7 +12,7 @@ _NOTES = (
      "separately on shields. Test swapping hands, duplicates, dropping, and reconnecting. "
      "For partial protection, distinguish blocking, armor and existing absorption. ALLOW_DAMAGE "
      "can cancel an entire hit and AFTER_DAMAGE observes nonfatal damage after the fact."),
-    (r"xp|exp|experience|experiencia|enchant(?:ing|ments?)?|encantamientos?|anvils?|yunques?|grindstones?|afiladoras?",
+    (r"xp|exp|experience(?! of\b)|experiencia(?! de (?:usar|jugar)\b)|enchant(?:ing|ments?)?|encantamientos?|anvils?|yunques?|grindstones?|afiladoras?",
      "Distinguish an independent progression track from changing vanilla XP. If replacing XP, account "
      "for levels spent at the anvil and enchanting table, XP returned by the grindstone, and death. "
      "Check for repeatable refund loops. Do not silently introduce a currency or remove a cost."),
@@ -20,6 +20,9 @@ _NOTES = (
      "UseItemCallback and UseBlockCallback run before spectator checks. Check which hand acts, "
      "sneaking and interaction with blocks. Preserve placement and ordinary use when an ability "
      "cannot activate. Avoid duplicate activations from both hands."),
+    (r"craft\w*|recipes?|refund\w*|rewards?|recetas?|fabricar|recompensas?|reembols\w*",
+     "Count inputs and outputs across crafting, recycling and rewards. Check whether repeating a cycle "
+     "duplicates items, XP or currency. Include any fuel or durability costs. Ask before changing a payout."),
     (r"abilities|ability|habilidad(?:es)?|cooldowns?|enfriamiento|multiplayer|multijugador|powers?|poder(?:es)?",
      "For shared gameplay, validate triggers and costs on the server. Keep client effects separate. "
      "Consider ServerTickEvents for timers. Decide what persists on death and reconnect only when relevant."),
@@ -44,7 +47,7 @@ def instructions(store, pid, *, draft):
         # Select references from the pending proposal without treating it as a user answer.
         pending = current_plan(store, pid)
         if pending and not pending.get("launched"):
-            parts.extend(_proposal_text(pending))
+            parts.extend(_proposal_text(pending, include_checks=True))
         request = " ".join(parts)
     # Match @alien_shield as two words, without copying any chat data into the notes.
     words = request.casefold().replace("_", " ")

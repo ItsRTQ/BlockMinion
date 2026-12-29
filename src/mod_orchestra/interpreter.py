@@ -274,6 +274,10 @@ def apply_interpretation(store: Store, pid: str, handoff: dict, run_id: str) -> 
     if not isinstance(reply, str):
         raise InputError("reply must be plain text")
     try:
+        from .plan_brief import draft_conflict
+        if isinstance(handoff.get("spec"), dict) and not questions:
+            if conflict := draft_conflict(store, pid, handoff["spec"]):
+                raise DecisionConflict(conflict)
         choice = clarify(store, pid, handoff, proposal=handoff.get("spec"))
     except DecisionConflict as conflict:
         # A design disagreement needs creator input, never a paid automatic retry.
@@ -309,17 +313,22 @@ def apply_interpretation(store: Store, pid: str, handoff: dict, run_id: str) -> 
                                            spec.structures, spec.biomes, spec.dimensions, spec.enchantments) for item in group]
         labels.extend(b.title for b in spec.behaviors)
         turn = ("system", "Draft ready for review." + (" " + ", ".join(labels) if labels else ""))
+    from .game_design import review
+    checks = review(stored) if proposal else []
+    meta = {"choice": choice} if choice else {"proposal": not questions}
+    if checks:
+        meta["game_design"] = checks
     store.replace_spec(pid, stored, actor=f"run:{run_id}", reason="interpreter proposal", turn=turn,
-                       expected_spec=current, turn_meta={"choice": choice} if choice else {"proposal": not questions})
+                       expected_spec=current, turn_meta=meta)
     summary = {"features": [f"{f.kind}:{f.identifier}" for f in spec.features], "recipes": [r.id for r in spec.recipes],
                "drops": [f"{d.block}->{d.item}" for d in spec.drops], "tab": spec.tab, "mobs": [f"{m.identifier} ({m.behavior})" for m in spec.mobs],
                "materials": [m.identifier for m in spec.materials], "foods": [f.identifier for f in spec.foods], "questions": questions,
                "assumptions": spec.assumptions}
-    store.add_event(pid, "controller", "SPEC_PROPOSED", {"run": run_id, **summary})
+    store.add_event(pid, "controller", "SPEC_PROPOSED", {"run": run_id, **summary, "game_design": checks})
     return summary | {"needs_user": list(questions)}   # the questions themselves; answering and approving are buttons in the tool
 
 
-def answer(store: Store, pid: str, text: str) -> dict:
+def answer(store: Store, pid: str, text: str, *, brief_summary: str | None = None) -> dict:
     """USER-ONLY: append an answer to the idea and reopen the SPEC task for another interpreter pass."""
     if not isinstance(text, str) or len(text.strip()) > MAX_TEXT:
         raise InputError(f"Keep your message under {MAX_TEXT} characters.")
@@ -335,6 +344,6 @@ def answer(store: Store, pid: str, text: str) -> dict:
         raise InputError(f"The idea and its clarifications can contain up to {MAX_IDEA} characters.")
     spec["questions"] = []
     store.replace_spec(pid, spec, actor="user", reason="answer", turn=("user", text),
-                       expected_spec=proj["spec"])
+                       expected_spec=proj["spec"], turn_meta={"brief_summary": brief_summary} if brief_summary is not None else None)
     task_id = f"{pid}:SPEC"
     return {"project": pid, "idea_appended": True, "spec_task": task_id, "next": f"craftctl dispatch {pid} --task {task_id}"}

@@ -168,6 +168,11 @@ def review_decision(store, pid, payload):
             checked = coerce_plan(local, pid, candidate)
             if not _complete_revision(checked):
                 raise StateError("Review the revised plan with the coordinator again.")
+            if request := review.get("brief"):
+                from .plan_brief import conflict
+                if conflict(local, pid, current, checked, review):
+                    raise StateError("The workspace changed or this proposal still includes a deferred change. Review it again.")
+                checked["creator_brief"] = request
             local.set_setting(pid, PLAN_KEY, checked | {"turn": candidate["turn"], "launched": None}, actor="user")
             message = "Selected the revised plan. Nothing has started."
         local.set_setting(pid, REVIEW_KEY, None, actor="user")
@@ -312,6 +317,11 @@ def send(store: Store, pid: str, text: str, attachment_ids: list[str] | None = N
     pending = _pending_turn(store, pid)
     if pending and pending["state"] in ACTIVE_TURN:
         raise StateError("Wait for the current reply before sending another message.")
+    review = store.get_setting(pid, REVIEW_KEY) or {}
+    if review.get("brief"):
+        from .plan_brief import conflict
+        if conflict(store, pid, None, None, review):
+            raise StateError("These edits belong to another workspace. Discard the edits and review this project again.")
     attachments.check(store, pid, ids)   # before anything is recorded: a bad file must not leave half a message
     about = pointed_tasks(store, pid, task_ids)
     from .modmap import mod_map
@@ -320,13 +330,21 @@ def send(store: Store, pid: str, text: str, attachment_ids: list[str] | None = N
     msg_id = store.chat_add(pid, "user", text)
     files = attachments.claim(store, pid, ids, msg_id)
     meta = ({"attachments": files} if files else {}) | ({"cards": pointed} if pointed else {}) | ({"tasks": about} if about else {})
+    if review.get("brief") and review.get("unsent"):
+        meta["brief_summary"] = review.get("inclusion", "") + "\n" + text
     if meta:
         with store.tx() as con:
             con.execute("UPDATE chat SET meta_json=? WHERE id=?", (json.dumps(meta), msg_id))
     plan = current_plan(store, pid)
     brief = [COORDINATOR_INSTRUCTIONS, _context(store, pid), "",
              "## The current plan (on the user's screen)", json.dumps(plan, indent=1) if plan else "(none yet)"]
-    candidate = (store.get_setting(pid, REVIEW_KEY) or {}).get("candidate")
+    if request := review.get("brief"):
+        brief.extend(["## Pending creator edits. Return a complete revised proposal for review.",
+                      "Remove deferred outcomes and adapt dependent steps. If a dependency prevents this, ask first.",
+                      "If a deferred outcome only uses shared steps, rewrite those steps to preserve only the kept work.",
+                      "Limit this proposal to the requested sample when specified. Include the requested checks.",
+                      json.dumps(request, ensure_ascii=False)])
+    candidate = review.get("candidate")
     if candidate:
         brief.extend(["## Proposed revision (not selected or approved). Refine this complete proposal unless directed otherwise.",
                       json.dumps(candidate, indent=1)])
@@ -454,6 +472,9 @@ def coerce_plan(store: Store, pid: str, raw) -> dict | None:
     plan = {"result": " ".join(str(raw.get("result", "")).split())[:600], "steps": steps, "problems": problems}
     if not problems and (outcomes := _outcomes(raw.get("outcomes"), steps)):
         plan["outcomes"] = outcomes
+    from .game_design import review
+    if checks := review(plan):
+        plan["game_design"] = checks
     return plan
 
 
@@ -503,11 +524,12 @@ def receive(store: Store, pid: str, task_id: str, handoff: dict) -> dict:
             if plan and not _complete_revision(plan):
                 reply += "\n\nThe revision is incomplete. Your current plan is safe."
                 plan, proposal, clarifying = None, None, True
-            if proposal or clarifying:
-                previous = local.get_setting(pid, REVIEW_KEY) or {}
+            previous = local.get_setting(pid, REVIEW_KEY) or {}
+            if proposal or clarifying or previous.get("brief"):
                 local.set_setting(pid, REVIEW_KEY, {"original": Store.digest("original", current),
-                                  "candidate": proposal or previous.get("candidate"),
-                                  "clarifying": clarifying, "turn": task_id}, actor="controller")
+                                  "candidate": proposal or (None if previous.get("brief") else previous.get("candidate")),
+                                  "clarifying": clarifying, "turn": task_id,
+                                  **{k: previous[k] for k in ("brief", "workspace") if k in previous}}, actor="controller")
         elif proposal:
             local.set_setting(pid, PLAN_KEY, proposal, actor="controller")
         meta = {"plan": bool(plan)}
@@ -853,11 +875,17 @@ def view(store: Store, pid: str) -> dict:
     plan = current_plan(store, pid)
     from .attachments import waiting, MAX_PER_MESSAGE, MAX_BINARY_BYTES, MAX_TEXT_BYTES
     from .conversation import coding_access, plan_access, turn_state
+    from . import plan_brief
+    editor = plan_brief.editable(store, pid, plan)
     decision = None
     staged = store.get_setting(pid, REVIEW_KEY)
     if plan and staged and not plan.get("launched"):
         decision = {"revision": _revision(store, pid, plan, staged),
                     "candidate": None if staged["clarifying"] else staged.get("candidate")}
+        if request := staged.get("brief"):
+            decision["brief"] = request
+            decision["unsent"] = staged.get("unsent", False)
+            decision["conflict"] = plan_brief.conflict(store, pid, plan, decision["candidate"], staged)
     elif plan:
         from .dispatch import provider_for
         from .plan_run import offer
@@ -888,6 +916,7 @@ def view(store: Store, pid: str) -> dict:
             # Legacy drafts store their opening message in the spec only. Reads must not modify them.
             messages = [{"id": None, "role": "user", "text": project["spec"]["idea"], "meta": {}, "task": None, "at": None}]
     return {**turn_state(store, pid), "messages": messages, "plan": plan, "review": decision,
+            "editor": editor,
             "thinking": bool(pending and pending["state"] in ACTIVE_TURN),
             "pending_turn": pending["id"] if pending else None, "pending_state": pending["state"] if pending else None,
             "designer_cost": designer_cost(store), "waiting_files": waiting(store, pid),

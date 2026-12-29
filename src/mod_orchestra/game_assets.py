@@ -209,7 +209,20 @@ gradle.taskGraph.whenReady { graph ->
 """.replace("@RUNTIME@", ", ".join(f"'{k}': '{v}'" for k, v in _RUNTIME.items())).replace("@MODULES@", _MODULES)
 
 
+def _cache_root(root: Path) -> Path:
+    """Use extended Windows paths for cache I/O only. Keep the reviewed Gradle paths unchanged."""
+    if os.name != "nt" or not root.is_absolute():
+        return root
+    path = str(root)
+    if path.startswith(("\\\\?\\", "\\\\.\\")):
+        return root
+    if path.startswith("\\\\"):
+        return Path("\\\\?\\UNC\\" + path[2:])
+    return Path("\\\\?\\" + path)
+
+
 def _check_cache(root: Path) -> None:
+    root = _cache_root(root)
     home = ".gradle/blockminion-home"
     for name in ("daemon", f"daemon/{build.PROFILE['gradle']}", "wrapper/dists"):
         directory = safe_path(root, f"{home}/{name}")
@@ -240,7 +253,7 @@ def _runtime_materialized(root: Path, text: str) -> bool:
 
 def _valid_runtime_jar(root: Path, name: str, version: str, key: str) -> bool:
     cache = f".gradle/blockminion-home/{_MODULES}/{name}/{version}/{key}"
-    jar = safe_path(root, f"{cache}/{name}-{version}.jar")
+    jar = safe_path(_cache_root(root), f"{cache}/{name}-{version}.jar")
     try:
         with jar.open("rb") as stream:
             # Gradle files-2.1 uses SHA-1 as a local cache key, sometimes
@@ -259,6 +272,7 @@ def _valid_runtime_jar(root: Path, name: str, version: str, key: str) -> bool:
 def _materialized(root: Path) -> bool:
     """Loom validates hashes. Also require the index and its referenced objects on disk."""
     # This profile uses Minecraft asset index 17 and Loom's <version>-<id> naming.
+    root = _cache_root(root)
     file = safe_path(root, _INDEX)
     if not file.is_file() or file.stat().st_size > 16 * 1024 * 1024:
         return False
@@ -290,6 +304,7 @@ def _asset_hint(root: Path, build_id: int, revision: str, signature: tuple) -> b
 
 def _preflight(root: Path, build_id: int, revision: str, *, fresh: bool) -> dict:
     """Use the build event as the review anchor before any launch has happened."""
+    root = _cache_root(root)
     missing = _state("assets_required", "GAME_FILES_MISSING", build_id)
     try:
         index = safe_path(root, _INDEX)

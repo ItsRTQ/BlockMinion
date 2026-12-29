@@ -76,6 +76,18 @@ If the header shows **Review changes**, open it to see what blocked the build. K
 
 Each Test uses a separate game directory. Finish Minecraft’s welcome screen and quit normally to carry the supported accessibility choices into the next test of that project. You can revisit them in Minecraft’s **Options → Accessibility Settings**. Normal Minecraft saves stay separate.
 
+### Change a plan before you start
+
+1. Choose **Edit plan**. Describe what to include, what to leave out, what you want to try first and how you’ll know it works. If the plan lists several outcomes, uncheck any you want to save for later.
+2. Choose **Save edits** to keep the changes locally. In an existing mod, **Send edits** asks the Coordinator for a revision. Sending a message in chat also includes your saved edits. To keep your original plan, choose **Discard edits** before sending. For a new mod, use **Plan my mod** to request a fresh proposal. Provider calls may use quota.
+3. Read the revised plan and check your exclusions. Choose **Approve revision** for an existing mod or **Approve plan** for a new one. You still decide when to launch or generate.
+
+### Change gear in an update draft
+
+With a current build and no pending plan, choose **Edit gear** in Chat. Try “Increase the durability of all shields by 20%” or “Increase the damage of the Ovis Sword by 2” using an item in your mod. **Compare** reads the current values locally. If needed, BlockMinion offers to create an update draft first.
+
+Check the before and after values, uncheck anything you want to leave alone, then choose **Apply to draft**. The change covers only those pieces. Choose **Test** to try the updated mod. For gear with custom behavior, check whether changing durability also affects an ability. This editor supports recognized tools and shields. You can discuss other changes with the Coordinator.
+
 ### Older generated mobs
 
 If a generated mob reports a missing data fixer at startup, open **More → Features → Mobs**. Use **Fix startup warning** when available, check the selected mob and confirm. Then choose **Test** to review the updated build. The repair keeps the mob’s ID. Custom registrations need individual review.

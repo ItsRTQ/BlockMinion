@@ -12,7 +12,7 @@ const Dlg = (() => {
   let chain = Promise.resolve();
   const FOCUSABLE = "button:not([disabled]), input:not([disabled]), textarea:not([disabled]), select:not([disabled]), [tabindex]:not([tabindex='-1'])";
 
-  function show({ title = "", message = "", fields = [], ok = "OK", cancel = "Cancel", danger = false, hideCancel = false, cancelValue = null, review = false, details }) {
+  function show({ title = "", message = "", fields = [], ok = "OK", cancel = "Cancel", danger = false, hideCancel = false, cancelValue = null, review = false, details, content, canSubmit }) {
     const job = chain.then(() => new Promise((resolve) => {
       const root = document.getElementById("dlg"), box = root.querySelector(".dlg-box");
       const body = root.querySelector("#dlg-body"), actions = root.querySelector("#dlg-actions"), heading = root.querySelector("#dlg-title");
@@ -26,6 +26,7 @@ const Dlg = (() => {
         section.append(kitEl("summary", details.title), kitEl("p", details.text));
         body.append(section);
       }
+      if (content) body.append(content);
       const inputs = {};
       fields.forEach((f, i) => {
         const wrap = kitEl("label", null, "dlg-field");
@@ -54,6 +55,7 @@ const Dlg = (() => {
         resolve(value);
       };
       const submit = () => {
+        if (canSubmit && !canSubmit()) return;
         const values = {};
         for (const f of fields) {
           const v = inputs[f.name].value;
@@ -64,6 +66,12 @@ const Dlg = (() => {
       };
       const okBtn = kitEl("button", ok, danger ? "danger" : "primary"); okBtn.type = "button"; okBtn.onclick = submit;
       if (!hideCancel) { const c = kitEl("button", cancel, "secondary"); c.type = "button"; c.onclick = () => finish(cancelValue); actions.append(c); }
+      if (content && canSubmit) {
+        const sync = () => { okBtn.disabled = !canSubmit(); };
+        content.addEventListener("change", sync);
+        content.addEventListener("input", sync);
+        sync();
+      }
       actions.append(okBtn);
       root.onkeydown = (e) => {
         if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); finish(hideCancel ? undefined : cancelValue); return; }
@@ -225,7 +233,9 @@ const Activity = (() => {
     clearTimeout(timer);
     try {
       const previous = data.projects;
-      data = await api("/api/activity"); receivedAt = performance.now();
+      const latest = await api("/api/activity");
+      if (!window.document) return;   // The page may have closed while the request was pending.
+      data = latest; receivedAt = performance.now();
       const now = new Set(Object.keys(data.projects));
       for (const pid of new Set([...running, ...requested.keys()])) {
         if (now.has(pid)) continue;
@@ -237,6 +247,7 @@ const Activity = (() => {
       running = now; render();
       if (cfg.onTick) cfg.onTick(now);
     } catch (e) { /* the banner is a convenience: a failed poll is retried */ }
+    if (!window.document) return;
     timer = setTimeout(poll, document.hidden ? 15000 : running.size ? 2000 : 6000);
   }
   function start(options) {

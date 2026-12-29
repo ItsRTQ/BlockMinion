@@ -395,6 +395,13 @@ def serve(store: Store, port: int = 8765) -> None:
                     if len(parts) != 4:
                         raise InputError("Invalid project command")
                     pid, op = parts[2], parts[3]
+                    if op in ("gear-preview", "gear-apply"):
+                        from . import gear_edits
+                        if op == "gear-preview" and set(payload) == {"text"}:
+                            return gear_edits.preview(store, pid, payload["text"])
+                        if op == "gear-apply" and set(payload) == {"text", "ids", "revision", "confirmed"}:
+                            return gear_edits.apply(store, pid, **payload)
+                        raise InputError("Review the current gear selection.")
                     if op in ("start-update", "discard-update"):
                         if op == "start-update":
                             result = update_drafts.start(store, pid, **selection(payload), confirmed=payload.get("confirmed"))
@@ -602,6 +609,12 @@ def serve(store: Store, port: int = 8765) -> None:
                         with store.tx() as connection:
                             return skip_step(ConversationTransaction(store, connection), pid,
                                              int(payload.get("step") or 0), revision=payload.get("skip_revision"))
+                    if op == "chat-brief":
+                        from .plan_brief import save
+                        return save(store, pid, payload)
+                    if op == "chat-approve-draft":
+                        from .plan_brief import approve_draft
+                        return approve_draft(store, pid, payload)
                     if op == "chat-review":
                         from .chat import review_decision
                         return review_decision(store, pid, payload)
