@@ -902,6 +902,8 @@ const buildKind = "execute_gradle_build";
 const assetsKind = "prepare_minecraft_assets";
 const prepareLabel = ["Prepare game files", "Preparar archivos del juego"];
 const clientHints = {
+  GAME_FILES_MISSING: ["Prepare Minecraft’s game files before testing this mod.",
+    "Prepara los archivos de Minecraft antes de probar este mod."],
   DOWNLOAD_ASSETS: ["Minecraft couldn’t get its game files. Prepare them once, then choose Test.",
     "Minecraft no pudo obtener los archivos del juego. Prepáralos una vez y luego elige Probar."],
   DOWNLOAD_RUNTIME: ["Fabric needs launch libraries. Choose Prepare game files, then Test.",
@@ -999,7 +1001,7 @@ function primaryAction(p) {
   if (test === "NONE") {
     if (client?.phase === "assets_required") {
       const approval = currentApproval(p, assetsKind);
-      return {action: "assets", label: prepareLabel, art: "repair", approval,
+      return {action: "assets", label: prepareLabel, art: client.reason === "GAME_FILES_MISSING" ? "planning" : "repair", approval,
         hint: approval?.state === "GRANTED" ?
           ["One online preparation approved. Choose Prepare game files to start it.",
            "Se aprobó una preparación en línea. Elige Preparar archivos del juego para iniciarla."] :
@@ -1382,12 +1384,14 @@ async function runPrimary(p, buildOnly = false) {
     }
   }
   // The build approval covers compilation alone. Match the new artifact and
-  // obtain separate consent for the freshly verified client revision.
+  // obtain separate consent for game files or the freshly verified client.
+  const next = completed && active() && primaryAction(lastProject);
   const ready = () => active() && lastProject.job?.job === "build" && lastProject.job.started_at === completed.started_at &&
     lastProject.job.running === false && !lastProject.job.error && lastProject.job.result?.status === "BUILD_PASS" &&
     lastProject.release.artifact_sha256 === completed.result.evidence.artifact_sha256 &&
-    releaseReason(lastProject, "package") === "NONE" && primaryAction(lastProject).action === "test";
-  if (completed && ready() && qs("dlg").classList.contains("hidden")) return runRelease(lastProject, "test", null, ready);
+    releaseReason(lastProject, "package") === "NONE" && primaryAction(lastProject).action === next.action;
+  if (next && ["test", "assets"].includes(next.action) && !next.approval && ready() && qs("dlg").classList.contains("hidden"))
+    return runRelease(lastProject, next.action, null, ready);
 }
 qs("test-mod").onclick = () => runPrimary(lastProject);
 qs("build-mod").onclick = () => runPrimary(lastProject, true);
@@ -1776,6 +1780,18 @@ function mobAppearance(pid, mob, card) {
   card.append(history);
 }
 
+async function repairMobRegistration(p, m) {
+  const message = copy(
+    `Update how Minecraft loads ${m.label} to remove an unnecessary warning at startup? The mob keeps its ID and your saved worlds stay untouched. Use Test to try the change.`,
+    `¿Actualizar cómo Minecraft carga a ${m.label} para quitar un aviso innecesario al iniciar? El mob conserva su ID y tus mundos guardados quedan intactos. Usa Probar para ver el cambio.`);
+  if (!await confirmBox(message, {title: m.label, ok: copy("Apply fix", "Aplicar corrección"), cancel: copy("Cancel", "Cancelar")})) return;
+  if (!onProject(p) || !sameWorkspace(p)) return;
+  await api(`/api/project/${p.id}/repair-mob-registration`, {mob: m.mob, revision: m.registration_revision, confirmed: true});
+  if (!onProject(p) || !sameWorkspace(p)) return;
+  toast(copy("Mob updated. Use Test to check startup.", "Mob actualizado. Usa Probar para comprobar el inicio."), "ok");
+  await refreshProject(p.id);
+}
+
 async function renderGallery(p) {
   const g = qs("gallery"); g.replaceChildren();
   if (!p.gallery.length) { g.append(el("p", "This mod has no mobs. Add one with craftctl add-mob before generating, or describe it in the idea.", "muted")); return; }
@@ -1789,6 +1805,8 @@ async function renderGallery(p) {
     if (m.task_state) meta.append(el("span", "MODEL task " + m.task_state, "pill " + (m.task_state === "DONE" ? "ok" : m.task_state === "FAILED" ? "bad" : "info")));
     if (m.bbmodel) meta.append(el("span", ".bbmodel ✓", "pill ok")); if (m.geo && m.animation) meta.append(el("span", "geo + animation ✓", "pill ok"));
     meta.append(btn("Art", () => editArt(p.id, "mob", m.identifier, () => openProject(p.id)), "mini secondary"));
+    if (m.registration_revision) meta.append(localButton("Fix startup warning", "Corregir aviso de inicio",
+      () => repairMobRegistration(p, m), "mini secondary"));
     head.append(meta); card.append(head); card.append(artLine(artMap[`mob:${m.identifier}`]));
     mobAppearance(p.id, m, card);
     const dl = el("div", null, "drops-inline"); dl.append(el("span", "Drops on death:", "muted"));

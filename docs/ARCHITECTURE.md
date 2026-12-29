@@ -117,6 +117,12 @@ A failed build opens a debugger task. A fresh build review can supersede an unto
 
 The header and Activity share the same approval and job endpoints. Only explicit actions can start work. Polling can display a pending review, a usable grant, a live operation or a failure after navigation. The local mascot is decorative. Text communicates state independently, with a still image during builds for reduced motion. Static assets ship in the existing `static/*` package and are served by exact name.
 
+The project checks for missing game assets and launch libraries locally before offline play. A missing cache can lead directly to the existing online preparation review. A status check never authorizes a download. Package still depends on the verified output, independently of game files.
+
+Each client launch keeps a fresh working directory. Only supported settings from a completed project-local client session can seed accessibility onboarding. The launcher never imports global game options or saves.
+
+Custom mobs keep their namespaced registry IDs. Fabric’s object builder mixin accepts a null vanilla data fixer key, which skips the vanilla schema lookup for a mod-defined type and keeps entity saving enabled. This does not supply a data migration. A reviewed legacy edit must preserve all unrelated source and invalidate earlier build evidence.
+
 The [client recovery controller](../src/mod_orchestra/game_assets.py) matches the latest client attempt after the current build to the consumed launch approval, selected project, exact output digests, toolchain and isolated run directory. For previously unclassified failures it reads a bounded portion of that attempt's controller log. **Prepare game files** handles two failures before mod loading. Loom can fail at `:downloadAssets`, or `:runClient` can fail to resolve the approved Fabric launch libraries on the offline runtime classpath. An unrelated crash or insufficient evidence leaves the ordinary Test retry available.
 
 Preparation has its own one-use online approval and project execution lock. The approval includes the fixed Gradle init script, so a previous asset-only grant cannot authorize library resolution. The script limits the task graph to Loom’s `:downloadAssets`, checks the version, resource base and destination, and selects two existing `runtimeClasspath` artifacts for Loom 1.18.4. They are `net.fabricmc:dev-launch-injector:0.2.1+build.8` and `net.fabricmc:fabric-log4j-util:1.0.2`. The log cannot supply dependencies. Revisit both coordinates when changing the version profile.

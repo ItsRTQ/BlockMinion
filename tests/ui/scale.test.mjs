@@ -49,3 +49,30 @@ test('a size outside the range is refused by the server and said', async () => {
   await page.waitFor(() => /0\.0625-16/.test(page.toasts()), 'the range error');
   await ready(); assert.match(size().textContent, /1\.5× the model/, 'the size did not change');
 });
+
+test('only the affected mob offers the optional startup fix and asks before sending its revision', async () => {
+  const route = '/api/project/infect/repair-mob-registration';
+  const action = () => btnOf(card(), 'Fix startup warning');
+  assert.equal(action(), undefined);
+  page.overrides[route] = {mob: 'runner', changed: ['ModMain.java']};
+  await page.eval('lastProject.gallery.find(m => m.mob === "runner").registration_revision = "old-version"; renderProject(lastProject)');
+  await ready();
+  assert.ok(action());
+  assert.equal(btnOf(page.$('[data-focus="mob:brute"]'), 'Fix startup warning'), undefined);
+  page.eval('setLanguage("es")');
+  page.click(btnOf(card(), 'Corregir aviso de inicio'));
+  await page.waitFor(dlgOpen);
+  assert.match(page.$('#dlg-body').textContent, /mundos guardados/);
+  press('Cancelar');
+  await page.idle();
+  assert.equal(posts(route).length, 0);
+  page.eval('setLanguage("en")');
+  page.click(action());
+  await page.waitFor(dlgOpen);
+  assert.match(page.$('#dlg-body').textContent, /saved worlds/);
+  press('Apply fix');
+  await page.waitFor(() => posts(route).length === 1);
+  assert.deepEqual({...posts(route)[0].body}, {mob: 'runner', revision: 'old-version', confirmed: true});
+  await ready();
+  assert.equal(action(), undefined);
+});

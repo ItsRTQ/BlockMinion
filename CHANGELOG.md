@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- **Prepare game files before testing.** BlockMinion checks the project cache before opening Minecraft. Downloads and client launches still have separate approvals.
+- **Remember accessibility setup.** After a successful test session, the next isolated client can reuse completed onboarding and supported accessibility settings from the same project.
+- **Custom mobs.** New Fabric mobs use Fabric’s custom entity registration path. Older generated registrations can be updated from Mobs while preserving registry IDs and saving behavior.
+
 - **Test from chat.** Choose Test after an edit to review the required build and then confirm opening the game. Build and Rebuild remain available separately.
 - **Features and Mobs.** Items includes tracked additions such as shields and blocks. Appearance shows the current mob, Animations lists installed clips, and Design history holds older previews. Softer chat and plan backgrounds reveal the constellation.
 - **Plan review.** Instructions to preserve an existing energy cost are less likely to trigger a warning about a new cost.

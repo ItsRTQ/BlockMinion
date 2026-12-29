@@ -134,7 +134,7 @@ class UiApi(unittest.TestCase):
         from test_game_assets import MISSING, PREPARED, fake_run
         pid = "asset_header"
         base = self.generated_release(pid)
-        synthetic_build(self.store, pid)
+        synthetic_build(self.store, pid, warm=True)
         other = "/api/project/u_mod"
         view = self.call(base)[1]["release"]
         selection = {key: view[key] for key in ("version", "revision")}
@@ -254,7 +254,7 @@ class UiApi(unittest.TestCase):
         self.assertEqual(self.call("/api/project/u_mod/decide", approval | {"grant": True})[0], 400)
         self.assertEqual(self.call(base + "/decide", approval | {"grant": False})[0], 200)
         self.assertEqual(self.call(base + "/build-bg", approval)[0], 400)
-        synthetic_build(self.store, pid)
+        synthetic_build(self.store, pid, warm=True)
         project = self.call(base)[1]
         self.assertFalse(project["compatibility"]["compatible"])
         release = project["release"]

@@ -727,6 +727,10 @@ def serve(store: Store, port: int = 8765) -> None:
                         except ValueError:
                             raise InputError("the files must be base64") from None
                         return modeledit.import_model(store, pid, mob, files)
+                    if op == "repair-mob-registration":
+                        from .mob_registration import repair
+                        return repair(store, pid, str(payload.get("mob", "")), revision=payload.get("revision"),
+                                      confirmed=payload.get("confirmed"))
                     if op == "mob-scale":
                         from .models import set_mob_scale
                         return set_mob_scale(store, pid, str(payload.get("mob", "")), payload.get("scale"))

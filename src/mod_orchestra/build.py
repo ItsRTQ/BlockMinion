@@ -404,6 +404,8 @@ def release_state(store: Store, pid: str) -> dict:
     recovery = needs_recovery(lock)
     client = (client_status(store, pid, source, outputs, args["toolchain"]) if test == "NONE"
               else live_status(Path(proj["root"]), pid, lock if not recovery else None))
+    if client["phase"] == "blocked":
+        test = "UNSAFE"
     return {"version": version, "revision": revision, "artifact_sha256": artifact, "recovery": recovery,
             "client": client,
             "operation": lock.get("operation") if lock and not recovery else None,
@@ -547,11 +549,19 @@ _SERVER_CONFIG = ("server-ip=127.0.0.1\nserver-port=0\nonline-mode=false\nmax-pl
                   "view-distance=2\nlevel-name=world\nenable-rcon=false\nenable-query=false\nsync-chunk-writes=false\n")
 
 
-def _launch_args(store: Store, pid: str, task: str, *, held=False) -> dict:
+def _launch_args(store: Store, pid: str, task: str, *, held=False, fresh=True) -> dict:
     source, outputs = _verified(store, pid, held=held)
     root = Path(source["root"])
     target = _target(root, task)
-    return _launch_payload(source, outputs, toolchain(root), target, task)
+    tools = toolchain(root)
+    if task == "runClient":
+        from .game_assets import client_status
+        status = client_status(store, pid, source, outputs, tools, fresh=fresh)
+        if status["phase"] == "blocked":
+            raise StateError("Review unsafe Minecraft game file paths before testing.")
+        if status["phase"] == "assets_required":
+            raise StateError("Prepare Minecraft game files before testing this version.")
+    return _launch_payload(source, outputs, tools, target, task)
 
 
 def _launch_payload(source: dict, outputs: dict, tools: dict, target: Path, task: str) -> dict:
@@ -578,7 +588,7 @@ def approval_current(store: Store, pid: str, approval: dict) -> bool:
     if not task:
         return False
     try:
-        args = _build_args(_source(store, pid)) if task == "build" else _launch_args(store, pid, task)
+        args = _build_args(_source(store, pid)) if task == "build" else _launch_args(store, pid, task, fresh=False)
         return Store.digest(approval["kind"], args) == approval["digest"]
     except (StateError, OSError, ValueError, KeyError, TypeError):
         return False
@@ -598,8 +608,57 @@ def request_launch(store: Store, pid: str, task: str, *, version=None, revision=
                    "https://aka.ms/MinecraftEULA. Loopback only (127.0.0.1), temporary world, "
                    "one player, stop after the check or timeout.")
     else:
-        detail += "Close the client to finish. You verify gameplay and appearance."
+        detail += ("Completed welcome and accessibility choices carry over from this project's last successful client. "
+                   "Close the client to finish. You verify gameplay and appearance.")
     return store.request_approval(pid, OPERATIONS[task], args, detail)
+
+
+_ACCESSIBILITY_OPTIONS = {
+    "narrator": r"[0-3]",
+    "lang": r"[a-z]{2,8}_[a-z0-9]{2,8}",
+    **dict.fromkeys(("narratorHotkey", "showSubtitles", "highContrast", "hideLightningFlashes",
+                     "toggleCrouch", "toggleSprint", "autoJump", "backgroundForChatOnly",
+                     "forceUnicodeFont", "directionalAudio", "bobView"), r"true|false"),
+    **dict.fromkeys(("fovEffectScale", "screenEffectScale", "damageTiltStrength", "darknessEffectScale",
+                     "glintSpeed", "glintStrength", "textBackgroundOpacity", "panoramaScrollSpeed"),
+                    r"0(?:\.\d{1,16})?|1(?:\.0+)?"),
+}
+
+
+def _client_welcome(store: Store, pid: str, root: Path) -> str:
+    """Read only completed 1.21.1 onboarding from a known, successfully closed local client."""
+    previous = next((e["payload"] for e in reversed(store.events_of(pid, "CLIENT_RUN"))
+                     if e["actor"] == "controller" and e["payload"].get("status") == "CLIENT_CLOSED"), None)
+    if not previous or previous.get("exit_code") != 0 or previous.get("mod_loaded") is not True:
+        return ""
+    # Event paths are redacted. Never use them as filesystem paths.
+    directory = Path(str(previous.get("target", ""))).name
+    if not re.fullmatch(r"blockminion-runClient-[1-9][0-9]{0,4}", directory):
+        return ""
+    if previous["target"] != redact(str(root / "run" / directory)):
+        return ""
+    try:
+        path = safe_path(root, Path("run") / directory / "options.txt")
+        with path.open("rb") as stream:
+            raw = stream.read(131073)
+        if len(raw) > 131072:
+            return ""
+        lines = raw.decode("utf8").splitlines()
+    except (OSError, UnsafePath, UnicodeError):
+        return ""
+    # Never copy the file wholesale. In particular, exclude resource packs, key bindings and server settings.
+    values = {}
+    for line in lines:
+        key, _, value = line.partition(":")
+        if key in _ACCESSIBILITY_OPTIONS or key in ("onboardAccessibility", "version"):
+            if key in values:
+                return ""
+            values[key] = value
+    if values.get("onboardAccessibility") != "false" or values.get("version") != "3955":
+        return ""
+    return "version:3955\nonboardAccessibility:false\n" + "".join(
+        f"{key}:{values[key]}\n" for key, pattern in _ACCESSIBILITY_OPTIONS.items()
+        if re.fullmatch(pattern, values.get(key, "")))
 
 
 @contextmanager
@@ -615,6 +674,9 @@ def launch(store: Store, pid: str, approval_id: str, task: str, runner, **option
         safe_path(root, target.relative_to(root))
         with (target / "launch.gradle").open("x", encoding="utf8") as script:
             script.write(_LAUNCH_GUARD)
+        if task == "runClient" and (welcome := _client_welcome(store, pid, root)):
+            with safe_path(root, target.relative_to(root) / "options.txt").open("x", encoding="utf8") as seed:
+                seed.write(welcome)
         if args["properties"]:
             with (target / "server.properties").open("x", encoding="utf8") as props:
                 props.write(args["properties"])

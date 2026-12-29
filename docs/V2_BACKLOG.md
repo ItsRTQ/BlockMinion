@@ -2,6 +2,8 @@
 
 ## Conversational start follow-ups
 
+- Test older worlds separately from custom mob registration. Cross-version data conversion and support for handwritten registration patterns remain deferred.
+
 - Evaluate a dedicated development client path that can compile changed inputs under explicit approval. Today Test uses the reviewed build and a separate client decision. Keep live animation playback and management of archived mob previews for later.
 
 - Consider adjustable chat and plan widths if desktop playtests show the default split needs more room for long proposals. User-defined pane layouts remain deferred.

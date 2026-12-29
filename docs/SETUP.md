@@ -74,9 +74,15 @@ It prints a `http://127.0.0.1:8765/#<token>` link; open it in your browser (the 
 
 If the header shows **Review changes**, open it to see what blocked the build. Keep a separate copy of your edits and compare unexpected changes with a trusted backup. Avoid following links or running unfamiliar scripts. **Check again** refreshes the checks after you resolve the issue. It does not approve files or start a build. A normal `.gradle` cache directory can stay in place.
 
+Each Test uses a separate game directory. Finish Minecraft’s welcome screen and quit normally to carry the supported accessibility choices into the next test of that project. You can revisit them in Minecraft’s **Options → Accessibility Settings**. Normal Minecraft saves stay separate.
+
+### Older generated mobs
+
+If a generated mob reports a missing data fixer at startup, open **More → Features → Mobs**. Use **Fix startup warning** when available, check the selected mob and confirm. Then choose **Test** to review the updated build. The repair keeps the mob’s ID. Custom registrations need individual review.
+
 ### If Minecraft needs game files
 
-1. If **Prepare game files** appears, the last attempt to start this build failed during Loom’s asset download. Open the review. Check the project, version, build and tools. Declining leaves the game closed.
+1. If **Prepare game files** appears, BlockMinion detected missing game files before launch or recognized an offline download failure. Open the review. Check the project, version, build and tools. Declining leaves the game closed.
 2. **Allow once and prepare** permits a single online Gradle operation. Project and plugin code run without a sandbox. Gradle may contact Minecraft services and dependency repositories, use bandwidth and write to the project's isolated cache. Only proceed if you trust the project and tools.
 3. Wait for **Preparing Minecraft…** to finish. After success, choose **Test** and review **Open the game** separately. Starting the client uses offline Gradle. Preparation does not launch Minecraft, regenerate your mod or request another design.
 4. **Starting Minecraft…** means startup is in progress. Check that a window opens and the expected content appears before recording your observation. If startup fails, review the project message and Activity. A different failure may need a different remedy. A failed attempt spends its permission.

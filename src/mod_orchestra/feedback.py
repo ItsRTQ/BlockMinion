@@ -35,7 +35,9 @@ def model_gallery(store: Store, pid: str) -> list[dict]:
     root = Path(proj["root"]); models = root / "models"; assets = root / "src/main/resources/assets" / pid
     from .art import effective_art
     from .spec import read_spec
+    from .mob_registration import revisions
     spec_obj = read_spec(proj["spec"])
+    registration_revisions = revisions(store, proj, spec_obj)
     out = []
     for m in proj["spec"].get("mobs", []):
         mid = m["identifier"]
@@ -57,6 +59,7 @@ def model_gallery(store: Store, pid: str) -> list[dict]:
                     "bbmodel": (models / f"{mid}.bbmodel").is_file(), "geo": (models / f"{mid}.geo.json").is_file(),
                     "animation": (models / f"{mid}.animation.json").is_file(),
                     "installed_clips": _installed_clips(root, pid, mid),
+                    "registration_revision": registration_revisions.get(mid),
                     "texture": f"models/{mid}.png" if (models / f"{mid}.png").is_file() else None,
                     "installed_texture": f"src/main/resources/assets/{pid}/textures/entity/{mid}.png" if (assets / "textures/entity" / f"{mid}.png").is_file() else None,
                     "previews": [f"models/{n}" for n in previews],

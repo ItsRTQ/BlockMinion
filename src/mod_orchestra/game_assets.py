@@ -1,11 +1,13 @@
-"""Recover a failed offline client without granting a build or a game launch."""
+"""Prepare a verified build for offline play without granting a build or a game launch."""
 from __future__ import annotations
 
 import hashlib
 import json
 import os
 import re
+import time
 import zipfile
+from functools import lru_cache
 from pathlib import Path
 
 from . import build
@@ -22,6 +24,8 @@ _ASSET_FAILURE = re.compile(r"^> Task :downloadAssets FAILED\s*$", re.M)
 # Loom 1.18.4's two additional launch libraries. Never build dependency requests from logs.
 _RUNTIME = {"dev-launch-injector": "0.2.1+build.8", "fabric-log4j-util": "1.0.2"}
 _MODULES = "caches/modules-2/files-2.1/net.fabricmc"
+_ASSETS = ".gradle/blockminion-home/caches/fabric-loom/assets"
+_INDEX = f"{_ASSETS}/indexes/1.21.1-17.json"
 _OFFLINE_MISS = re.compile(r"^[ \t]*> No cached version of (\S+) available for offline mode\.\s*$", re.M)
 _RENDER = re.compile(r"\[Render thread/INFO\][^\n]{0,100}(?:Sound engine started|Created: \d+x\d+.*-atlas)")
 
@@ -80,23 +84,37 @@ def live_status(root: Path, pid: str, lock: dict | None) -> dict:
     return _state()
 
 
-def client_status(store: Store, pid: str, source: dict, outputs: dict, tools: dict) -> dict:
-    """Only the latest actual launch since this verified build can suggest a download.
+def client_status(store: Store, pid: str, source: dict, outputs: dict, tools: dict, *, fresh=False) -> dict:
+    """Preflight a verified build. For launch failures require matching controller evidence.
 
     The old controller recorded redacted log paths but no revision on CLIENT_RUN.
     Reconstruct the consumed offline grant using the old directory, never the next one.
     """
     last_build = store.events_of(pid, "BUILD_RESULT")[-1]
+    root = Path(source["root"])
+
+    status = _preflight(root, last_build["id"], outputs["revision"], fresh=fresh)
+    if status["phase"] == "blocked":
+        return status
     attempt = next((e for e in reversed(store.events_of(pid, "LAUNCH_ATTEMPT"))
                     if e["actor"] == "controller" and e["payload"].get("task") == "runClient"), None)
-    if not attempt or attempt["id"] <= last_build["id"]:
-        return _state()
+    # A cold-cache preparation has a build anchor, even after an unrelated
+    # crash. A failed task can leave files on disk without proving readiness.
+    preparations = store.events_of(pid, "ASSET_RESULT")
+    anchor = max(last_build["id"], attempt["id"] if attempt else 0)
+    if preparations and preparations[-1]["id"] > anchor and preparations[-1]["actor"] == "controller":
+        prep = preparations[-1]["payload"]
+        if prep.get("revision") == outputs["revision"] and prep.get("attempt") == last_build["id"]:
+            if prep.get("status") == "ASSETS_READY":
+                return status
+            return _state("assets_required", prep.get("reason", "ASSETS_FAILED"), last_build["id"])
+    if status["phase"] != "idle" or not attempt or attempt["id"] <= last_build["id"]:
+        return status
     entry = attempt["payload"]
     failed = _state("failed", "CLIENT_FAILED", attempt["id"])
     directory = Path(str(entry.get("log", ""))).parent.name
     if not _CLIENT_DIRECTORY.fullmatch(directory):
         return failed
-    root = Path(source["root"])
     target = root / "run" / directory
     log = target / "controller.log"
     if entry.get("log") != redact(str(log)):
@@ -114,7 +132,7 @@ def client_status(store: Store, pid: str, source: dict, outputs: dict, tools: di
     if result.get("log") != entry["log"] or result.get("target") != redact(str(target)):
         return failed
     if result.get("status") == "CLIENT_CLOSED":
-        return _state()
+        return status
     if result.get("status") != "CLIENT_FAILED":
         return failed
     reason = result.get("reason")
@@ -128,12 +146,11 @@ def client_status(store: Store, pid: str, source: dict, outputs: dict, tools: di
         if reason in ("CLIENT_TIMEOUT", "CLIENT_EARLY_EXIT"):
             failed["reason"] = reason
         return failed
-    preparations = store.events_of(pid, "ASSET_RESULT")
     if preparations and preparations[-1]["id"] > runs[-1]["id"] and preparations[-1]["actor"] == "controller":
         prep = preparations[-1]["payload"]
         if prep.get("revision") == outputs["revision"] and prep.get("attempt") == attempt["id"]:
             if prep.get("status") == "ASSETS_READY":
-                return _state()
+                return status
             return _state("assets_required", prep.get("reason", "ASSETS_FAILED"), attempt["id"])
     return _state("assets_required", reason, attempt["id"])
 
@@ -216,32 +233,33 @@ def _runtime_materialized(root: Path, text: str) -> bool:
     """Check the actual files selected by Gradle, never an arbitrary older file in the cache."""
     for name, version in _RUNTIME.items():
         keys = re.findall(rf"^BLOCKMINION_RUNTIME {re.escape(name)} ([0-9a-f]{{1,40}})\r?$", text, re.M)
-        if len(keys) != 1:
-            return False
-        cache = f".gradle/blockminion-home/{_MODULES}/{name}/{version}/{keys[0]}"
-        jar = safe_path(root, f"{cache}/{name}-{version}.jar")
-        try:
-            with jar.open("rb") as stream:
-                # Gradle files-2.1 uses SHA-1 as a local cache key, sometimes
-                # without leading zeros. This does not authenticate a publisher.
-                checksum = hashlib.sha1(usedforsecurity=False)
-                while chunk := stream.read(64 * 1024):
-                    checksum.update(chunk)
-                if checksum.hexdigest() != keys[0].zfill(40):
-                    return False
-                with zipfile.ZipFile(stream) as archive:
-                    if not any(entry.filename.endswith(".class") and entry.file_size for entry in archive.infolist()):
-                        return False
-        except (OSError, zipfile.BadZipFile):
+        if len(keys) != 1 or not _valid_runtime_jar(root, name, version, keys[0]):
             return False
     return True
 
 
+def _valid_runtime_jar(root: Path, name: str, version: str, key: str) -> bool:
+    cache = f".gradle/blockminion-home/{_MODULES}/{name}/{version}/{key}"
+    jar = safe_path(root, f"{cache}/{name}-{version}.jar")
+    try:
+        with jar.open("rb") as stream:
+            # Gradle files-2.1 uses SHA-1 as a local cache key, sometimes
+            # without leading zeros. This does not authenticate a publisher.
+            checksum = hashlib.sha1(usedforsecurity=False)
+            while chunk := stream.read(64 * 1024):
+                checksum.update(chunk)
+            if checksum.hexdigest() != key.zfill(40):
+                return False
+            with zipfile.ZipFile(stream) as archive:
+                return any(entry.filename.endswith(".class") and entry.file_size for entry in archive.infolist())
+    except (OSError, zipfile.BadZipFile):
+        return False
+
+
 def _materialized(root: Path) -> bool:
     """Loom validates hashes. Also require the index and its referenced objects on disk."""
-    base = ".gradle/blockminion-home/caches/fabric-loom/assets"
     # This profile uses Minecraft asset index 17 and Loom's <version>-<id> naming.
-    file = safe_path(root, f"{base}/indexes/1.21.1-17.json")
+    file = safe_path(root, _INDEX)
     if not file.is_file() or file.stat().st_size > 16 * 1024 * 1024:
         return False
     try:
@@ -251,23 +269,69 @@ def _materialized(root: Path) -> bool:
     entries = data.get("objects") if isinstance(data, dict) else None
     if not isinstance(entries, dict) or not entries:
         return False
+    buckets = {}
     for info in entries.values():
         key = info.get("hash") if isinstance(info, dict) else None
         if not isinstance(key, str) or not re.fullmatch(r"[0-9a-f]{40}", key):
             return False
-        path = safe_path(root, f"{base}/objects/{key[:2]}/{key}")
+        if key[:2] not in buckets:
+            buckets[key[:2]] = safe_path(root, f"{_ASSETS}/objects/{key[:2]}")
+        path = safe_path(buckets[key[:2]], key)
         if not path.is_file() or path.stat().st_size != info.get("size"):
             return False
     return True
+
+
+@lru_cache(maxsize=12)
+def _asset_hint(root: Path, build_id: int, revision: str, signature: tuple) -> bool:
+    """UI polling only. Approval and execution always inspect the files again."""
+    return _materialized(root)
+
+
+def _preflight(root: Path, build_id: int, revision: str, *, fresh: bool) -> dict:
+    """Use the build event as the review anchor before any launch has happened."""
+    missing = _state("assets_required", "GAME_FILES_MISSING", build_id)
+    try:
+        index = safe_path(root, _INDEX)
+        objects = safe_path(root, f"{_ASSETS}/objects")
+        if not index.is_file() or not objects.is_dir():
+            return missing
+        # Invalidate on index changes and additions/removals in the 256 hash buckets.
+        # Expire periodically for in-place edits without stat'ing ~3900 files per poll.
+        if fresh:
+            ready = _materialized(root)
+            if not ready:
+                # A launch recheck can discover an in-place edit before the next UI poll.
+                _asset_hint.cache_clear()
+        else:
+            info = index.stat()
+            with os.scandir(objects) as children:
+                buckets = sorted((e.name, e.stat(follow_symlinks=False).st_mtime_ns) for e in children
+                                 if re.fullmatch("[0-9a-f]{2}", e.name))
+            signature = (info.st_mtime_ns, info.st_size, tuple(buckets), int(time.monotonic() // 60))
+            ready = _asset_hint(root, build_id, revision, signature)
+        if not ready:
+            return missing
+        # Gradle's full resolution is only known after preparation. Check for a
+        # usable cached JAR for each launch dependency, ignoring POM-only entries.
+        for name, version in _RUNTIME.items():
+            folder = f".gradle/blockminion-home/{_MODULES}/{name}/{version}"
+            keys = [path.parent.name for path in files_under(root, folder)
+                    if path.name == f"{name}-{version}.jar" and re.fullmatch("[0-9a-f]{1,40}", path.parent.name)]
+            if not any(_valid_runtime_jar(root, name, version, key) for key in keys):
+                return missing
+        return _state()
+    except (OSError, StateError):
+        return _state("blocked", "UNSAFE")
 
 
 def asset_args(store: Store, pid: str, *, held=False) -> dict:
     source, outputs = build._verified(store, pid, held=held)
     root = Path(source["root"])
     tools = build.toolchain(root)
-    status = client_status(store, pid, source, outputs, tools)
+    status = client_status(store, pid, source, outputs, tools, fresh=True)
     if status["phase"] != "assets_required":
-        raise StateError("No matching offline game asset failure. Review this version again.")
+        raise StateError("Game file preparation is unavailable. Review this version again.")
     _check_cache(root)
     target = build._target(root, ASSET_TASK)
     args = ["--no-daemon", "--console=plain", "--no-configuration-cache", "--no-build-cache",
@@ -331,4 +395,5 @@ def prepare_assets(store: Store, pid: str, approval_id: str) -> dict:
                     result["reason"] = "RUNTIME_FAILED"
             return result
         finally:
+            _asset_hint.cache_clear()
             store.add_event(pid, "controller", "ASSET_RESULT", result)

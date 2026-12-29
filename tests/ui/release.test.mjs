@@ -375,10 +375,11 @@ test('Test prepares changes then offers separate consent only for the artifact o
       const body = JSON.parse(init.body);
       return {id:body.approval_id, status:body.grant ? 'GRANT' : 'DENY'};
     };
-    for (const outcome of ['failed', 'superseded', 'different-jar', 'stale', 'build-only', 'cancel', 'allow']) {
+    page.overrides[root + '/request-assets'] = assetGrant;
+    for (const outcome of ['failed', 'superseded', 'different-jar', 'stale', 'build-only', 'cold', 'cancel', 'allow']) {
       page.calls.length = 0;
       await show({...generated, release:buildRelease()});
-      const ready = release();
+      const ready = outcome === 'cold' ? missingAssets('GAME_FILES_MISSING') : release();
       if (outcome === 'different-jar') ready.artifact_sha256 = 'b'.repeat(64);
       const job = outcome === 'failed' ? {...finished, error:'failed'} :
         outcome === 'superseded' ? {...finished, started_at:252} : finished;
@@ -391,7 +392,13 @@ test('Test prepares changes then offers separate consent only for the artifact o
       page.overrides[root + '/job'] = () => { page.overrides[root] = project; return job; };
       click(outcome === 'build-only' ? '#build-mod' : '#test-mod');
       await dialog(); click('#dlg-actions .primary');
-      if (['allow','cancel'].includes(outcome)) {
+      if (outcome === 'cold') {
+        await page.waitFor(() => posts('/request-assets').length, 'game file preparation review');
+        await dialog();
+        assert.match(page.$('#dlg-body').textContent, /one online attempt/);
+        assert.match(page.$('#release-reason').textContent, /before testing this mod/);
+        click('#dlg-actions .secondary');
+      } else if (['allow','cancel'].includes(outcome)) {
         await page.waitFor(() => posts('/request-client').length, 'client request');
         await dialog();
         assert.deepEqual(posts('/request-client').map(c => c.body), [selection]);
@@ -400,6 +407,7 @@ test('Test prepares changes then offers separate consent only for the artifact o
       }
       await page.idle();
       assert.equal(posts('/build-bg').length, 1, outcome);
+      assert.equal(posts('/prepare-assets').length, 0, outcome);
       assert.equal(posts('/request-client').length, ['allow','cancel'].includes(outcome) ? 1 : 0, outcome);
       assert.equal(posts('/run-client').length, outcome === 'allow' ? 1 : 0, outcome);
       assert.ok(page.hidden('#dlg'), outcome);

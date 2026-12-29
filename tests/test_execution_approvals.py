@@ -277,7 +277,7 @@ class ExecutionApprovals(unittest.TestCase):
         self.assertFalse(self.store.events_of(self.pid, "REPAIR_SUPERSEDED"))
 
     def test_concurrent_replay_and_active_recovery_cannot_enter_runner_twice(self):
-        synthetic_build(self.store, self.pid)
+        synthetic_build(self.store, self.pid, warm=True)
         grant = self.grant(smoke.request_client)
         entered, leave = threading.Event(), threading.Event()
         other = Store(self.store.path)
@@ -315,7 +315,7 @@ class ExecutionApprovals(unittest.TestCase):
         with patch.object(build, "run_logged") as runner, self.assertRaises(StateError):
             build.build_project(self.store, self.pid, grant)
         runner.assert_not_called()
-        synthetic_build(self.store, self.pid)
+        synthetic_build(self.store, self.pid, warm=True)
         client = self.grant(smoke.request_client)
         with patch.object(smoke, "run_watch") as server, self.assertRaises(StateError):
             smoke.server_smoke(self.store, self.pid, client)
@@ -508,7 +508,7 @@ class ExecutionApprovals(unittest.TestCase):
             build.request_build(self.store, self.pid)
 
     def test_unsafe_runtime_path_and_alias_do_not_touch_outside_file(self):
-        synthetic_build(self.store, self.pid)
+        synthetic_build(self.store, self.pid, warm=True)
         grant = self.grant(smoke.request_client)
         outside = self.root.parent / "sentinel"
         outside.write_text("untouched")
@@ -521,7 +521,7 @@ class ExecutionApprovals(unittest.TestCase):
         self.assertEqual(outside.read_text(), "untouched")
 
     def test_junction_or_symlink_in_run_parent_is_not_followed(self):
-        synthetic_build(self.store, self.pid)
+        synthetic_build(self.store, self.pid, warm=True)
         grant = self.grant(smoke.request_client)
         real_stat = Path.lstat
         for mode, flags in ((stat.S_IFDIR, stat.FILE_ATTRIBUTE_REPARSE_POINT), (stat.S_IFLNK, 0)):

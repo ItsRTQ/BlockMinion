@@ -5,11 +5,11 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from mod_orchestra import workflow
+from mod_orchestra import fabric, feedback, mob_registration, workflow
 from mod_orchestra.config import SUPPORTED_PROFILE
 from mod_orchestra.spec import Mob, default_egg_colors, interpret, read_spec
 from mod_orchestra.specedit import add_mob, remove_mob
-from mod_orchestra.state import Store
+from mod_orchestra.state import StateError, Store
 from mod_orchestra.validation import InputError
 
 IDEA = "items: sky crystal; blocks: crystal ore; mobs: sky critter; hostile mobs: shadow stalker; tab: Critters"
@@ -72,7 +72,9 @@ class Generated(unittest.TestCase):
 
     def test_java_files_and_registrations(self):
         main = (self.java / "ModMain.java").read_text()
-        for needle in ('EntityType.Builder.of(SkyCritterEntity::new, MobCategory.CREATURE).sized(0.8F, 0.9F).build("sky_critter")',
+        self.assertNotIn(".noSave()", main)
+        for needle in ('Registry.register(BuiltInRegistries.ENTITY_TYPE, id("sky_critter"),',
+                       'EntityType.Builder.of(SkyCritterEntity::new, MobCategory.CREATURE).sized(0.8F, 0.9F).build(null)',
                        "MobCategory.MONSTER", "new SpawnEggItem(SKY_CRITTER,", "FabricDefaultAttributeRegistry.register(SKY_CRITTER, SkyCritterEntity.createAttributes())",
                        "CreativeModeTabs.SPAWN_EGGS", "output.accept(SKY_CRITTER_SPAWN_EGG)"):
             self.assertIn(needle, main)
@@ -89,6 +91,69 @@ class Generated(unittest.TestCase):
             self.assertIn(f"extends GeoEntityRenderer<{cls}Entity>", r); self.assertIn("DefaultedEntityGeoModel<>(ResourceLocation.fromNamespaceAndPath(ModMain.MOD_ID,", r)
         client = (self.java / "client/ModClient.java").read_text()
         self.assertIn("EntityRendererRegistry.register(ModMain.SKY_CRITTER, SkyCritterRenderer::new)", client)
+
+    def _legacy_registration(self):
+        path = self.java / "ModMain.java"
+        current = b"SkyCritterEntity::new, MobCategory.CREATURE).sized(0.8F, 0.9F).build(null)"
+        raw = path.read_bytes().replace(current, current.replace(b"null", b'"sky_critter"'))
+        path.write_bytes(raw.replace(b"\r\n", b"\n").replace(b"\n", b"\r\n"))
+        fabric.accept_changes(self.root, run_id="legacy", actor="user", changed=[path.relative_to(self.root).as_posix()])
+        return path
+
+    def _revisions(self):
+        return {m["mob"]: m["registration_revision"] for m in feedback.model_gallery(self.store, "c_mod")}
+
+    def test_opt_in_legacy_fix_preserves_id_other_content_and_line_endings(self):
+        path = self._legacy_registration()
+        old = path.read_bytes()
+        self.store.update_project("c_mod", status="GAME_VERIFIED")
+        revisions = self._revisions()
+        revision = revisions["sky_critter"]
+        self.assertTrue(revision)
+        self.assertIsNone(revisions["shadow_stalker"])
+        for mob, confirmed in [("sky_critter", False), ("sky_critter", "yes"), ("shadow_stalker", True)]:
+            with self.assertRaises(StateError):
+                mob_registration.repair(self.store, "c_mod", mob, revision=revision, confirmed=confirmed)
+        self.assertEqual(old, path.read_bytes())
+        mob_registration.repair(self.store, "c_mod", "sky_critter", revision=revision, confirmed=True)
+        self.assertEqual(old.replace(b'.build("sky_critter")', b".build(null)"), path.read_bytes())
+        self.assertIsNone(self._revisions()["sky_critter"])
+        self.assertEqual(self.store.project("c_mod")["status"], "SOURCE_GENERATED_UNVERIFIED")
+        self.assertFalse(fabric.validate_generated(self.root)["problems"])
+        with self.assertRaises(StateError):
+            mob_registration.repair(self.store, "c_mod", "sky_critter", revision=revision, confirmed=True)
+
+    def test_registration_repair_refuses_stale_or_custom_source(self):
+        path = self._legacy_registration()
+        revision = self._revisions()["sky_critter"]
+        self.assertTrue(revision)
+        path.write_bytes(path.read_bytes() + b"// another edit\n")
+        self.assertIsNone(self._revisions()["sky_critter"])
+        for changed in (path.read_bytes(), path.read_bytes().replace(b".sized(0.8F", b".sized(1.5F")):
+            path.write_bytes(changed)
+            fabric.accept_changes(self.root, run_id="custom", actor="user", changed=[path.relative_to(self.root).as_posix()])
+            with self.assertRaises(StateError):
+                mob_registration.repair(self.store, "c_mod", "sky_critter", revision=revision, confirmed=True)
+            self.assertEqual(changed, path.read_bytes())
+        self.assertIsNone(self._revisions()["sky_critter"])
+
+    def test_registration_repair_rolls_back_when_manifest_replace_fails(self):
+        import os
+        path = self._legacy_registration()
+        manifest = self.root / ".mod-orchestra/generation-manifest.json"
+        before = path.read_bytes(), manifest.read_bytes()
+        revision = self._revisions()["sky_critter"]
+        replace = os.replace
+
+        def refuse_manifest(temp, dest):
+            if dest == manifest:
+                raise OSError("locked manifest")
+            replace(temp, dest)
+
+        with patch("os.replace", side_effect=refuse_manifest), self.assertRaisesRegex(OSError, "locked manifest"):
+            mob_registration.repair(self.store, "c_mod", "sky_critter", revision=revision, confirmed=True)
+        self.assertEqual((path.read_bytes(), manifest.read_bytes()), before)
+        self.assertEqual(self._revisions()["sky_critter"], revision)
 
     def test_assets_follow_defaulted_geo_model_layout(self):
         a = self.res / "assets/c_mod"
