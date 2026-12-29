@@ -402,6 +402,13 @@ def serve(store: Store, port: int = 8765) -> None:
                         if op == "gear-apply" and set(payload) == {"text", "ids", "revision", "confirmed"}:
                             return gear_edits.apply(store, pid, **payload)
                         raise InputError("Review the current gear selection.")
+                    if op == "rehearse-update":
+                        from .rehearsal import rehearse
+                        if (set(payload) != {"revision", "confirmed", "action"}
+                                or payload["action"] not in ("check", "prepare", "cancel")
+                                or payload["confirmed"] is not True or not isinstance(payload["revision"], str)):
+                            raise InputError("Review the current update first.")
+                        return rehearse(store, pid, **payload)
                     if op in ("start-update", "discard-update"):
                         if op == "start-update":
                             result = update_drafts.start(store, pid, **selection(payload), confirmed=payload.get("confirmed"))
@@ -430,6 +437,11 @@ def serve(store: Store, port: int = 8765) -> None:
                             raise InputError("Only a reviewed game file request can run.")
                         return start_job(pid, op, lambda: prepare_assets(store, pid, payload["approval_id"]))
                     if op == "package": return package_jar(store, pid, **selection(payload))
+                    if op == "package-bundle":
+                        from .delivery import package_bundle
+                        if set(payload) != {"version", "revision", "language"} or payload["language"] not in ("en", "es"):
+                            raise InputError("Review the current release and language.")
+                        return package_bundle(store, pid, **selection(payload), language=payload["language"])
                     if op == "reconcile-execution":
                         return reconcile_execution(store, pid, confirmed_stopped=payload.get("confirmed_stopped") is True)
                     if op == "plan": return plan_project(store, pid)
@@ -609,6 +621,9 @@ def serve(store: Store, port: int = 8765) -> None:
                         with store.tx() as connection:
                             return skip_step(ConversationTransaction(store, connection), pid,
                                              int(payload.get("step") or 0), revision=payload.get("skip_revision"))
+                    if op == "chat-sample":
+                        from . import playable_sample
+                        return playable_sample.decide(store, pid, payload)
                     if op == "chat-brief":
                         from .plan_brief import save
                         return save(store, pid, payload)
@@ -869,12 +884,14 @@ def serve(store: Store, port: int = 8765) -> None:
                         if parts[3] not in ("worldgen", "item3d-estimate", "reconcile-execution") and store.get_setting(pid, "execution_lock"):
                             raise StateError("Finish or reconcile the current execution before making changes.")
                         result = self.handle_api(payload)
-                    if parts[1] == "project" and parts[3] == "package":
+                    if parts[1] == "project" and parts[3] in ("package", "package-bundle"):
                         name, data = result
-                        if not re.fullmatch(r"[A-Za-z0-9._+-]+\.jar", name):
+                        bundle = parts[3] == "package-bundle"
+                        suffix = "zip" if bundle else "jar"
+                        if not re.fullmatch(r"[A-Za-z0-9._+-]+\." + suffix, name):
                             raise StateError("Invalid artifact name")
                         self.send_response(200)
-                        self.send_header("Content-Type", "application/java-archive")
+                        self.send_header("Content-Type", "application/zip" if bundle else "application/java-archive")
                         self.send_header("Content-Disposition", f'attachment; filename="{name}"')
                         self.send_header("Cache-Control", "no-store")
                         self.send_header("X-Content-Type-Options", "nosniff")

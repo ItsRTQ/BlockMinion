@@ -48,6 +48,9 @@ Answer in the user's language (the one they write in). Reply to the newest messa
 - When a decision is still open, return a single choice or plain question and set plan to null.
 - Use up to 32 steps with unique positive step numbers. Only refer to earlier steps in after and references.
   If more steps are needed, ask the creator to agree on stages first, preserving the entire goal.
+- For large plans, order a small, independently playable outcome first, with any prerequisites. Group
+  complete gameplay outcomes in order. Keep later goals separate. The user can choose a playable sample
+  before Launch and decide whether to expand it after testing. You cannot accept a sample yourself.
 - When a request does not fit the thing it names (an action that makes no sense for that kind of thing), say so and ask;
   it may be a misclick.
 - When the user describes behaviour or looks, help them decide: say briefly how such a thing usually behaves or looks in
@@ -55,6 +58,9 @@ Answer in the user's language (the one they write in). Reply to the newest messa
 - When the same change touches several pieces, shape it as ONE configurable mechanic applied to all of them (a base with
   parameters: rates, damage, capacity; each piece only its values, name and icon), not one change per piece: say that in
   the plan's step text so the coder builds it that way.
+- For a feature registering a new variant with a shared Java base created by an earlier feature step,
+  set "reuse_base" to that earlier step number, include it in "after", and write "register <mod_id>:<variant_id>" in text.
+  Keep the shared class in its own file. Only use this for an actual base class, not a recipe or shared ingredient.
 - Code before art that depends on it (a mechanic before the animations of its moments; an entity before its model); art
   before code that only wires it. A moment the code lacks is handled by the tool when an `animate` step runs: you need
   not add a change step for that.
@@ -173,6 +179,8 @@ def review_decision(store, pid, payload):
                 if conflict(local, pid, current, checked, review):
                     raise StateError("The workspace changed or this proposal still includes a deferred change. Review it again.")
                 checked["creator_brief"] = request
+            if "sample_first" in candidate:
+                checked["sample_first"] = candidate["sample_first"]
             local.set_setting(pid, PLAN_KEY, checked | {"turn": candidate["turn"], "launched": None}, actor="user")
             message = "Selected the revised plan. Nothing has started."
         local.set_setting(pid, REVIEW_KEY, None, actor="user")
@@ -336,6 +344,8 @@ def send(store: Store, pid: str, text: str, attachment_ids: list[str] | None = N
         with store.tx() as con:
             con.execute("UPDATE chat SET meta_json=? WHERE id=?", (json.dumps(meta), msg_id))
     plan = current_plan(store, pid)
+    if plan and plan.get("sample_hold"):
+        plan = {k: v for k, v in plan.items() if k != "sample_hold"}
     brief = [COORDINATOR_INSTRUCTIONS, _context(store, pid), "",
              "## The current plan (on the user's screen)", json.dumps(plan, indent=1) if plan else "(none yet)"]
     if request := review.get("brief"):
@@ -516,7 +526,14 @@ def receive(store: Store, pid: str, task_id: str, handoff: dict) -> dict:
         current = current_plan(local, pid)
         active = progress(local, pid, current)
         proposal = plan | {"turn": task_id, "launched": None} if plan else None
-        if active and any(s["status"] not in ("done", "skipped") for s in active["steps"]):
+        if proposal:
+            from .playable_sample import remember_intent
+            remember_intent(local, pid, proposal, current)
+        if current and current.get("sample_hold"):
+            if plan:
+                reply += "\n\nYour sample is still selected. Finish the sample decision before requesting a new plan."
+            plan = None
+        elif active and any(s["status"] not in ("done", "skipped") for s in active["steps"]):
             if plan:
                 reply += "\n\nThe current plan is still open. Finish it or skip the remaining steps before asking for a new plan."
             plan = None
@@ -857,7 +874,7 @@ def discard(store: Store, pid: str, *, revision=None) -> dict:
     with store.tx() as connection:
         local = ConversationTransaction(store, connection)
         plan = current_plan(local, pid)
-        if (not plan or plan.get("launched") or _pending_turn(local, pid)
+        if (not plan or plan.get("launched") or plan.get("sample_hold") or _pending_turn(local, pid)
                 or (revision is not None and (local.get_setting(pid, REVIEW_KEY)
                                               or revision != _revision(local, pid, plan)))):
             raise StateError("Review the current unlaunched plan before discarding it.")
@@ -875,8 +892,9 @@ def view(store: Store, pid: str) -> dict:
     plan = current_plan(store, pid)
     from .attachments import waiting, MAX_PER_MESSAGE, MAX_BINARY_BYTES, MAX_TEXT_BYTES
     from .conversation import coding_access, plan_access, turn_state
-    from . import plan_brief
+    from . import plan_brief, playable_sample
     editor = plan_brief.editable(store, pid, plan)
+    sample = None
     decision = None
     staged = store.get_setting(pid, REVIEW_KEY)
     if plan and staged and not plan.get("launched"):
@@ -892,6 +910,7 @@ def view(store: Store, pid: str) -> dict:
         from .provider import capabilities_for
         provider = provider_for(store)
         prog = progress(store, pid, plan)
+        sample = playable_sample.view(store, pid, plan, prog)
         access = None
         if not plan.get("launched"):
             access = plan_access(store, pid, plan, provider)[0]
@@ -909,6 +928,8 @@ def view(store: Store, pid: str) -> dict:
             plan = plan | {"progress": prog, "skip_revision": skip_revision(plan, prog)}
         if review:
             plan = plan | {"run": review}
+    if plan and plan.get("sample_hold"):
+        plan = {k: v for k, v in plan.items() if k not in ("sample_hold", "discard_revision")}
     messages = store.chat_messages(pid)
     if not messages:
         project = store.project(pid)
@@ -916,7 +937,7 @@ def view(store: Store, pid: str) -> dict:
             # Legacy drafts store their opening message in the spec only. Reads must not modify them.
             messages = [{"id": None, "role": "user", "text": project["spec"]["idea"], "meta": {}, "task": None, "at": None}]
     return {**turn_state(store, pid), "messages": messages, "plan": plan, "review": decision,
-            "editor": editor,
+            "editor": editor, "sample": sample,
             "thinking": bool(pending and pending["state"] in ACTIVE_TURN),
             "pending_turn": pending["id"] if pending else None, "pending_state": pending["state"] if pending else None,
             "designer_cost": designer_cost(store), "waiting_files": waiting(store, pid),

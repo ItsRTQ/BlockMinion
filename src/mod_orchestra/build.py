@@ -239,14 +239,18 @@ def _build_revision(args: dict, last: dict | None) -> str:
     return Store.digest("review-build", {"inputs": args, "previous": last and last["id"]})
 
 
+def _release_properties(source: dict) -> str:
+    properties = safe_path(Path(source["root"]), "gradle.properties").read_bytes()
+    if hashlib.sha256(properties).hexdigest() != source["scripts"]["gradle.properties"]:
+        raise Blocked("STALE", "Project properties changed during review.", issues=[_issue("GRADLE", "gradle.properties")])
+    return properties.decode("utf8")
+
+
 def _build_review(args: dict) -> dict:
     """Display the same reviewed paths and dependencies in both permission views."""
     source = args["source"]
     profile = source["profile"]
-    properties = safe_path(Path(source["root"]), "gradle.properties").read_bytes()
-    if hashlib.sha256(properties).hexdigest() != source["scripts"]["gradle.properties"]:
-        raise Blocked("STALE", "Project properties changed during review.", issues=[_issue("GRADLE", "gradle.properties")])
-    gecko = re.search(r"(?m)^geckolib_version=([A-Za-z0-9.+_-]{1,80})\r?$", properties.decode("utf8"))
+    gecko = re.search(r"(?m)^geckolib_version=([A-Za-z0-9.+_-]{1,80})\r?$", _release_properties(source))
     return {"root": redact(source["root"]), "java": redact(args["toolchain"]["java"]),
             "gradle": profile["gradle"], "jdk": profile["gradle_jdk_major"], "minecraft": profile["minecraft"],
             "loader": profile["fabric_loader"], "loom": profile["loom"], "api": profile["fabric_api"],
@@ -416,16 +420,22 @@ def release_state(store: Store, pid: str) -> dict:
             "package": {"enabled": reason == "NONE", "reason": reason}}
 
 
+def _package_contents(store: Store, pid: str, version: str, revision: str):
+    """Called under the package lock for both the JAR and the installation kit."""
+    source, outputs = _verified(store, pid, held=True)
+    if source["version"] != version or outputs["revision"] != revision:
+        raise StateError("The selected release changed. Review it again.")
+    jar = release_jar(Path(source["root"]), pid, version)
+    data = jar.read_bytes()
+    if hashlib.sha256(data).hexdigest() != outputs["artifact_sha256"]:
+        raise StateError("Release JAR changed during packaging.")
+    return source, outputs, jar.name, data
+
+
 def package_jar(store: Store, pid: str, version: str, revision: str) -> tuple[str, bytes]:
     with execution(store, pid, "package"):
-        source, outputs = _verified(store, pid, held=True)
-        if source["version"] != version or outputs["revision"] != revision:
-            raise StateError("The selected release changed. Review it again.")
-        jar = release_jar(Path(source["root"]), pid, version)
-        data = jar.read_bytes()
-        if hashlib.sha256(data).hexdigest() != outputs["artifact_sha256"]:
-            raise StateError("Release JAR changed during packaging.")
-        return jar.name, data
+        _, _, name, data = _package_contents(store, pid, version, revision)
+        return name, data
 
 
 def build_project(store: Store, pid: str, approval_id: str) -> dict:
@@ -539,6 +549,14 @@ gradle.taskGraph.whenReady { graph ->
     run.doFirst {
         run.workingDir(target)
         if (run.workingDir.canonicalFile != target) throw new GradleException("Unexpected game directory")
+        if (selected == "runClient") {
+            if (run.args.any { it.startsWith("--username") || it.startsWith("--uuid") })
+                throw new GradleException("Conflicting test player identity")
+            def player = System.getenv("BLOCKMINION_TEST_UUID")
+            if (!player || UUID.fromString(player).toString() != player)
+                throw new GradleException("Missing test player identity")
+            run.args("--username", "BlockMinion", "--uuid", player)
+        }
         if (selected == "runGametest") run.systemProperty(key, report)
         if (run.args.any { it.startsWith("--gameDir") || it.startsWith("--universe") || it.startsWith("--world") })
             throw new GradleException("Unsafe game directory override")
@@ -561,7 +579,11 @@ def _launch_args(store: Store, pid: str, task: str, *, held=False, fresh=True) -
             raise StateError("Review unsafe Minecraft game file paths before testing.")
         if status["phase"] == "assets_required":
             raise StateError("Prepare Minecraft game files before testing this version.")
-    return _launch_payload(source, outputs, tools, target, task)
+    from . import rehearsal
+    args = _launch_payload(source, outputs, tools, target, task)
+    if replay := rehearsal.launch_binding(store, pid, outputs, task):
+        args["rehearsal"] = replay
+    return args
 
 
 def _launch_payload(source: dict, outputs: dict, tools: dict, target: Path, task: str) -> dict:
@@ -610,6 +632,9 @@ def request_launch(store: Store, pid: str, task: str, *, version=None, revision=
     else:
         detail += ("Completed welcome and accessibility choices carry over from this project's last successful client. "
                    "Close the client to finish. You verify gameplay and appearance.")
+    if args.get("rehearsal"):
+        detail += (" Open the verified update test copy in this fresh session. "
+                   "Compare saved player data locally after exit. This does not verify multiplayer compatibility.")
     return store.request_approval(pid, OPERATIONS[task], args, detail)
 
 
@@ -683,8 +708,17 @@ def launch(store: Store, pid: str, approval_id: str, task: str, runner, **option
             with (target / "eula.txt").open("x", encoding="utf8") as eula:
                 eula.write("eula=true\n")
         log = target / "controller.log"
-        store.add_event(pid, "controller", "LAUNCH_ATTEMPT", {"approval_id": approval_id, "task": task, "log": str(log)})
+        attempt = {"approval_id": approval_id, "task": task, "log": str(log)}
+        if "rehearsal" in args:
+            from . import rehearsal
+            replay = rehearsal.seed(store, pid, args)
+            attempt["rehearsal"] = args["rehearsal"]
+        store.add_event(pid, "controller", "LAUNCH_ATTEMPT", attempt)
         if task == "runClient":
+            # The approved world digest binds the embedded host. Never copy player
+            # identifiers into events, approval messages or Gradle scripts.
+            from .save_check import client_identity
+            env["BLOCKMINION_TEST_UUID"] = client_identity(replay[1] if "rehearsal" in args else None)
             active.lock.update(client_dir=target.name, version=args["source"]["version"])
             with store.tx() as con:
                 active._save(con)
@@ -694,6 +728,12 @@ def launch(store: Store, pid: str, approval_id: str, task: str, runner, **option
             raise StateError("Build outputs changed during launch. Request a new build.")
         safe_path(root, log.relative_to(root))
         yield rec, target, log, args["source"]["version"]
+        if "rehearsal" in args:
+            event = "CLIENT_RUN" if task == "runClient" else "SERVER_SMOKE_RESULT"
+            result = store.events_of(pid, event)[-1]
+            if (result["actor"] == "controller" and result["payload"].get("target") == redact(str(target))
+                    and result["payload"].get("status") in ("CLIENT_CLOSED", "SERVER_BOOT_PASS")):
+                rehearsal.observe(store, pid, root, replay)
 
 
 def tail_log(store: Store, pid: str, limit: int = 100) -> str:

@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- **Sample requests in chat.** Ask in English or Spanish to try part of a plan first. When that plan has a safe stopping point, the sample choice appears above the steps and the full launch stays separate.
+- **Test an update with the same player.** The isolated Minecraft client reuses the saved host identity. The world check reports newly unlocked recipes separately and still flags missing items, XP, player records and existing progress.
+
+- **Reuse planned equipment code.** When a plan calls for a shared base, BlockMinion checks the new item registration and flags unrelated implementations. The remaining variants keep that dependency after a sample.
+
+- **Try a sample first.** In an eligible chat plan, choose where the sample ends and see what will wait. After trying the current build, review the remaining work or stop there.
+- **Check a saved world.** Update drafts can verify a local test backup, restore it in isolation, and prepare a copy for a separately approved test. BlockMinion flags missing saves and changes to tracked player progress. Multiplayer migration remains unverified.
+- **Download installation instructions.** The arrow next to Package offers the current JAR, a guide in English or Spanish, and a release report in one ZIP. Package still downloads the JAR directly.
+
 - **Windows game files.** Test now recognizes valid cached Minecraft assets and Fabric libraries in deeply nested update drafts.
 - **Fewer interruptions for stat changes.** Keeping existing abilities, cooldowns and recipes unchanged no longer prompts a choice about adding a new ability limit.
 

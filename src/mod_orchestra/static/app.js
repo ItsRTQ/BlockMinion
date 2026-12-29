@@ -1001,6 +1001,8 @@ function primaryAction(p) {
   if (isIdea(p)) return {label, art: "planning", hint: releaseReasons.NO_SOURCE};
   if (test === "BUSY") return {label, art: release?.recovery ? "repair" : "planning", hint: releaseReasons.BUSY};
   if (test === "NONE") {
+    const rehearsal = p.update?.rehearsal;
+    if (rehearsal?.prepared && rehearsal.kind === "client") label.splice(0, 2, "Test world copy", "Probar copia del mundo");
     if (client?.phase === "assets_required") {
       const approval = currentApproval(p, assetsKind);
       return {action: "assets", label: prepareLabel, art: client.reason === "GAME_FILES_MISSING" ? "planning" : "repair", approval,
@@ -1059,9 +1061,112 @@ function renderMascot(state = "") {
     image.src = `/mascot-${state}.png`; host.append(image);
   }
 }
+function rehearsalSummary(check) {
+  const report = check.report, server = check.kind === "server";
+  if (!report) return server ? copy(
+    "BlockMinion will check that it can restore a copy of the server test world. It may have no saved players. The saved version stays untouched.",
+    "BlockMinion comprobará si puede restaurar una copia del mundo de prueba del servidor. Puede no haber jugadores guardados. La versión guardada seguirá intacta.") : copy(
+    "BlockMinion will check that it can restore a copy of the Singleplayer test world. The saved version stays untouched.",
+    "BlockMinion comprobará si puede restaurar una copia del mundo de prueba de Un jugador. La versión guardada seguirá intacta.");
+  const lines = [
+    report.restored ? copy(`Restored and checked ${report.files} files in an isolated copy.`,
+      `Se restauraron y comprobaron ${report.files} archivos en una copia aislada.`) :
+      copy("Restore not verified.", "Restauración sin verificar."),
+    report.player_files_verified && report.players ? copy(`Saved players checked: ${report.players}.`, `Jugadores comprobados: ${report.players}.`) :
+      copy("Player data could not be verified.", "No se pudieron verificar los datos de jugadores.")
+  ];
+  if (report.replays) {
+    lines.push(copy(`Test runs with a copy: ${report.replays}.`, `Pruebas con una copia: ${report.replays}.`));
+    if (report.save_observed === false) lines.push(server ? copy(
+      "The server check produced no new save.", "La prueba del servidor no produjo una partida nueva.") : copy(
+      "No new save detected. Prepare another copy, open it in Singleplayer, then save and quit.",
+      "No se detectó un nuevo guardado. Prepara otra copia, ábrela en Un jugador, guarda y sal."));
+    if (report.identity_changed) lines.push(copy(
+      "The players in this copy changed. Test again with the original players before updating.",
+      "Cambiaron los jugadores de esta copia. Repite la prueba con los jugadores originales antes de actualizar."));
+    else if (report.progress_unchanged === false) lines.push(copy(
+      "Player progress changed. Compare the inventory, XP and abilities before updating.",
+      "El progreso cambió. Compara el inventario, la XP y las habilidades antes de actualizar."));
+    else if (report.save_observed && report.progress_unchanged === true) {
+      lines.push(copy("The saved player data we compared matched.", "Los datos de jugadores que se compararon coinciden."));
+      if (report.recipe_unlocks > 0) lines.push(copy(
+        `New recipes unlocked: ${report.recipe_unlocks}.`, `Recetas nuevas desbloqueadas: ${report.recipe_unlocks}.`));
+    }
+    else lines.push(copy("Player progress comparison unavailable.", "Comparación de progreso no disponible."));
+  }
+  if (check.prepared) lines.push(server ? copy(
+    "The next approved server check will use the copy. Open Activity to review it.",
+    "La próxima prueba de servidor aprobada usará la copia. Abre Actividad para revisarla.") : copy(
+    "Choose Test and open the copied world in Singleplayer. Save and quit, then check the results here.",
+    "Elige Probar y abre la copia en Un jugador. Guarda y sal para revisar el resultado aquí."));
+  return lines.join("\n");
+}
+
+async function reviewWorld(p) {
+  const check = p.update.rehearsal;
+  const unavailable = {
+    NEEDS_BUILD:["Build the update before checking a saved world.", "Compila la actualización antes de comprobar un mundo."],
+    NO_SAVE:["No closed test world was found for the saved version. Normal Minecraft saves stay private.",
+      "La versión guardada no tiene un mundo de prueba cerrado. Tus partidas normales se mantienen privadas."],
+    UNSAFE:["The saved files could not be verified. Check the saved version before retrying.",
+      "No se pudieron verificar los archivos. Revisa la versión guardada antes de reintentar."]
+  };
+  const title = copy("Check saved world", "Comprobar mundo guardado");
+  if (!check.available && !check.prepared) return noticeBox(copy(...(unavailable[check.reason] || unavailable.UNSAFE)), {title});
+  const action = check.prepared ? "cancel" : check.report ? "prepare" : "check";
+  const label = action === "cancel" ? copy("Cancel next copy test", "Cancelar prueba con copia") :
+    action === "check" ? copy("Check restoration", "Comprobar restauración") :
+    check.kind === "server" ? copy("Prepare server copy", "Preparar copia del servidor") :
+      copy("Prepare test copy", "Preparar copia de prueba");
+  const message = [`v${check.source_version} → v${check.target_version}`, rehearsalSummary(check),
+    copy("This checks a local test copy only. Keep a separate server backup. Update compatibility is still unverified.",
+      "Solo se comprueba una copia local de prueba. Guarda un respaldo del servidor aparte. La compatibilidad sigue sin verificar.")];
+  if (action === "prepare") {
+    if (!check.can_prepare) {
+      message.push(copy(
+        "This world contains unsupported files, such as a data pack. You can use Test without the copy, or start a new update from a version with a supported test world.",
+        "Este mundo contiene archivos no admitidos, como un paquete de datos. Puedes usar Probar sin la copia o iniciar otra actualización desde una versión con un mundo de prueba compatible."));
+      return noticeBox(message.join("\n"), {title});
+    }
+    message.push(copy("Preparing the copy won’t start Minecraft. You’ll approve that separately.",
+      "Preparar la copia no inicia Minecraft. Se te pedirá permiso aparte."));
+  }
+  if (!await confirmBox(message.join("\n"), {title, ok:label, cancel:copy("Close", "Cerrar"), review:true})) return;
+  if (!onProject(p) || !sameWorkspace(p) || lastProject?.update?.rehearsal?.revision !== check.revision)
+    throw new Error(copy("Review the current update again.", "Vuelve a revisar la actualización actual."));
+  localize(qs("check-world"), "Checking…", "Comprobando…");
+  await api(`/api/project/${p.id}/rehearse-update`, {revision:check.revision, action, confirmed:true});
+  if (!onProject(p) || !sameWorkspace(p)) return;
+  await refreshProject(p.id, true);
+  const updated = lastProject?.update?.rehearsal;
+  if (!onProject(p) || !sameWorkspace(p) || !updated) return;
+  if (action === "check" && updated.report) await reviewWorld(lastProject);
+  if (action === "prepare" && updated.prepared) await noticeBox(rehearsalSummary(updated), {
+    title:copy("Copy ready for the next test", "Copia lista para la próxima prueba")});
+}
+
+qs("check-world").onclick = async () => {
+  const p = lastProject;
+  if (!p?.update?.rehearsal || !onProject(p) || !sameWorkspace(p) || qs("check-world").disabled || releasePending.has(p.id)) return;
+  releasePending.add(p.id); renderRelease(p);
+  try { await reviewWorld(p); }
+  catch (error) {
+    toast(error.message, "bad");
+    if (onProject(p)) await refreshProject(p.id, true);
+  } finally {
+    releasePending.delete(p.id);
+    if (onProject(p) && lastProject?.id === p.id) renderRelease(lastProject);
+  }
+};
+
 function renderUpdate(p, pack, pending) {
   const action = qs("update-draft"), status = qs("update-status"), draft = p.update;
   const active = !!draft?.key, canStart = !!draft?.next_version && pack === "NONE";
+  const world = qs("check-world"), check = draft?.rehearsal;
+  world.classList.toggle("hidden", !active || !check);
+  world.disabled = !check || pending || pack === "BUSY";
+  localize(world, ...(check?.prepared ? ["Test copy ready", "Copia lista"] :
+    check?.report ? ["World check results", "Resultado del mundo"] : ["Check saved world", "Comprobar mundo"]));
   status.classList.toggle("hidden", !active);
   action.classList.toggle("hidden", !active && !canStart);
   action.disabled = pending || pack === "BUSY" || (!active && !canStart);
@@ -1124,7 +1229,7 @@ function renderRelease(p) {
     control.disabled = pending || primary.action !== "test";
     localize(control, ...(primary.hint || releaseReasons[test]), "title");
   }
-  qs("package-mod").disabled = pending || pack !== "NONE";
+  qs("package-mod").disabled = qs("package-bundle").disabled = pending || pack !== "NONE";
   localize(qs("package-mod"), ...releaseReasons[pack], "title");
   localize(qs("release-reason"), ...(primary.hint || releaseReasons[pack]));
   return primary;
@@ -1224,6 +1329,13 @@ async function reviewApproval(p, ap, {buildNow = false, assets = false, current 
   const cancel = copy("Decline", "Rechazar");
   const review = (buildNow || assets) && p.release.build?.review;
   const summary = [`${p.name} · ${versionLabel(p)}`, warning];
+  const check = p.update?.rehearsal;
+  if (check?.prepared && ((client && check.kind === "client") ||
+      (ap.kind === "run_dedicated_server_smoke" && check.kind === "server"))) {
+    summary.push(client ? copy("Open the copied world in Singleplayer. Save and quit to compare progress.",
+      "Abre la copia en Un jugador. Guarda y sal para comparar el progreso.") :
+      copy("This server check uses a copy of your saved test world.", "Esta prueba de servidor usa una copia del mundo de prueba."));
+  }
   if (review) {
     summary.push(`${copy("Project", "Proyecto")} · ${review.root}`,
       `Minecraft ${review.minecraft} · Fabric Loader ${review.loader}`,
@@ -1268,31 +1380,51 @@ function approvalButtons(p, ap) {
   }, "mini"));
   return group;
 }
-async function downloadPackage(p) {
-  const response = await api(`/api/project/${p.id}/package`, releaseIdentity(p), true);
+async function downloadPackage(p, bundle, current) {
+  const payload = releaseIdentity(p);
+  if (bundle) {
+    const verified = p.compatibility?.compatible === true && p.compatibility?.target_version === p.release.version;
+    const status = verified
+      ? copy(`Update from ${p.compatibility.source_version} verified on the rehearsed copy only.`,
+        `Actualización desde ${p.compatibility.source_version} verificada solo en la copia probada.`)
+      : copy("Compatibility with existing worlds is unverified. Try updates on a backup first.",
+        "La compatibilidad con mundos anteriores sigue sin verificar. Prueba los cambios en una copia.");
+    const ok = await confirmBox(copy(
+      "Download the mod JAR, client and server instructions, required versions and a test report together. Libraries are separate.",
+      "Descarga el JAR con instrucciones para cliente y servidor, versiones necesarias e informe de pruebas. Las bibliotecas se obtienen aparte.") + "\n" + status,
+      {title:copy("Installation kit", "Kit de instalación") + " · " + p.name + " " + p.release.version,
+        ok:copy("Download ZIP", "Descargar ZIP"), cancel:copy("Cancel", "Cancelar"),
+        details:{title:copy("JAR fingerprint", "Identificador del JAR"), text:"SHA-256 · " + p.release.artifact_sha256}});
+    if (!ok || !current()) return;
+    payload.language = document.documentElement.lang;
+  }
+  const response = await api(`/api/project/${p.id}/${bundle ? "package-bundle" : "package"}`, payload, true);
   const disposition = response.headers.get("Content-Disposition") || "";
-  const filename = /^attachment;\s*filename="?([A-Za-z0-9_.+-]+\.jar)"?$/i.exec(disposition)?.[1];
-  const jar = await response.blob();
-  if (!filename || !jar.size) throw new Error(copy("The server did not return a JAR.", "El servidor no devolvió un JAR."));
-  if (!onProject(p)) return;
-  const link = el("a"); link.href = URL.createObjectURL(jar); link.download = filename;
+  const filename = /^attachment;\s*filename="?([A-Za-z0-9_.+-]+\.(?:jar|zip))"?$/i.exec(disposition)?.[1];
+  const file = await response.blob();
+  if (!filename?.endsWith(bundle ? ".zip" : ".jar") || !file.size)
+    throw new Error(copy("The package could not be downloaded.", "No se pudo descargar el paquete."));
+  if (!current()) return;
+  const link = el("a"); link.href = URL.createObjectURL(file); link.download = filename;
   try { document.body.append(link); link.click(); }
   finally { link.remove(); setTimeout(() => URL.revokeObjectURL(link.href), 1000); }
 }
 async function runRelease(p, action, pendingApproval, stillCurrent = () => true) {
   if (!p || !onProject(p) || releasePending.has(p.id)) return;
   const assets = action === "assets";
-  const eligible = project => action === "package" ? releaseReason(project, "package") === "NONE" : primaryAction(project).action === action;
+  const packaging = action === "package" || action === "bundle";
+  const eligible = project => packaging ? releaseReason(project, "package") === "NONE" : primaryAction(project).action === action;
   if (!eligible(p)) return;
   const start = navigation;
   const current = () => onProject(p) && navigation === start && sameWorkspace(p) && stillCurrent() && p.release.version === lastProject.release?.version &&
     p.release.revision === lastProject.release?.revision && p.release.artifact_sha256 === lastProject.release?.artifact_sha256 &&
     (!assets || p.release.client?.attempt === lastProject.release?.client?.attempt) && eligible(lastProject);
   if (!current()) return;
-  const button = qs("test-mod"), restore = document.activeElement === button;
+  const button = qs(packaging ? action === "bundle" ? "package-bundle" : "package-mod" : "test-mod");
+  const restore = document.activeElement === button;
   releasePending.add(p.id); renderRelease(p);
   try {
-    if (action === "package") return await downloadPackage(p);
+    if (packaging) return await downloadPackage(p, action === "bundle", current);
     const endpoint = `/api/project/${p.id}`;
     const ap = pendingApproval || await api(endpoint + (assets ? "/request-assets" : "/request-client"), releaseIdentity(p));
     if (!current()) return;
@@ -1398,6 +1530,7 @@ async function runPrimary(p, buildOnly = false) {
 qs("test-mod").onclick = () => runPrimary(lastProject);
 qs("build-mod").onclick = () => runPrimary(lastProject, true);
 qs("package-mod").onclick = () => runRelease(lastProject, "package");
+qs("package-bundle").onclick = () => runRelease(lastProject, "bundle");
 function clientButton(p, en, es) {
   const b = localButton(en, es, () => runRelease(p, "test"), "primary");
   b.dataset.testClient = "";
@@ -1414,7 +1547,9 @@ function renderNow(p) {
   const preparing = p.job?.job === "prepare-assets";
   const game = gameJob(p.job?.job);
   const headlines = { idea: "Idea guardada, pendiente de plan", spec: "El plan está listo para tu revisión", source: "Plan aprobado, pendiente de generación" };
-  localize(qs("now-headline"), g.headline, (!g.busy && headlines[g.stage]) || g.headline);
+  const serverCopy = !g.busy && p.update?.rehearsal?.prepared && p.update.rehearsal.kind === "server";
+  if (serverCopy) localize(qs("now-headline"), "Test the prepared server world copy", "Prueba la copia preparada del mundo del servidor");
+  else localize(qs("now-headline"), g.headline, (!g.busy && headlines[g.stage]) || g.headline);
   localize(qs("now-detail"), g.detail || "", g.detail === "No agent has run yet." ? "Todavía no se ha ejecutado ningún agente." : g.detail || "");
   const busy = qs("now-busy"); busy.classList.toggle("hidden", !p.dispatching);
   if (p.dispatching && game) {
@@ -1422,7 +1557,7 @@ function renderNow(p) {
     localize(qs("now-headline"), ...primary.label);
     localize(qs("now-detail"), ...(primary.hint || releaseReasons.BUSY));
   } else if (p.dispatching && p.job) localize(qs("now-busy-text"), `${p.job.job} running · ${fmtDur(p.job.elapsed_s)}`, `${p.job.job} en curso · ${fmtDur(p.job.elapsed_s)}`);
-  else if (client?.phase === "assets_required" || client?.phase === "failed") {
+  else if (!serverCopy && (client?.phase === "assets_required" || client?.phase === "failed")) {
     localize(qs("now-headline"), ...(client.phase === "assets_required" ? prepareLabel : ["Game session failed", "La sesión de juego falló"]));
     localize(qs("now-detail"), ...gameHint(client.reason, client.phase === "assets_required"));
   }
@@ -1453,7 +1588,7 @@ function renderNow(p) {
   }
   if (p.dispatching) return;
   const designs = actionableDesigns(p);
-  if (primary.action === "assets") {
+  if (!serverCopy && primary.action === "assets") {
     steps.append(localButton(...prepareLabel, () => runPrimary(p), "primary"));
   }
   for (const task of designs) {
@@ -2683,6 +2818,99 @@ function gameplayChecks(container, checks, fold, key) {
     "What to check in game", "Qué probar en el juego", list, "plan-facts gameplay-checks"));
 }
 
+// Choosing a cutoff only prepares a shorter plan. Launch and Test keep their own permissions.
+async function chooseSample(sample) {
+  const list = el("fieldset", null, "sample-choices");
+  list.append(localText("legend", "Where should we pause?", "¿Dónde hacemos la pausa?"));
+  if (sample.requested) list.append(el("p", sample.requested, "muted"));
+  for (const {through, summary} of sample.options) {
+    const row = el("label"), radio = el("input"), text = el("span");
+    radio.type = "radio"; radio.name = "sample-end"; radio.value = through;
+    text.append(localText("strong", `Through step ${through} of ${sample.total}`,
+      `Hasta el paso ${through} de ${sample.total}`), el("span", summary));
+    row.append(radio, text); list.append(row);
+  }
+  const choice = () => list.querySelector("input:checked");
+  const ok = await Dlg.show({title:copy("Try a sample first", "Probar una muestra primero"),
+    message:copy("Pick a point where you can try the mod. The rest will wait for your approval.",
+      "Elige hasta dónde avanzar para probar el mod. El resto esperará tu aprobación."),
+    content:list, canSubmit:() => !!choice(), review:true,
+    ok:copy("Review sample", "Revisar muestra"), cancel:copy("Cancel", "Cancelar")});
+  return ok && choice() ? Number(choice().value) : null;
+}
+
+function sampleControls(p, v, fold) {
+  const s = v.sample, panel = el("section", null, "plan-sample");
+  const busy = () => p.dispatching || v.pending_turn || v.thinking || chatState.sending.has(p.id);
+  const current = () => panel.isConnected && onProject(p) && sameWorkspace(p) && !busy();
+  const choices = el("div", null, "sample-buttons");
+  function control(action, en, es, primary = false) {
+    const button = localButton(en, es, async () => {
+      if (!current()) return;
+      const payload = {action, revision:s.revision};
+      if (action === "split") {
+        payload.through = await chooseSample(s);
+        if (!payload.through) return;
+      } else if (action === "accept" || action === "stop") {
+        const accept = action === "accept";
+        const text = accept ? copy(
+          "Confirm you tried this build and want to continue. You’ll review the remaining plan before launching it.",
+          "Confirma que probaste esta versión y quieres continuar. Podrás revisar el resto del plan antes de iniciarlo.")
+          : copy("Keep the changes made so far and drop the remaining steps from this plan?",
+            "¿Conservar los cambios realizados y retirar los pasos pendientes de este plan?");
+        if (!await confirmBox(text, {title:copy(en, es), review:true,
+          ok:accept ? copy("I tried it, continue", "Lo probé, continuar") : copy("Keep changes", "Conservar cambios"),
+          cancel:copy("Cancel", "Cancelar")})) return;
+        payload.confirmed = true;
+      }
+      if (!current()) return;
+      for (const b of qs("chat-plan").querySelectorAll("button")) b.disabled = true;
+      try { await api(`/api/project/${p.id}/chat-sample`, payload); }
+      finally {
+        if (onProject(p) && sameWorkspace(p)) {
+          await chatRefresh(p.id);
+          if (onProject(p) && sameWorkspace(p)) {
+            selectChatPane("chat-plan");
+            qs("chat-plan").querySelector(".plan-scroll")?.focus({preventScroll:true});
+          }
+        }
+      }
+    }, primary ? "mini primary" : "mini secondary");
+    button.id = "sample-" + action;
+    button.disabled = !!(p.dispatching || v.pending_turn || v.thinking);
+    choices.append(button);
+  }
+  if (s.phase === "choose") {
+    if (s.sample_first) panel.append(localText("strong",
+      "Choose what to try first. The rest will wait.",
+      "Elige qué probar primero. El resto quedará en pausa."));
+    else if (s.recommended) panel.append(localText("div", "Want to try part of this plan before making the rest?",
+      "¿Quieres probar una parte del plan antes de continuar?"));
+    control("split", "Try a sample first", "Probar una muestra primero", s.sample_first);
+  } else {
+    const guidance = {
+      selected:["Launch just this part. The rest will wait.", "Inicia solo esta parte. El resto quedará en pausa."],
+      running:["The rest will wait for your approval.", "El resto esperará tu aprobación."],
+      build:["Build this sample, then try it with Test.", "Compila la muestra y usa Probar para jugar."],
+      ready:["Use Test to try this build before continuing.", "Usa Probar para comprobar esta versión antes de continuar."],
+      incomplete:["Some steps were skipped. Review what’s missing before making another plan.",
+        "Se omitieron pasos. Revisa lo que falta antes de hacer otro plan."]
+    };
+    panel.append(localText("strong", `Sample · ${s.through} of ${s.total} steps`,
+      `Muestra · ${s.through} de ${s.total} pasos`), localText("div", ...guidance[s.phase]));
+    if (s.remaining?.length) {
+      const items = el("ul");
+      for (const text of s.remaining) items.append(el("li", text));
+      panel.append(fold("sample/" + v.plan.turn, "Saved for later", "Para después", items, "plan-facts"));
+    }
+    if (s.phase === "selected") control("restore", "Restore full plan", "Recuperar plan completo");
+    if (s.phase === "ready") control("accept", "Review the rest", "Revisar el resto", true);
+    if (["build", "ready", "incomplete"].includes(s.phase)) control("stop", "Stop here", "Terminar aquí");
+  }
+  if (choices.childElementCount) panel.append(choices);
+  return panel;
+}
+
 function planBrief(p, plan, fold, slot) {
   const box = el("div", null, "plan-brief");
   const key = slot + "/" + plan.turn;
@@ -2887,7 +3115,7 @@ async function renderChat(p) {
   qs("chat-send").disabled ||= dispatchBlocked();
   renderProgress(p, v.plan || null);
   if (!draft) showConversationActions(p, v);
-  const revision = JSON.stringify([p.id, p.update?.key, v.plan?.turn, v.review?.revision, v.review?.candidate?.turn]);
+  const revision = JSON.stringify([p.id, p.update?.key, v.plan?.turn, v.review?.revision, v.review?.candidate?.turn, v.sample?.phase]);
   const unchanged = !switching && planBox.dataset.revision === revision;
   const scroll = planBox.querySelector(".plan-scroll");
   const top = unchanged ? scroll?.scrollTop || 0 : 0, panelTop = unchanged ? planBox.scrollTop : 0;
@@ -2970,6 +3198,12 @@ async function renderChat(p) {
   } else {
     const prog = plan.progress;
     const brief = planBrief(p, plan, fold, "current");
+    const recommendSample = v.sample?.revision && v.sample.phase === "choose" && v.sample.recommended;
+    if (v.sample?.revision) {
+      const sample = sampleControls(p, v, fold);
+      if (v.sample.phase === "choose" && !recommendSample) brief.append(sample);
+      else brief.prepend(sample);
+    }
     brief.classList.add("plan-scroll");
     planBox.append(brief);
     const est = v.designer_cost || {}; const coders = plan.steps.filter((s) => ["change", "feature", "art_pass"].includes(s.action)).length, designers = plan.steps.filter((s) => ["make_3d", "animate", "modify_model"].includes(s.action)).length, researchers = plan.steps.filter((s) => s.action === "research").length;
@@ -3053,7 +3287,9 @@ async function renderChat(p) {
         "Review each design before starting it. Check the preview for unintended changes to colors or details.",
         "Revisa cada diseño antes de iniciarlo. Comprueba en la vista previa que los colores y detalles sean correctos.", "muted"));
       if (coding && !blocked) planBox.append(codingDisclosure(plan));
-      const label = coding ? ["Launch plan", "Iniciar plan"] : ["Launch", "Iniciar"];
+      const label = v.sample?.phase === "selected" ? ["Launch sample", "Iniciar muestra"]
+        : recommendSample ? ["Launch full plan", "Iniciar plan completo"]
+        : coding ? ["Launch plan", "Iniciar plan"] : ["Launch", "Iniciar"];
       const launch = localButton(...label, async () => {
         if (blocked || provider !== runtimeId || !onProject(p) || !launch.isConnected || chatState.sending.has(p.id)) return;
         if (review) return runPlan(launch, false);
@@ -3063,7 +3299,7 @@ async function renderChat(p) {
         if (!mediated && out.first) await api(`/api/project/${p.id}/dispatch`, { task: out.first, provider });
         toast(copy("Plan started. Start each next step here.", "Plan iniciado. Inicia los siguientes pasos aquí."), "ok");
         await chatRefresh(p.id);
-      }, "primary");
+      }, recommendSample && v.sample.sample_first ? "secondary" : "primary");
       launch.disabled = !!blocked || !!p.dispatching;
       if (coding && !blocked) launch.setAttribute("aria-describedby", "coding-disclosure");
       launch.id = "chat-launch";
@@ -3075,7 +3311,7 @@ async function renderChat(p) {
       discard.disabled = !plan.discard_revision || !!v.pending_turn || !!v.thinking || !!p.dispatching;
       acts.append(launch);
       if (v.editor?.revision && !v.pending_turn && !v.thinking) acts.append(editPlanButton(p, v.editor));
-      acts.append(discard);
+      if (v.sample?.phase !== "selected") acts.append(discard);
     }
     planBox.append(acts);
   }

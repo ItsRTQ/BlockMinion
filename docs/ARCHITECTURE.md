@@ -1,5 +1,21 @@
 # Architecture: implemented foundation versus target
 
+## Trying a sample before expansion
+
+[playable_sample.py](../src/mod_orchestra/playable_sample.py) derives choices from a validated chat plan. A cut may neither split an outcome nor separate a research step from its consumer. The creator selects a prefix by its last step. A long plan (more than eight steps) or a request for a sample puts this choice first. The latest explicit English or Spanish sample preference in the creator’s exchange follows the proposal through revisions and restore. Older plans can recover it from the matching chat turn. This only changes the presentation of valid choices. It never approves or launches work.
+
+When a variant references an earlier shared Java base, [shared_base.py](../src/mod_orchestra/shared_base.py) binds the earlier feature to the new registry ID before a sample split renumbers the steps. The coder receives the identified class and the target. Antigravity proposals must show the link in the registration before any write. Direct coding sessions are checked locally before completion. These structural checks recognize supported registration patterns, including a factory on the base class. They cannot prove runtime behavior or infer arbitrary Java control flow.
+
+`POST chat-sample` binds split, restore, accept and stop to the current revision inside a conversation transaction. The original stays in the project while the sample runs. Only the displayed portion enters the existing Launch path. A skipped step prevents expansion. The user can confirm a trial of the current built sample to create a new proposal for the deferred steps. The controller validates that proposal again and waits for a separate Launch. Confirmation alone grants no permission or gameplay evidence.
+
+## Checking and delivering an update
+
+An update draft pins an eligible local run of the saved release. [rehearsal.py](../src/mod_orchestra/rehearsal.py) handles the isolated restore and the optional one-use copy for the matching launcher. [save_check.py](../src/mod_orchestra/save_check.py) reads bounded Java 1.21.1 NBT and compares selected progress fields locally. The [compatibility contract](UPDATE_COMPATIBILITY.md) separates these observations from a multiplayer compatibility decision.
+
+For a client rehearsal the launch guard receives the copied singleplayer host identity locally. New test worlds use a stable test identity. Conflicting launcher arguments stop the test. The comparison distinguishes file changes from progress changes. A new recipe unlock must match a recipe added by the update, and any associated advancement must match the new reward. Existing player records and tracked progress still have to match. Exiting at the title screen cannot prove a successful replay. Reports carry aggregate results without player identifiers.
+
+`package` and `package-bundle` share the execution lock and check version, source revision and JAR bytes. [delivery.py](../src/mod_orchestra/delivery.py) reads pins from the reviewed profile and project properties. The optional ZIP includes exactly that JAR, one localized guide and `release.json`. The report includes SHA-256, requirements and current test evidence. A draft that matches its recorded update start links to the previous build by version, revision and SHA-256. This link establishes lineage only. Missing checks remain unknown. No player identities, world files, paths, notes, source, logs or third-party libraries are exported.
+
 ## Reviewing edits before launch
 
 [Plan edits](../src/mod_orchestra/plan_brief.py) belong to the creator. A saved request records what to include, what to leave out, the scope of the first playable sample and how to check the result. A structured plan also allows the creator to defer individual outcomes. The controller preserves the complete original proposal while the Coordinator revises dependencies. A deferred outcome or an unchanged assignment unique to it cannot simply be carried over. The creator still reviews the wording and the full revised proposal, since different wording can express the same behavior.

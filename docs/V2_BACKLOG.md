@@ -1,5 +1,16 @@
 # v2 backlog
 
+## Beyond the first release
+
+- Extend saved-world comparisons beyond verified recipe unlocks to other reviewed progression changes. Require separate reconnect and rollback evidence for multiplayer.
+
+- Extend shared-base verification to indirect registrations and multi-class factories when their relationship can be established reliably.
+- Consider non-contiguous sample selection across independent outcomes once the creator can review dependencies. The current chooser starts at the beginning of the plan.
+- Consider a picker for multiple isolated test worlds and profiles outside the supported 1.21.1 save format. Keep normal Minecraft saves private.
+- Extend installation guides to additional dependency types when the controller can verify their versions. The current guide supports the project's pinned Fabric stack.
+
+The first release still requires its own RPG, upgrade, rollback and installation checks under the [compatibility contract](UPDATE_COMPATIBILITY.md).
+
 ## Conversational start follow-ups
 
 - Expand preservation checks to more ways of describing unchanged mechanics as new creator examples surface. Keep real changes to costs and cooldowns visible during review.

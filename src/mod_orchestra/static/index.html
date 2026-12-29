@@ -131,6 +131,7 @@
           <div class="update-title">
             <h1 id="p-name" tabindex="-1"></h1>
             <span class="hidden" id="update-status"></span>
+            <button class="mini secondary hidden" type="button" id="check-world"></button>
             <button class="mini secondary hidden" type="button" id="update-draft"></button>
             <button class="mini secondary hidden" type="button" id="build-mod" disabled></button>
           </div>
@@ -140,9 +141,14 @@
           <button type="button" class="primary" id="test-mod" disabled aria-describedby="release-reason">
             <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M5 3 17 10 5 17Z" fill="currentColor"/></svg><span></span>
           </button>
-          <button type="button" id="package-mod" disabled aria-describedby="release-reason">
-            <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M10 2v11m-5-5 5 5 5-5M3 13v4h14v-4"/></svg><span data-es="Empaquetar">Package</span>
-          </button>
+          <div class="package-actions">
+            <button type="button" id="package-mod" disabled aria-describedby="release-reason">
+              <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M10 2v11m-5-5 5 5 5-5M3 13v4h14v-4"/></svg><span data-es="Empaquetar">Package</span>
+            </button>
+            <button type="button" id="package-bundle" disabled aria-haspopup="dialog" aria-describedby="release-reason"
+                    title="Installation kit with guide and test report" data-es-title="Kit de instalación con guía e informe de pruebas"
+                    aria-label="Installation kit with guide and test report" data-es-aria="Kit de instalación con guía e informe de pruebas">▾</button>
+          </div>
           <p id="release-reason" role="status"></p>
           <p id="release-error" role="alert"></p>
         </div>

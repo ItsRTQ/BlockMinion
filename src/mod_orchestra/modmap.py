@@ -267,7 +267,8 @@ def feature_instructions(card: dict, *, kind: str = "mechanic", carriers: list[s
 
 
 def request_feature(store: Store, pid: str, *, title: str, description: str, acceptance: list[str], derived_from: list[str] | None = None,
-                    after: list[str] | None = None, kind: str = "mechanic", carriers: list[str] | None = None) -> dict:
+                    after: list[str] | None = None, kind: str = "mechanic", carriers: list[str] | None = None,
+                    reuse: tuple[str, str] | None = None) -> dict:
     """Custom feature: a card (planned) + a coder task with the card as its brief. Carril 2, minimal loop."""
     proj = store.project(pid)
     if proj["status"] not in ("SOURCE_GENERATED_UNVERIFIED", "BUILD_PASSED_GAME_UNTESTED", "BUILD_FAILED", "GAME_VERIFIED"):
@@ -275,6 +276,8 @@ def request_feature(store: Store, pid: str, *, title: str, description: str, acc
     card = create_feature_card(store, pid, title=title, description=description, acceptance=acceptance, derived_from=derived_from)
     task_id = f"{pid}:FEATURE:{card['id']}"
     instructions = feature_instructions(card, kind=kind, carriers=carriers)
+    if reuse:
+        instructions.insert(0, f"Shared base: {reuse[0]} for {reuse[1]}")
     store.add_task(pid, task_id, "coder", f"Implement feature: {card['title']}", after=after)
     with store.tx() as con:
         con.execute("INSERT OR IGNORE INTO task_instructions(task_id, text) VALUES(?,?)", (task_id, "\n".join(instructions)))

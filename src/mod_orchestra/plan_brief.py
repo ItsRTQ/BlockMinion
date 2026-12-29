@@ -26,7 +26,8 @@ def editable(store, pid, plan):
         initial = spec["idea"].split("\n\n[user answer]", 1)[0].strip()
         saved = store.get_setting(pid, DRAFT_KEY)
     else:
-        if (not plan or not plan.get("turn") or plan.get("launched") or chat._pending_turn(store, pid)
+        if (not plan or not plan.get("turn") or plan.get("launched") or plan.get("sample_hold")
+                or chat._pending_turn(store, pid)
                 or staged):
             return None
         initial = plan.get("result") or ""

@@ -67,6 +67,100 @@ class AntigravityPlan(models.Base):
         with self.store.tx() as con:
             return plan_run.prepare(ConversationTransaction(self.store, con), PID, payload, resume=resume)
 
+    def _weapons(self, standalone):
+        chat.discard(self.store, PID)
+        steps = [{"action": "feature", "title": "Ovis weapon base",
+                  "text": "Implement ONE reusable configurable weapon base class and spec record."},
+                 {"action": "feature", "title": "Ovis dagger", "after": [1],
+                  "text": "Using the shared Ovis weapon base from Step 1, register m_mod:ovis_dagger."},
+                 {"action": "feature", "title": "Ovis spear", "after": [1], "reuse_base": 1,
+                  "text": "Register m_mod:ovis_spear."}]
+        chat.receive(self.store, PID, f"{PID}:CHAT:2", {"reply": "Review the weapons.", "plan": {"steps": steps}})
+
+        def reply(envelope, prompt, log_path, model, timeout):
+            if envelope.task_id.endswith(":ovis_weapon_base"):
+                files = {"OvisWeaponItem": "public class OvisWeaponItem { public OvisWeaponItem() {} }",
+                         "OvisWeaponSpec": "public record OvisWeaponSpec(double damage) {}"}
+            else:
+                self.assertIn("Required shared base: src/main/java/com/x/m/OvisWeaponItem.java", prompt)
+                self.assertIn("public record OvisWeaponSpec", prompt)
+                weapon = "dagger" if envelope.task_id.endswith(":ovis_dagger") else "spear"
+                name = "Ovis" + weapon.title() + "Item"
+                base = "SwordItem" if standalone else "OvisWeaponItem"
+                files = {name: f"public class {name} extends {base} {{}}",
+                         name + "Entry": f'class {name}Entry {{ Item item = Registry.register(ITEM, id("ovis_{weapon}"), new {name}()); }}'}
+                if standalone:
+                    files["Preview"] = 'class Preview { void draw(){preview.put("ovis_dagger", new OvisWeaponItem());} }'
+            result = {"summary": "Added the weapon files.", "files": [
+                {"path": f"src/main/java/com/x/m/{name}.java", "content": "package com.x.m;\n" + code}
+                for name, code in files.items()]}
+            return provider.RunResult(0, .1, log_path, json.dumps(result))
+        self.ask.side_effect = reply
+
+    def test_shared_weapon_rejects_standalone_before_writes(self):
+        self._weapons(standalone=True)
+        with self.assertRaisesRegex(StateError, "did not use the planned shared base"):
+            plan_run.run(self.store, PID, *self.prepare(self.review(bounded=True)))
+        self.assertEqual(self.ask.call_count, 2)
+        root = self.ws / "src/main/java/com/x/m"
+        self.assertTrue((root / "OvisWeaponItem.java").is_file())
+        self.assertFalse((root / "OvisDaggerItem.java").exists())
+        self.assertFalse((root / "OvisDaggerItemEntry.java").exists())
+
+    def test_first_playable_sample_includes_a_variant_even_without_outcomes(self):
+        from mod_orchestra import playable_sample
+        self._weapons(standalone=False)
+        sample = chat.view(self.store, PID)["sample"]
+        self.assertEqual(sample["options"], [{"through": 2, "summary": "Ovis dagger"}])
+        with self.assertRaises(InputError):
+            playable_sample.decide(self.store, PID, {"action": "split", "revision": sample["revision"], "through": 1})
+        self.assertFalse(self.ask.called)
+
+    def test_shared_weapon_governs_sample_and_remainder(self):
+        from mod_orchestra import playable_sample
+        from release_fixture import fake_jdk, synthetic_build
+        self.enterContext(fake_jdk())
+        self._weapons(standalone=False)
+        sample = chat.view(self.store, PID)["sample"]
+        playable_sample.decide(self.store, PID, {"action": "split", "revision": sample["revision"], "through": 2})
+        plan_run.run(self.store, PID, *self.prepare(self.review(bounded=True)))
+        self.assertEqual(self.ask.call_count, 2)
+        synthetic_build(self.store, PID)
+        sample = chat.view(self.store, PID)["sample"]
+        playable_sample.decide(self.store, PID, {"action": "accept", "confirmed": True, "revision": sample["revision"]})
+        rest = chat.current_plan(self.store, PID)["steps"][0]
+        self.assertEqual((rest["step"], rest["base_card"]), (1, "ovis_weapon_base"))
+        out = plan_run.run(self.store, PID, *self.prepare(self.review(bounded=True)))
+        self.assertEqual(out["stopped_because"], "Plan complete.")
+        self.assertEqual(self.ask.call_count, 3)
+
+    def test_only_the_selected_sample_can_be_shared_with_the_coder(self):
+        from mod_orchestra import playable_sample
+        from release_fixture import fake_jdk, synthetic_build
+        self.enterContext(fake_jdk())
+        full = self.review(bounded=True)
+        sample = chat.view(self.store, PID)["sample"]
+        self.assertEqual(sample["options"][1], {"through": 2, "summary": "Shard recipe"})
+        playable_sample.decide(self.store, PID, {"action": "split", "revision": sample["revision"], "through": 2})
+        with self.assertRaises(StateError):
+            self.prepare(full)
+        approval = self.review(bounded=True)
+        self.assertEqual(approval["max_runs"], 2)
+        plan_run.run(self.store, PID, *self.prepare(approval))
+        self.assertEqual(self.ask.call_count, 2)
+        for call in self.ask.call_args_list:
+            self.assertNotIn("Ability cooldown", call.args[1])
+        with self.assertRaises(StateError):
+            self.prepare(full, resume=True)
+        self.assertFalse(self.store.approvals(PID))
+        synthetic_build(self.store, PID)
+        sample = chat.view(self.store, PID)["sample"]
+        playable_sample.decide(self.store, PID, {"action": "accept", "confirmed": True, "revision": sample["revision"]})
+        self.assertEqual(self.review(bounded=True)["max_runs"], 7)
+        self.assertEqual(self.ask.call_count, 2)
+        with self.assertRaises(StateError):
+            self.prepare(full)
+
     def test_one_launch_runs_nine_steps_with_unknown_cost_and_no_build(self):
         approved = self.review(bounded=True)
         self.assertEqual(approved["max_runs"], 9)
