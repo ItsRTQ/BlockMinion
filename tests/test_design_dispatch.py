@@ -128,6 +128,24 @@ class DesignDispatch(unittest.TestCase):
         self.assertTrue(result["handoff"]["animate"]["installed"])
 
     @unittest.skipUnless(design_bridge.available(), "Node and bundled Blockbench MCP required")
+    def test_late_completion_failure_preserves_animation_checkpoint_for_retry(self):
+        tid = blocks3d.request_block3d(self.store, self.pid, "moon_ore")["task"]
+        self.run_design(tid, DESIGN)
+        tid = animate.request_animate(self.store, self.pid, "block", "moon_ore",
+            [{"name": "idle", "what": "gently sway"}], escalate=False)["task"]
+        snap = self.ws / animate.latest_request(self.store, self.pid, tid)["snapshot"]
+        original = {p.name: p.read_bytes() for p in snap.iterdir()}
+        action = {"action": "design", "base": "existing", "clips": [clip("idle")]}
+        self.script(action, FINISH)
+        with patch.object(Store, "finish", return_value=False), self.assertRaisesRegex(StateError, "no longer assigned"):
+            dispatch_with_retry(self.store, self.pid, task_id=tid)
+        self.assertFalse(self.store.events_of(self.pid, "ANIMATE_APPLIED"))
+        self.assertEqual({p.name: p.read_bytes() for p in snap.iterdir()}, original)
+        self.store.requeue(tid, "retry after late failure")
+        self.run_design(tid, action)
+        self.assertFalse(snap.exists())
+
+    @unittest.skipUnless(design_bridge.available(), "Node and bundled Blockbench MCP required")
     def test_rejected_install_restores_the_original_and_can_be_requeued(self):
         tid = blocks3d.request_block3d(self.store, self.pid, "moon_ore")["task"]
         self.run_design(tid, DESIGN)

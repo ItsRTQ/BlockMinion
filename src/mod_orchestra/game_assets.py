@@ -10,7 +10,7 @@ import zipfile
 from functools import lru_cache
 from pathlib import Path
 
-from . import build
+from . import build, runtime_storage
 from .broker import run_logged
 from .execution import execution, files_under, safe_path
 from .redact import redact
@@ -391,8 +391,10 @@ def prepare_assets(store: Store, pid: str, approval_id: str) -> dict:
             with (target / "prepare.gradle").open("x", encoding="utf8") as script:
                 script.write(_GUARD)
             log = target / "controller.log"
+            seed = runtime_storage.run_seed(root, target, ASSET_TASK)
             rec = active.run(run_logged, [args["toolchain"]["launcher"], *args["args"]], cwd=root, log=log,
                              env=env, timeout=1800, max_output_bytes=4 * _LOG_LIMIT)
+            runtime_storage.finish_run(store, pid, root, ASSET_TASK, target, seed)
             result.update(exit_code=rec["exit_code"], duration_s=rec["duration_s"])
             _check_cache(root)
             _, current = build._verified(store, pid, held=True)

@@ -1,10 +1,12 @@
 """Isolated updates, using inert build outputs and no external processes."""
 import tempfile
 import unittest
+import zipfile
+import json
 from pathlib import Path
 from unittest.mock import patch
 
-from mod_orchestra import backups, build, update_drafts, workflow
+from mod_orchestra import backups, build, config, update_drafts, workflow
 from mod_orchestra.evidence import record_evidence
 from mod_orchestra.execution import execution
 from mod_orchestra.state import StateError, Store
@@ -34,6 +36,131 @@ class UpdateDrafts(unittest.TestCase):
     def current(self):
         view = update_drafts.view(self.store, self.pid, {})
         return {k: view[k] for k in ("key", "revision")}
+
+    def blocked_discard(self):
+        self.start()
+        root = Path(self.store.project(self.pid)["root"])
+        with patch.object(update_drafts, "_remove", side_effect=PermissionError("sharing violation")):
+            result = update_drafts.discard(self.store, self.pid, **self.current(), confirmed=True)
+        self.assertTrue(result["cleanup_pending"])
+        return root
+
+    def test_locked_discard_retries_only_its_own_files_once(self):
+        release = build.package_jar(self.store, self.pid, **self.selection)
+        saved = self.root / "run/saves/World/level.dat"
+        saved.parent.mkdir(parents=True)
+        saved.write_bytes(b"keep")
+        target = self.blocked_discard()
+        (target / "gradle.properties").unlink()  # Partial progress before a sharing violation.
+        reopened = Store(self.store.path)
+        update_drafts.retry_cleanup(reopened)
+        self.assertFalse(target.parent.exists())
+        self.assertEqual(saved.read_bytes(), b"keep")
+        self.assertEqual(build.package_jar(reopened, self.pid, **self.selection), release)
+        self.assertFalse(reopened.get_global(update_drafts._CLEANUP + target.parent.name))
+        target.mkdir(parents=True)
+        reopened.add_event(self.pid, "controller", "DRAFT_CLEANUP_PENDING", {"key": target.parent.name})
+        update_drafts.retry_cleanup(reopened)
+        self.assertTrue(target.is_dir())
+
+    def test_retry_never_removes_changed_files_links_or_test_worlds(self):
+        for rel in ("gradle.properties", "run/saves/W/level.dat", "extra", "backups/save.zip", "link"):
+            with self.subTest(rel=rel):
+                target = self.blocked_discard()
+                path = target / rel
+                path.parent.mkdir(parents=True, exist_ok=True)
+                if rel == "link":
+                    path.hardlink_to(self.root / "gradle.properties")
+                else:
+                    path.write_bytes(b"keep")
+                update_drafts.retry_cleanup(self.store)
+                self.assertTrue(path.exists())
+                self.assertTrue((target / "gradlew").exists())
+                if rel == "link":
+                    path.unlink()
+
+    def test_retry_defers_until_a_different_active_draft_closes(self):
+        old = self.blocked_discard()
+        self.start()
+        active = Path(self.store.project(self.pid)["root"])
+        update_drafts.retry_cleanup(self.store)
+        self.assertTrue((active / "gradle.properties").is_file())
+        self.assertTrue((old / "gradle.properties").is_file())
+        update_drafts.discard(self.store, self.pid, **self.current(), confirmed=True)
+        update_drafts.retry_cleanup(self.store)
+        self.assertFalse(old.parent.exists())
+
+    def test_scratch_stays_local_during_backup_restore_and_draft_switch(self):
+        probe = self.root / ".mod-orchestra/imports/001/probe/model.png"
+        history = self.root / ".mod-orchestra/previews/001/model.png"
+        for file in (probe, history):
+            file.parent.mkdir(parents=True)
+            file.write_bytes(b"preview")
+        receipt = {"workspace": "original"}
+        with self.store.tx() as con:
+            con.execute("INSERT INTO project_settings VALUES(?,?,?)", (self.pid, "runtime_scratch", json.dumps(receipt)))
+        bid = backups.create(self.store, self.pid)["id"]
+        with zipfile.ZipFile(backups._path(self.pid, bid)) as archive:
+            self.assertFalse(any("/imports/" in name for name in archive.namelist()))
+            self.assertTrue(any("/previews/" in name for name in archive.namelist()))
+            self.assertNotIn(b"runtime_scratch", archive.read("state.json"))
+        self.start()
+        draft = Path(self.store.project(self.pid)["root"])
+        self.assertFalse((draft / probe.relative_to(self.root)).exists())
+        self.assertTrue((draft / history.relative_to(self.root)).exists())
+        self.assertIsNone(self.store.get_setting(self.pid, "runtime_scratch"))
+        update_drafts.discard(self.store, self.pid, **self.current(), confirmed=True)
+        self.assertEqual(self.store.get_setting(self.pid, "runtime_scratch"), receipt)
+        # Legacy archives can restore their original imports into an empty workspace.
+        with zipfile.ZipFile(backups._path(self.pid, bid), "a") as archive:
+            archive.writestr("workspace/.mod-orchestra/imports/001/probe/model.png", b"legacy")
+        workflow.rmtree_long(self.root / backups.IMPORT_SCRATCH)
+        backups.restore(self.store, self.pid, bid)
+        self.assertEqual(probe.read_bytes(), b"legacy")
+        probe.write_bytes(b"newer")
+        backups.restore(self.store, self.pid, bid)
+        self.assertEqual(probe.read_bytes(), b"newer")
+        self.assertEqual(history.read_bytes(), b"preview")
+        self.assertEqual(self.store.get_setting(self.pid, "runtime_scratch"), receipt)
+
+    def test_invalid_cleanup_receipt_cannot_interrupt_startup_or_delete_files(self):
+        target = self.blocked_discard()
+        name = update_drafts._CLEANUP + target.parent.name
+        record = self.store.get_global(name)
+        record["files"] = []
+        self.store.set_global(name, record)
+        update_drafts.retry_cleanup(self.store)
+        self.assertTrue((target / "gradle.properties").exists())
+        self.assertIsNone(self.store.get_global(name))
+
+    def test_imports_case_variant_uses_platform_path_equality_through_restore(self):
+        variant = self.root / ".mod-orchestra/Imports"
+        distinct = variant != self.root / backups.IMPORT_SCRATCH
+        variant.mkdir(exist_ok=True)
+        marker = variant / "keep.txt"
+        marker.write_bytes(b"original")
+        bid = backups.create(self.store, self.pid)["id"]
+        self.start()
+        draft = Path(self.store.project(self.pid)["root"])
+        self.assertEqual((draft / marker.relative_to(self.root)).exists(), distinct)
+        update_drafts.discard(self.store, self.pid, **self.current(), confirmed=True)
+        marker.write_bytes(b"updated")
+        undo = backups.restore(self.store, self.pid, bid)["undo"]
+        self.assertEqual(marker.read_bytes(), b"original" if distinct else b"updated")
+        backups.restore(self.store, self.pid, undo)
+        self.assertEqual(marker.read_bytes(), b"updated")
+
+    def test_failed_atomic_write_only_cleans_its_own_temp(self):
+        path = self.root.parent / "sample.json"
+        sibling = path.with_suffix(".json.tmp")
+        sibling.write_bytes(b"other")
+        path.write_bytes(b"old")
+        before = set(path.parent.iterdir())
+        with patch.object(config.os, "replace", side_effect=PermissionError), self.assertRaises(PermissionError):
+            config.save_json(path, {"new": True})
+        self.assertEqual(path.read_bytes(), b"old")
+        self.assertEqual(sibling.read_bytes(), b"other")
+        self.assertEqual(set(path.parent.iterdir()), before)
 
     def gates(self):
         return {row["id"].split(":")[1]: (row["state"], row["evidence_json"])

@@ -11,7 +11,8 @@ PREVIEW_SUFFIXES = ("_rest.png", "_walk.png", "_face.png", "_front.png", "_iso.p
 
 
 from .references import list_references
-from .modeledit import current_bones, pending_edit
+from .modeledit import current_bones, pending_edit, retire_edit
+from .model_storage import preview_paths
 
 
 def _installed_clips(root: Path, pid: str, mid: str) -> list[str] | None:
@@ -38,6 +39,17 @@ def model_gallery(store: Store, pid: str) -> list[dict]:
     from .mob_registration import revisions
     spec_obj = read_spec(proj["spec"])
     registration_revisions = revisions(store, proj, spec_obj)
+    from .models import _safe_dirname
+    hist = root / ".mod-orchestra" / "previews"
+    runs = {r["id"]: r for r in store.runs(pid)} if hist.is_dir() else {}
+    archives = {}
+    if hist.is_dir():
+        for event in store.events_of(pid, "MODEL_INSTALLED"):
+            data = event["payload"]
+            if "archive" in data:
+                archives[_safe_dirname(data["run"])] = data
+    legacy = sorted((d for d in hist.iterdir() if d.name not in archives),
+                    key=lambda d: runs.get(d.name, {}).get("created_at") or d.stat().st_mtime) if hist.is_dir() else []
     out = []
     for m in proj["spec"].get("mobs", []):
         mid = m["identifier"]
@@ -45,15 +57,18 @@ def model_gallery(store: Store, pid: str) -> list[dict]:
         task = next((t for t in store.tasks(pid) if t["id"] == f"{pid}:MODEL:{mid}"), None)
         feedback = [e["payload"] for e in store.events(pid, 200) if e["kind"] == "MODEL_FEEDBACK" and e["payload"].get("mob") == mid]
         versions = []
-        hist = root / ".mod-orchestra" / "previews"
-        if hist.is_dir():
-            runs = {r["id"]: r for r in store.runs(pid)}
-            for d in sorted(hist.iterdir(), key=lambda d: runs.get(d.name, {}).get("created_at") or d.stat().st_mtime):   # imports have no run
-                files = sorted(f.name for f in d.glob(f"{mid}*.png"))
-                if files:
-                    r = runs.get(d.name, {})
-                    versions.append({"run": d.name, "created_at": r.get("created_at"), "cost_usd": r.get("cost_usd"),
-                                     "previews": [f".mod-orchestra/previews/{d.name}/{n}" for n in files]})
+        for d in legacy:
+            files = [f.relative_to(root) for f in d.glob(f"{mid}*.png")]
+            if files:
+                r = runs.get(d.name, {})
+                versions.append({"run": d.name, "created_at": r.get("created_at"), "cost_usd": r.get("cost_usd"),
+                                 "previews": preview_paths(root, files)})
+        for key, data in archives.items():
+            if data["mob"] != mid:
+                continue
+            r = runs.get(data["run"], {})
+            versions.append({"run": key, "created_at": r.get("created_at"), "cost_usd": r.get("cost_usd"),
+                             "previews": preview_paths(root, data["archive"])})
         out.append({"mob": mid, "identifier": mid, "body_plan": m.get("body_plan") or "quadruped", "label": m["label"], "behavior": m["behavior"], "versions": versions, "drops": m.get("drops", []), "scale": float(m.get("scale") or 1.0),
                     "bones": current_bones(store, pid, mid), "modification": _pending_view(store, pid, mid),
                     "bbmodel": (models / f"{mid}.bbmodel").is_file(), "geo": (models / f"{mid}.geo.json").is_file(),
@@ -137,9 +152,11 @@ def give_model_feedback(store: Store, pid: str, mob: str, text: str = "", *, sco
     if task is None:
         raise StateError(f"No MODEL task for {mob}; plan the project first")
     from .dispatch import provider_for
+    previous = pending_edit(store, pid, mob)
     store.add_event(pid, "user", "MODEL_FEEDBACK", {"mob": mob, "text": text if skin_revision else text[:600],
                     "task": task_id, "scope": scope, "take": take, "mood": mood,
                     **({"skin_revision": skin_revision, "design_provider": provider_for(store).name} if skin_revision else {})})
+    retire_edit(store, pid, previous)
     if task["state"] == "DONE":
         with store.tx() as con:
             con.execute("UPDATE tasks SET state='READY',version=version+1,lease_owner=NULL,lease_expiry=NULL,attempt=attempt+1 WHERE id=?", (task_id,))

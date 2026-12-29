@@ -28,11 +28,12 @@ from .validation import InputError
 
 BACKUPS = HOME / "backups"
 LEFT_OUT = (".gradle", "build", "run")          # top-level folders of a workspace that a backup neither takes nor replaces
+IMPORT_SCRATCH = Path(".mod-orchestra/imports")  # use platform path equality for this legacy staging area
 FORMAT = 1
 MAX_NOTE = 200
 BY_PROJECT = ("events", "tasks", "approvals", "evidence", "runs", "project_settings", "feature_cards", "chat")
 BY_TASK = {"task_instructions": ("task_id",), "task_edges": ("predecessor", "successor")}
-LIVE_SETTINGS = {"execution_lock", "update_pair", "update_draft", "update_snapshot"}
+LIVE_SETTINGS = {"execution_lock", "update_pair", "update_draft", "update_snapshot", "runtime_scratch"}
 
 
 def _folder(pid: str) -> Path:
@@ -45,14 +46,15 @@ def _busy(store: Store, pid: str) -> None:
         raise StateError(f"A worker is running ({running[0]}): wait for it to finish, its files are being written")
 
 
-def _rows(store: Store, pid: str) -> dict:
+def _rows(store: Store, pid: str, *, for_update: bool = False) -> dict:
     """Every row of the project, by table. Columns are kept by name, so a later version of the tool can tell what it is given."""
     out: dict[str, list[dict]] = {}
     with store.tx() as con:
         out["projects"] = [dict(r) for r in con.execute("SELECT * FROM projects WHERE id=?", (pid,))]
         for table in BY_PROJECT:
             out[table] = [dict(r) for r in con.execute(f"SELECT * FROM {table} WHERE project_id=? ORDER BY rowid", (pid,))]
-        out["project_settings"] = [r for r in out["project_settings"] if r["key"] not in LIVE_SETTINGS]
+        excluded = LIVE_SETTINGS - {"runtime_scratch"} if for_update else LIVE_SETTINGS
+        out["project_settings"] = [r for r in out["project_settings"] if r["key"] not in excluded]
         for table, cols in BY_TASK.items():
             where = " OR ".join(f"{c} IN (SELECT id FROM tasks WHERE project_id=?)" for c in cols)
             out[table] = [dict(r) for r in con.execute(f"SELECT * FROM {table} WHERE {where} ORDER BY rowid", (pid,) * len(cols))]
@@ -62,11 +64,17 @@ def _rows(store: Store, pid: str) -> dict:
 def _files(root: Path):
     if not root.is_dir():
         return
-    for path in sorted(root.rglob("*")):
-        rel = path.relative_to(root)
-        if rel.parts[0] in LEFT_OUT or not path.is_file() or path.is_symlink():
-            continue
-        yield path, rel.as_posix()
+    folders = [root]
+    while folders:
+        for path in sorted(folders.pop().iterdir()):
+            rel = path.relative_to(root)
+            if rel.as_posix().casefold() in LEFT_OUT or rel == IMPORT_SCRATCH:
+                continue
+            safe_path(root, rel)
+            if path.is_dir():
+                folders.append(path)
+            else:
+                yield path, rel.as_posix()
 
 
 def create(store: Store, pid: str, note: str = "", *, automatic: bool = False) -> dict:
@@ -88,7 +96,7 @@ def _create_locked(store: Store, pid: str, note: str, *, automatic: bool) -> dic
     target, partial = folder / f"{bid}.zip", folder / f"{bid}.zip.part"
     count = size = 0
     manifest = {"format": FORMAT, "id": bid, "project": pid, "name": project["name"], "status": project["status"], "note": note,
-                "automatic": automatic, "created_at": time.time(), "left_out": list(LEFT_OUT)}
+                "automatic": automatic, "created_at": time.time(), "left_out": [*LEFT_OUT, IMPORT_SCRATCH.as_posix()]}
     try:
         with zipfile.ZipFile(partial, "w", zipfile.ZIP_DEFLATED) as z:
             for path, rel in _files(root):
@@ -155,7 +163,13 @@ def _put_back(con, pid: str, rows: dict, *, discard_update: bool = False) -> Non
     lock = con.execute("SELECT value_json FROM project_settings WHERE project_id=? AND key='execution_lock'", (pid,)).fetchone()
     if not lock or json.loads(lock[0])["operation"] != ("discard_update" if discard_update else "restore"):
         raise StateError("A restore requires the project execution lock.")
-    rows["project_settings"] = [r for r in rows.get("project_settings", []) if r["key"] not in LIVE_SETTINGS]
+    # Runtime receipts belong to the local workspace. A backup can never supply them.
+    excluded = LIVE_SETTINGS - {"runtime_scratch"} if discard_update else LIVE_SETTINGS
+    rows["project_settings"] = [r for r in rows.get("project_settings", []) if r["key"] not in excluded]
+    if not discard_update:
+        local = con.execute("SELECT * FROM project_settings WHERE project_id=? AND key='runtime_scratch'", (pid,)).fetchone()
+        if local:
+            rows["project_settings"].append(dict(local))
     rows["evidence"] = [r for r in rows.get("evidence", []) if r["level"] != "UPDATE_REHEARSAL"]
     for approval in rows.get("approvals", []):
         if approval["state"] in ("PENDING", "GRANTED"):
@@ -199,6 +213,11 @@ def _restore_locked(store: Store, pid: str, bid: str) -> dict:
             rel = Path(n[len("workspace/"):])
             if rel.anchor or ":" in str(rel) or ".." in rel.parts or not rel.parts or rel.parts[0].casefold() in LEFT_OUT:
                 raise StateError(f"This backup holds a path it should not ({n})")
+        # An old ZIP can still supply its original import folder. Never replace
+        # an existing one, since the new safety backup intentionally excludes it.
+        preserve_imports = safe_path(root, IMPORT_SCRATCH).exists()
+        if preserve_imports:
+            names = [n for n in names if not Path(n[len("workspace/"):]).is_relative_to(IMPORT_SCRATCH)]
         safety = _create_locked(store, pid, f"before restoring {bid}", automatic=True)
         staging = _folder(pid) / f".restoring-{bid}"
         if staging.exists():
@@ -213,11 +232,22 @@ def _restore_locked(store: Store, pid: str, bid: str) -> dict:
                 _put_back(con, pid, rows)
             root.mkdir(parents=True, exist_ok=True)
             for entry in list(root.iterdir()):
-                if entry.name in LEFT_OUT:
+                if entry.name.casefold() in LEFT_OUT:
+                    continue
+                if entry == root / IMPORT_SCRATCH.parent and preserve_imports:
+                    # Keep any pre-existing legacy imports outside the restore boundary.
+                    for item in entry.iterdir():
+                        if item != root / IMPORT_SCRATCH:
+                            shutil.rmtree(item) if item.is_dir() else item.unlink()
                     continue
                 shutil.rmtree(entry) if entry.is_dir() and not entry.is_symlink() else entry.unlink()
             for entry in (list(staging.iterdir()) if staging.is_dir() else []):
-                shutil.move(str(entry), str(root / entry.name))
+                destination = root / entry.name
+                if destination == root / IMPORT_SCRATCH.parent and destination.is_dir():
+                    for item in entry.iterdir():
+                        shutil.move(str(item), str(destination / item.name))
+                else:
+                    shutil.move(str(entry), str(destination))
         finally:
             shutil.rmtree(staging, ignore_errors=True)
     store.add_event(pid, "user", "BACKUP_RESTORED", {"backup": bid, "files": len(names), "undo": safety["id"]})

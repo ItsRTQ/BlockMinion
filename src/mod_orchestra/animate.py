@@ -15,11 +15,10 @@ from __future__ import annotations
 
 import json
 import re
-import shutil
-import time
 from collections import Counter
 from pathlib import Path
 
+from . import model_storage
 from .state import Store, StateError
 from .validation import InputError
 
@@ -119,9 +118,26 @@ finish, then re-export the animations (and the geometry, if you regrouped) with 
 """
 
 
-def request_animate(store: Store, pid: str, kind: str, ident: str, anims: list, remove: list | None = None, notes: str = "", *, escalate: bool = True) -> dict:
+def request_animate(store: Store, pid: str, kind: str, ident: str, anims: list, remove: list | None = None,
+                    notes: str = "", *, escalate: bool = True, replace_task: str | None = None) -> dict:
     """USER-ONLY: ask the designer for animations on an existing model; geometry and texture stay locked. A moment the code does not
     have yet goes to the coder first (a change request on the thing's card) and the designer's task waits behind it."""
+    from .conversation import ConversationTransaction
+    with store.tx() as con:
+        local = ConversationTransaction(store, con)
+        result = _request_animate(local, pid, kind, ident, anims, remove, notes, escalate)
+        if replace_task:
+            req = latest_request(local, pid, replace_task)
+            if (not req or (req["kind"], req["ident"]) != (kind, ident)
+                    or not con.execute("UPDATE tasks SET state='CANCELLED',version=version+1 WHERE id=? AND project_id=? AND state='FAILED'",
+                                       (replace_task, pid)).rowcount):
+                raise StateError("Only a failed animation request for this asset can be replaced.")
+            retire_cancelled(local, pid, replace_task)
+            store.event(con, pid, "user", "ANIMATION_REPLACED", {"previous": replace_task, "task": result["task"]})
+        return result
+
+
+def _request_animate(store, pid, kind, ident, anims, remove, notes, escalate):
     from .models import user_words
     from . import escalate as _esc
     if kind not in KINDS:
@@ -138,11 +154,6 @@ def request_animate(store: Store, pid: str, kind: str, ident: str, anims: list, 
         plan.append({"task": first_task, "role": "coder", "why": "the code has no moment for " + ", ".join(a["name"] for a in missing) + ": it is made first and emitted"})
     folder, stem = _files(store, pid, kind, ident)
     ws = Path(store.project(pid)["root"])
-    stamp = time.strftime("%Y%m%d-%H%M%S", time.gmtime())
-    snap = ws / ".mod-orchestra/animate" / kind / ident / stamp
-    snap.mkdir(parents=True, exist_ok=True)
-    for e in ("geo.json", "animation.json", "png"):
-        shutil.copyfile(folder / f"{stem}.{e}", snap / f"before.{e}")
     base = f"{pid}:ANIMATE:{kind}:{ident}"
     n = sum(1 for t in store.tasks(pid) if t["id"] == base or t["id"].startswith(base + ":")) + 1
     task_id = base if n == 1 else f"{base}:{n}"
@@ -174,8 +185,10 @@ def request_animate(store: Store, pid: str, kind: str, ident: str, anims: list, 
     with store.tx() as con:
         con.execute("INSERT OR REPLACE INTO task_instructions(task_id, text) VALUES(?,?)", (task_id, "\n".join(lines)))
     # relative to the project: events hide the user's home directory, so an absolute path under it (Windows) would not read back
-    store.add_event(pid, "user", "ANIMATE_REQUESTED", {"task": task_id, "kind": kind, "ident": ident, "anims": anims, "remove": rm,
-                                                       "snapshot": str(snap.relative_to(ws)).replace("\\", "/"), "after": first_task})
+    files = {f"before.{e}": folder / f"{stem}.{e}" for e in ("geo.json", "animation.json", "png")}
+    with model_storage.baseline(store, ws, Path(".mod-orchestra/animate") / kind / ident, files) as (snap, hashes):
+        store.add_event(pid, "user", "ANIMATE_REQUESTED", {"task": task_id, "kind": kind, "ident": ident, "anims": anims, "remove": rm,
+                                                            "snapshot": snap.as_posix(), "baseline": hashes, "after": first_task})
     return {"task": task_id, "kind": kind, "ident": ident, "anims": [a["name"] for a in anims], "plan": plan, "first": first_task or task_id,
             "next": {"action": "dispatch", "payload": {"task": first_task or task_id}}}
 
@@ -251,6 +264,20 @@ def shape_changes(before_geo: dict, after_geo: dict, before_png: bytes, after_pn
 def latest_request(store: Store, pid: str, task_id: str) -> dict | None:
     return next((e["payload"] for e in reversed(store.events_of(pid, "ANIMATE_REQUESTED"))
                  if e["payload"].get("task") == task_id), None)
+
+
+def retire_cancelled(store, pid, task_id):
+    """Run inside the cancellation transaction so a failed skip keeps its checkpoint."""
+    if ":ANIMATE:" not in task_id:
+        return
+    req = latest_request(store, pid, task_id)
+    if req:
+        _retire_request(store, pid, req)
+
+
+def _retire_request(store, pid, req):
+    model_storage.release(store, Path(store.project(pid)["root"]), Path(".mod-orchestra/animate") / req["kind"] / req["ident"],
+                          Path(req["snapshot"]).name, req)
 
 
 def whens(store: Store, pid: str, kind: str, ident: str) -> dict[str, str]:
@@ -340,6 +367,7 @@ def install_animate(store: Store, pid: str, task_id: str, *, run_id: str, actor:
         coder = out.get("anim_task")
     store.add_event(pid, "controller", "ANIMATE_APPLIED", {"task": task_id, "kind": kind, "ident": ident, "anims": [a["name"] for a in req["anims"]],
                                                            "coder_task": coder})
+    _retire_request(store, pid, req)
     return {"installed": out.get("installed", []), "coder_task": coder, "kind": kind, "ident": ident}
 
 

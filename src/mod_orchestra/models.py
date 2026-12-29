@@ -15,6 +15,7 @@ import shutil
 from pathlib import Path
 
 from .fabric import accept_changes
+from .model_storage import archive, replace_bytes
 from .state import Store, StateError
 from .validation import InputError
 
@@ -250,15 +251,16 @@ def install_model(store: Store, pid: str, mob_id: str, *, run_id: str, actor: st
         else:
             shutil.copyfile(ws / info["files"][key], dst)
     changed = [str(t.relative_to(ws)).replace("\\", "/") for t in targets.values()]
-    # Keep this run's previews + texture so the UI can show versions after feedback rounds.
-    history = ws / ".mod-orchestra" / "previews" / _safe_dirname(run_id)
-    history.mkdir(parents=True, exist_ok=True)
-    for png in sorted((ws / MODEL_DIR).glob(f"{mob_id}_*.png")) + [ws / info["files"]["png"]]:
-        shutil.copyfile(png, history / png.name)
-    for key in ("bbmodel", "geo", "anim"):   # the whole model, not only its pictures: a version can be compared or brought back
-        shutil.copyfile(ws / info["files"][key], history / Path(info["files"][key]).name)
+    from .modeledit import pending_edit, retire_edit
+    previous = pending_edit(store, pid, mob_id)
+    # Record the full version, including references to unchanged historical assets.
+    files = sorted((ws / MODEL_DIR).glob(f"{mob_id}_*.png"))
+    files += [ws / info["files"][key] for key in ("png", "bbmodel", "geo", "anim")]
+    archived = archive(ws, _safe_dirname(run_id), {p.name: p for p in files}, store)
     accepted = accept_changes(ws, run_id=run_id, actor=actor, changed=changed)
-    store.add_event(pid, "controller", "MODEL_INSTALLED", {"mob": mob_id, "run": run_id, **{k: v for k, v in info.items() if k != "files"}})
+    store.add_event(pid, "controller", "MODEL_INSTALLED", {"mob": mob_id, "run": run_id, "archive": archived,
+                                                            **{k: v for k, v in info.items() if k != "files"}})
+    retire_edit(store, pid, previous)
     return info | {"installed": changed, "accepted": accepted["accepted"], "source": info["files"]["bbmodel"]}
 
 
@@ -488,7 +490,6 @@ def stage_pixels(workspace: Path, folder: str, expected: dict, pixels: dict | No
     if pixels is None:
         return
     from .skin import encode_png
-    from tempfile import NamedTemporaryFile
     if not isinstance(pixels, dict) or not pixels or pixels.keys() != expected.keys() or folder not in ("art", "sprites"):
         raise InputError("Return a pixel grid for each requested texture and no others.")
     root = workspace.resolve()
@@ -513,12 +514,7 @@ def stage_pixels(workspace: Path, folder: str, expected: dict, pixels: dict | No
         staged[target / f"{name}.png"] = encode_png(w, h, b"".join(colors[c] for row in rows for c in row))
     target.mkdir(parents=True, exist_ok=True)
     for dest, data in staged.items():
-        with NamedTemporaryFile(dir=target, delete=False) as tmp:
-            tmp.write(data)
-        try:
-            Path(tmp.name).replace(dest)
-        finally:
-            Path(tmp.name).unlink(missing_ok=True)
+        replace_bytes(dest, data)
 
 
 SPRITES_INSTRUCTIONS = """
@@ -712,13 +708,12 @@ def install_sprites(store: Store, pid: str, task_id: str, identifiers: list[str]
         raise InputError("no sprite passed validation: " + "; ".join(f"{k}: {v}" for k, v in rejected.items()))
     accepted = accept_changes(ws, run_id=run_id, actor=actor, changed=installed)
     sheet = ws / "models" / "sprites" / "contact_sheet.png"
-    history = ws / ".mod-orchestra" / "previews" / _safe_dirname(run_id); history.mkdir(parents=True, exist_ok=True)
-    if sheet.is_file():
-        shutil.copyfile(sheet, history / "sprites_contact_sheet.png")
+    archived = archive(ws, _safe_dirname(run_id), {"sprites_contact_sheet.png": sheet}, store)[0] if sheet.is_file() else None
     from .dispatch import _source_changed, _reopen_build
     _source_changed(store, pid); _reopen_build(store, pid)
-    store.add_event(pid, "controller", "SPRITES_INSTALLED", {"task": task_id, "run": run_id, "installed": installed, "rejected": rejected})
-    return {"installed": installed, "rejected": rejected, "accepted": accepted["accepted"], "contact_sheet": f".mod-orchestra/previews/{_safe_dirname(run_id)}/sprites_contact_sheet.png" if sheet.is_file() else None}
+    store.add_event(pid, "controller", "SPRITES_INSTALLED", {"task": task_id, "run": run_id, "installed": installed,
+                                                             "rejected": rejected, "contact_sheet": archived})
+    return {"installed": installed, "rejected": rejected, "accepted": accepted["accepted"], "contact_sheet": archived}
 
 
 # ---------------------------------------------------------------------------------------------
@@ -792,9 +787,7 @@ def install_armor_design(store: Store, pid: str, task_id: str, material: str, *,
     out = install_sprites(store, pid, task_id, [], run_id=run_id, actor=actor, armor_materials=[material])
     if not out["installed"]:
         raise InputError("no armor layer passed validation: " + "; ".join(f"{k}: {v}" for k, v in out["rejected"].items()))
-    history = ws / ".mod-orchestra" / "previews" / _safe_dirname(run_id); history.mkdir(parents=True, exist_ok=True)
-    for r in renders:
-        shutil.copyfile(r, history / r.name)
-    out["previews"] = [f".mod-orchestra/previews/{_safe_dirname(run_id)}/{r.name}" for r in renders]
-    store.add_event(pid, "controller", "ARMOR_INSTALLED", {"task": task_id, "run": run_id, "material": material, "installed": out["installed"], "rejected": out["rejected"]})
+    out["previews"] = archive(ws, _safe_dirname(run_id), {r.name: r for r in renders}, store)
+    store.add_event(pid, "controller", "ARMOR_INSTALLED", {"task": task_id, "run": run_id, "material": material,
+                                                           "installed": out["installed"], "rejected": out["rejected"], "archive": out["previews"]})
     return out

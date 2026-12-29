@@ -248,7 +248,8 @@ class ClaudeCodeCommand(unittest.TestCase):
             import os; os.environ.pop("CRAFTCTL_CLAUDE_BIN", None)
             prov = ClaudeCodeProvider()
             with self.assertRaisesRegex(StateError, "not found on PATH"):
-                prov.run(TaskEnvelope("p", "t", "coder", "t", Path("."), ""), Path(tempfile.mkdtemp()) / "l.log")
+                home = self.enterContext(tempfile.TemporaryDirectory())
+                prov.run(TaskEnvelope("p", "t", "coder", "t", Path("."), ""), Path(home) / "l.log")
 
 
 if __name__ == "__main__":

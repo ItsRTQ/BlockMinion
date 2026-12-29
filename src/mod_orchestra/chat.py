@@ -781,12 +781,20 @@ def skip_step(store: Store, pid: str, step: int, *, revision=None) -> dict:
                     raise StateError("Wait for the designer before skipping this step.")
                 store.event(con, pid, "user", "MODEL_EDIT_CANCELLED",
                             {"mob": mob, "edit": binding["edit"], "request": binding["event"], "restored": restored})
+                if latest["kind"] == "MODEL_EDIT_REQUESTED":
+                    from .modeledit import retire_edit
+                    retire_edit(ConversationTransaction(store, con), pid, latest["payload"])
             related = [tid for a in launched["applied"] for tid in a["tasks"] if tid != shared]
             con.executemany("DELETE FROM task_edges WHERE predecessor=? AND successor=?",
                             [(shared, tid) for tid in related] + [(tid, shared) for tid in related])
         if ids:
             con.execute(f"DELETE FROM task_edges WHERE predecessor IN ({marks})", ids)
-            con.execute(f"UPDATE tasks SET state='CANCELLED',version=version+1,lease_owner=NULL,lease_expiry=NULL WHERE id IN ({marks}) AND state!='DONE'", ids)
+            cancelled = con.execute(f"UPDATE tasks SET state='CANCELLED',version=version+1,lease_owner=NULL,lease_expiry=NULL "
+                                    f"WHERE id IN ({marks}) AND state!='DONE' RETURNING id", ids).fetchall()
+            from .animate import retire_cancelled
+            from .conversation import ConversationTransaction
+            for task in cancelled:
+                retire_cancelled(ConversationTransaction(store, con), pid, task["id"])
         store.event(con, pid, "user", "PLAN_STEP_SKIPPED", {"step": step, "tasks": ids})
     store.refresh_ready(pid)
     store.set_setting(pid, PLAN_KEY, plan | {"launched": launched | {"user_skipped": sorted(set(launched.get("user_skipped") or []) | {step})}}, actor="user")

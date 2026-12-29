@@ -299,9 +299,8 @@ def install_block3d(store: Store, pid: str, task_id: str, ident: str, *, run_id:
     changed = [str(t.relative_to(ws)).replace("\\", "/") for t in targets.values()]
     written, coder = wire(store, pid, ident, idle=info["animated"], actions=info["actions"])
     changed += written
-    history = ws / ".mod-orchestra" / "previews" / _safe_dirname(run_id); history.mkdir(parents=True, exist_ok=True)
-    for r in info["renders"]:
-        shutil.copyfile(ws / r, history / Path(r).name)
+    from .model_storage import archive
+    archive(ws, _safe_dirname(run_id), {Path(r).name: ws / r for r in info["renders"]}, store)
     accepted = accept_changes(ws, run_id=run_id, actor=actor, changed=sorted(set(changed)))
     tasks = {t["id"]: t for t in store.tasks(pid)}
     wire_task = anim_task = None

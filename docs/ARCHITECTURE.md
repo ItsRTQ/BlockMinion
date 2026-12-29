@@ -1,5 +1,18 @@
 # Architecture: implemented foundation versus target
 
+## Project storage and recovery
+
+BlockMinion edits the active project in place. Starting a version update creates an isolated draft so the saved release remains available. New backups and drafts omit build outputs, runtime folders, Gradle caches and legacy import scratch. Existing backup ZIPs remain independent recovery points.
+
+- **Designer.** Imports validate in temporary storage. [Model storage](../src/mod_orchestra/model_storage.py) keeps editable files separate from history. Identical historical files can share a path. A pending edit keeps its baseline for retry. Cleanup checks the recorded contents and follows the transaction outcome.
+- **Build.** [Runtime storage](../src/mod_orchestra/runtime_storage.py) temporarily protects a release JAR whose bytes match the last controller build. If a rebuild loses the JAR, the controller can recover the bytes. A failed attempt still blocks Test and Package. Unexpected replacement files stay untouched.
+- **Test.** Each approval gets a fresh run path. The controller retains the newest diagnostic per operation and checks recorded file identities and contents before retiring earlier scratch. A world, an unrecognized entry, or a modified file protects its run. Backups cannot grant permission to clean local runs.
+- **Discard.** [Update drafts](../src/mod_orchestra/update_drafts.py) records which files were present at explicit discard. If removal is interrupted, UI startup can retry unchanged disposable remnants. It skips protected content and workspaces in use. A folder name alone grants no authority to delete it.
+
+For manual imports, the controller snapshots the four model files, installed exports and generation manifest locally before replacement. It stops before writing if any existing file to be preserved exceeds 16 MiB. This limit bounds recovery memory. Provider requests retain their separate input restrictions. A failed import rolls back the live files and new history entries while keeping earlier shared previews available.
+
+Generation checks a staging directory's identity, manifest, wrapper and file hashes before sweeping an abandoned installation. Unverified and modified directories are left for review. The UI test harness gives each server a disposable home and removes it after the server exits.
+
 ## Trying a sample before expansion
 
 [playable_sample.py](../src/mod_orchestra/playable_sample.py) derives choices from a validated chat plan. A cut may neither split an outcome nor separate a research step from its consumer. The creator selects a prefix by its last step. A long plan (more than eight steps) or a request for a sample puts this choice first. The latest explicit English or Spanish sample preference in the creator’s exchange follows the proposal through revisions and restore. Older plans can recover it from the matching chat turn. This only changes the presentation of valid choices. It never approves or launches work.

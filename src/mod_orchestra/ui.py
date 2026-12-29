@@ -652,13 +652,9 @@ def serve(store: Store, port: int = 8765) -> None:
                                     or design_target(prior) != (kind, ident)):
                                 raise StateError("Only a failed animation request for this asset can be replaced.")
                             check_design_revision(pid, prior, payload)
-                        out = request_animate(store, pid, kind, ident, list(payload.get("anims") or []),
-                                              [str(r) for r in payload.get("remove") or []], str(payload.get("notes", "")))
-                        if prior:
-                            with store.tx() as con:
-                                con.execute("UPDATE tasks SET state='CANCELLED',version=version+1 WHERE id=? AND state='FAILED'", (prior,))
-                                store.event(con, pid, "user", "ANIMATION_REPLACED", {"previous": prior, "task": out["task"]})
-                        return out
+                        return request_animate(store, pid, kind, ident, list(payload.get("anims") or []),
+                                               [str(r) for r in payload.get("remove") or []], str(payload.get("notes", "")),
+                                               replace_task=prior)
                     if op == "reinstall-3d":
                         from .model3d import reinstall_item3d
                         return reinstall_item3d(store, pid, str(payload.get("item", "")))
@@ -906,6 +902,7 @@ def serve(store: Store, port: int = 8765) -> None:
                 self.response({"error": str(exc)}, 400)
 
     with ThreadingHTTPServer(("127.0.0.1", port), Handler) as server:
+        update_drafts.retry_cleanup(store)
         url = f"{origin}/#{token}"
         print("Local app URL: " + url, flush=True)
         print("Access token is stored only in this process. Close the terminal to stop the server.", flush=True)

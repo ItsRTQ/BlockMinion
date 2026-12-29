@@ -18,10 +18,13 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+import secrets
 import shutil
+import tempfile
 import time
 from pathlib import Path
 
+from .model_storage import archive
 from .state import Store, StateError
 from .validation import InputError
 
@@ -657,9 +660,14 @@ def hold_previews(store: Store, pid: str, ident: str, model: dict, display_block
         rig = json.loads((playeranim.RIG / "player.bbmodel").read_text(encoding="utf8"))
         for ctx, tag in (("thirdperson_righthand", "hand"), ("firstperson_righthand", "firstperson")):
             comp = preview.compose(rig, model, display_block, context=ctx, arm_x_rot=preview.ARM_POSE.get(style, -18.0) if ctx.startswith("third") else 0.0)
-            bb = ws / folder / f"{ident}_{tag}_preview.bbmodel"; png = ws / folder / f"{ident}_{tag}_preview.png"
-            bb.write_text(json.dumps(comp), encoding="utf8")
-            preview.render(bb, png, ["front", "right", "top", "iso"] if ctx.startswith("third") else ["front", "right", "top", "iso"], 220)
+            from .execution import safe_path
+            png = safe_path(ws, Path(folder) / f"{ident}_{tag}_preview.png")
+            with tempfile.TemporaryDirectory(dir=png.parent) as scratch:
+                bb = Path(scratch) / "pose.bbmodel"
+                bb.write_text(json.dumps(comp), encoding="utf8")
+                rendered = Path(scratch) / "pose.png"
+                preview.render(bb, rendered, ["front", "right", "top", "iso"], 220)
+                rendered.replace(png)
             out.append(str(png.relative_to(ws)).replace("\\", "/"))
     except Exception as exc:   # a preview is help, not a gate
         store.add_event(pid, "controller", "HOLD_PREVIEW_FAILED", {"item": ident, "error": str(exc)[:200]})
@@ -696,11 +704,9 @@ def install_item3d(store: Store, pid: str, task_id: str, ident: str, *, run_id: 
     wired = wire(store, pid, ident, handheld=cand[ident]["handheld"], animated=info["animated"], actions=info["actions"], hold=hold, display_block=display_block)
     changed += wired["written"]
     info["hold_previews"] = hold_previews(store, pid, ident, model, display_block, hold["style"])
-    history = ws / ".mod-orchestra" / "previews" / _safe_dirname(run_id); history.mkdir(parents=True, exist_ok=True)
-    for r in info["renders"] + info["hold_previews"]:
-        shutil.copyfile(ws / r, history / Path(r).name)
-    for k in ("bbmodel", "geo", "anim", "png"):
-        shutil.copyfile(ws / info["files"][k], history / Path(info["files"][k]).name)
+    images = info["renders"] + info["hold_previews"]
+    files = images + [info["files"][k] for k in ("bbmodel", "geo", "anim", "png")]
+    archived = archive(ws, _safe_dirname(run_id), {Path(r).name: ws / r for r in files}, store)
     accepted = accept_changes(ws, run_id=run_id, actor=actor, changed=sorted(set(changed)))
     wire_task = None
     if wired["coder"]:
@@ -725,9 +731,9 @@ def install_item3d(store: Store, pid: str, task_id: str, ident: str, *, run_id: 
     _source_changed(store, pid); _reopen_build(store, pid)
     store.add_event(pid, "controller", "ITEM3D_INSTALLED", {"actions": info["actions"], "anim_task": anim_task, "hold": hold, "hold_notes": hold_notes,
                                                             "zfight_fixed": len(info.get("zfight") or [])} |  {"item": ident, "task": task_id, "run": run_id, "cubes": info["cubes"], "animated": info["animated"],
-                                                            "wire_task": wire_task})
+                                                            "wire_task": wire_task, "archive": archived})
     return info | {"installed": changed, "accepted": accepted["accepted"], "wire_task": wire_task, "anim_task": anim_task,
-                   "previews": [f".mod-orchestra/previews/{_safe_dirname(run_id)}/{Path(r).name}" for r in info["renders"] + info["hold_previews"]]}
+                   "previews": archived[:len(images)]}
 
 
 def actions_brief(package: str, ident: str, actions: list[str], idle: bool, whens: dict | None = None, loops: list | None = None,
@@ -926,9 +932,7 @@ def install_proj3d(store: Store, pid: str, task_id: str, ident: str, *, run_id: 
     index["projectiles"] = sorted(set(index.get("projectiles", [])) | {ident})
     index_f.parent.mkdir(parents=True, exist_ok=True); index_f.write_text(json.dumps(index, indent=2) + "\n", encoding="utf8")
     changed += written + [str(index_f.relative_to(ws)).replace("\\", "/")]
-    history = ws / ".mod-orchestra" / "previews" / _safe_dirname(run_id); history.mkdir(parents=True, exist_ok=True)
-    for r in info["renders"]:
-        shutil.copyfile(ws / r, history / Path(r).name)
+    archive(ws, _safe_dirname(run_id), {Path(r).name: ws / r for r in info["renders"]}, store)
     accepted = accept_changes(ws, run_id=run_id, actor=actor, changed=sorted(set(changed)))
     if not wire and not coder:   # only its animation changed: the renderer is already the 3D one
         from .dispatch import _source_changed, _reopen_build
@@ -960,7 +964,7 @@ def reinstall_item3d(store: Store, pid: str, ident: str) -> dict:
     proj = store.project(pid); ws = Path(proj["root"])
     if ident not in items3d(ws, pid) and not (ws / DIR / f"{ident}.bbmodel").is_file():
         raise InputError(f"{ident!r} is not a 3D item and has no delivery in {DIR}/")
-    stamp = time.strftime("%Y%m%d-%H%M%S", time.gmtime())
+    stamp = time.strftime("%Y%m%d-%H%M%S", time.gmtime()) + "-" + secrets.token_hex(4)
     return install_item3d(store, pid, f"{pid}:REINSTALL3D:{ident}", ident, run_id=f"reinstall-{ident}-{stamp}", actor="user")
 
 
@@ -977,7 +981,7 @@ def set_hold(store: Store, pid: str, ident: str, *, style: str | None = None, fr
         current.pop("top", None)   # let the model's thin side decide again
     if size is not None:
         current["size"] = float(size)
-    stamp = time.strftime("%Y%m%d-%H%M%S", time.gmtime())
+    stamp = time.strftime("%Y%m%d-%H%M%S", time.gmtime()) + "-" + secrets.token_hex(4)
     return install_item3d(store, pid, f"{pid}:HOLD:{ident}", ident, run_id=f"hold-{ident}-{stamp}", actor="user", hold=current)
 
 
@@ -1015,7 +1019,7 @@ def set_style_tweaks(store: Store, pid: str, style: str, tweaks: dict) -> dict:
     else:
         styles.pop(style, None)
     index_f.parent.mkdir(parents=True, exist_ok=True); index_f.write_text(json.dumps(index, indent=2) + "\n", encoding="utf8")
-    stamp = time.strftime("%Y%m%d-%H%M%S", time.gmtime())
+    stamp = time.strftime("%Y%m%d-%H%M%S", time.gmtime()) + "-" + secrets.token_hex(4)
     done = []
     for item in index.get("items", []):
         if (item.get("hold") or {}).get("style") == style:

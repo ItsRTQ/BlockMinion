@@ -2,6 +2,7 @@
 from __future__ import annotations
 import json
 import os
+import tempfile
 from pathlib import Path
 
 HOME = Path(os.environ.get("CRAFTCTL_HOME", str(Path.home() / ".minecraft-mod-orchestra"))).expanduser()
@@ -38,9 +39,14 @@ def ensure_home() -> None:
 
 def save_json(path: Path, payload: object) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    temp = path.with_name(path.name + ".tmp")
-    temp.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-    os.replace(temp, path)
+    temp = tempfile.NamedTemporaryFile(dir=path.parent, suffix=".tmp", mode="w", encoding="utf-8", delete=False)
+    try:
+        with temp as out:
+            out.write(json.dumps(payload, indent=2, sort_keys=True) + "\n")
+        os.replace(temp.name, path)
+    except BaseException:
+        Path(temp.name).unlink(missing_ok=True)
+        raise
 
 # Embedded Gradle wrapper (see resources/gradle-wrapper/PROVENANCE.md). Hashes are the acceptance
 # test: doctor and generate refuse to use a wrapper whose bytes drifted from this record.
