@@ -221,6 +221,10 @@ class GameAssets(unittest.TestCase):
 
     def test_partial_cache_rechecks_when_requesting_and_spending_approvals(self):
         seed_game_files(self.root)
+        # Windows can report the bucket's creation time on the first scan and
+        # the last object write on the next. Both polls need one stable signature.
+        bucket = self.root / game_assets._ASSETS / "objects/aa"
+        os.utime(bucket, (1_700_000_000, 1_700_000_000))
         clock = self.enterContext(patch.object(game_assets, "time"))
         clock.monotonic.return_value = 1
         with patch.object(game_assets, "_materialized", wraps=game_assets._materialized) as inspect:
@@ -229,7 +233,7 @@ class GameAssets(unittest.TestCase):
             inspect.assert_called_once()
         grant = smoke.request_client(self.store, self.pid, **self.selection)["id"]
         self.store.decide_approval(grant, True)
-        obj = self.root / game_assets._ASSETS / "objects/aa" / ("a" * 40)
+        obj = bucket / ("a" * 40)
         obj.write_bytes(b"")
         with self.assertRaisesRegex(StateError, "Prepare Minecraft"):
             smoke.run_client(self.store, self.pid, grant)
