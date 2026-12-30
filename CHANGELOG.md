@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- **Remove a recipe in chat.** Review the recipe, its recipe book unlock and the ingredients you keep. Launch applies the change locally. BlockMinion stops if another feature needs the recipe or it cannot verify which files belong to it.
+
 - **Restore recovery.** BlockMinion keeps the original project files until the restored files and project record are ready together. Interrupted restores can be recovered after confirming that the previous operation stopped.
 - **Edits and attachments.** A failed designer handoff keeps the previous installation and pending edit available. Attachment changes roll back with the chat record.
 - **Less repeated storage.** Rechecking an update can reuse a verified, identical saved-world backup. A failed client startup now participates in normal test-log retention. Temporary files get limited cleanup retries only when BlockMinion can verify ownership.

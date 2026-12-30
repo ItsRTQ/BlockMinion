@@ -4,8 +4,8 @@ The user talks to a coordinator in their own words. Each turn is one coordinator
 that receives the project (cards, 3D things, the moments the code emits, open tasks), the conversation so far and the
 current plan, and answers with a reply for the chat and, when it understood enough, a `plan`: the ordered steps the tool
 knows how to request (the same closed set Ask uses), each with its target and the user's words, plus `result` (what the
-user will have at the end, briefly). Nothing runs until the user presses Launch: the plan is then applied through
-`ask.apply_plan`, the same path the buttons take, one task after another, and the chat says what started.
+user will have at the end, briefly). Launch uses `ask.apply_plan` for worker steps. A standalone removal instead
+uses a locally computed review and does not give any provider file deletion access.
 
 The coordinator asks when something is unclear, says when a request does not fit the thing it names (a reload on a door is
 probably a misclick), and shapes cross-cutting work as one configurable mechanic applied to many pieces rather than one
@@ -65,6 +65,11 @@ Answer in the user's language (the one they write in). Reply to the newest messa
   before code that only wires it. A moment the code lacks is handled by the tool when an `animate` step runs: you need
   not add a change step for that.
 Actions you may plan (each step: {"step": n, "action": ..., "after": [step numbers], ...fields}):
+- remove: {"step":1,"action":"remove","card":"existing_feature_card_id"} as the ONLY step.
+  For a request to remove an existing feature, use its original feature card (the one that produces the recipe),
+  never a change, coding or research step. Ask if the target is ambiguous. Never send paths or edit instructions.
+  BlockMinion checks dependencies and applies the reviewed removal locally. Only tracked recipes and their
+  recipe-book unlocks can be removed today. Explain limits for other targets and never promise a migration.
 - change: {"card": card id, "cards": [more card ids, optional], "text": what to change}
 - feature: {"title": short, "text": what it does, "acceptance": [testable sentences], "derived_from": [existing local card or piece IDs, optional]}
   Describe triggers, effects and when they stop in gameplay terms. Reuse existing components where appropriate.
@@ -412,6 +417,14 @@ def coerce_plan(store: Store, pid: str, raw) -> dict | None:
     if not isinstance(raw, dict) or not isinstance(raw.get("steps"), list):
         raise InputError("plan must be {result, steps}")
     validate_order(raw["steps"])
+    # Removal is a local operation, deliberately outside the worker action list.
+    if any(str(s.get("action")).lower() == "remove" for s in raw["steps"]):
+        step = raw["steps"][0]
+        if (len(raw["steps"]) != 1 or set(step) - {"step", "action", "card", "after"}
+                or not isinstance(step.get("card"), str) or not step["card"].strip()):
+            raise InputError("Request one removal by feature card, separately from other changes.")
+        return {"steps": [dict(step, action="remove", step=step.get("step", 1))],
+                "result": " ".join(str(raw.get("result", "")).split())[:600], "problems": []}
     from .composition import addressable_cards
     graph = mod_map(store, pid)
     cards = {c["id"]: c for c in graph["cards"]}
@@ -563,6 +576,8 @@ def launch(store: Store, pid: str, *, expected_turn: str | None = None, revision
     plan = current_plan(store, pid)
     if not plan or not plan.get("steps"):
         raise StateError("There is no plan to launch; talk with the coordinator first")
+    if any(s["action"] == "remove" for s in plan["steps"]):
+        raise StateError("Review this removal separately in chat.")
     if expected_turn is not None and (not expected_turn or plan.get("turn") != expected_turn):
         raise StateError("The plan changed. Review the current reply before launching.")
     if _pending_turn(store, pid):
@@ -893,6 +908,39 @@ def discard(store: Store, pid: str, *, revision=None) -> dict:
     return {"plan": None}
 
 
+def removal_review(store, pid, plan, *, impact=None):
+    """Bind one local removal to the reviewed plan, workspace, provider and source."""
+    from . import removal
+    from .dispatch import provider_for
+    from .provider import capabilities_for
+
+    if (not plan or plan.get("launched") or plan.get("sample_hold") or plan.get("problems")
+            or not plan.get("turn") or len(plan.get("steps", [])) != 1
+            or plan["steps"][0].get("action") != "remove" or store.get_setting(pid, REVIEW_KEY)):
+        return None
+    card = plan["steps"][0]["card"]
+    provider = provider_for(store)
+    if impact is None:
+        impact = removal.inspect(store, pid, card)
+    blocker = impact["blocker"]
+    capability = capabilities_for(provider.name)
+    if not capability.local_removal or capability.coding not in ("direct", "reviewed"):
+        blocker = "provider"
+    elif _pending_turn(store, pid) or store.project(pid)["spec_state"] != "APPROVED":
+        blocker = "busy"
+    # Rollback can restore identical bytes and chat. A rejected stale request,
+    # however, must not invalidate a different window's still-current review.
+    recovery = max((event["id"] for kind in ("REMOVAL_ROLLED_BACK", "EXECUTION_RECONCILED")
+                    for event in store.events_of(pid, kind)
+                    if kind == "REMOVAL_ROLLED_BACK" or event["payload"].get("operation") == "remove"), default=0)
+    revision = Store.digest("chat-removal", {"proposal": _revision(store, pid, plan), "recovery": recovery,
+                            "provider": provider.name, "coordinator": provider.model_for("coordinator"),
+                            "coder": provider.model_for("coder"), "impact": impact["revision"]})
+    return {"card": card, "title": impact["title"], "recipe": impact["recipe"], "keep": impact["keep"],
+            "delete": impact["delete"], "edit": sorted(impact["edits"]), "provider": provider.name,
+            "blocker": blocker, "revision": None if blocker else revision}
+
+
 def view(store: Store, pid: str) -> dict:
     """What the panel shows: messages, the plan, whether a coordinator turn is still running, and a cost hint."""
     from .model3d import designer_cost
@@ -912,6 +960,9 @@ def view(store: Store, pid: str) -> dict:
             decision["brief"] = request
             decision["unsent"] = staged.get("unsent", False)
             decision["conflict"] = plan_brief.conflict(store, pid, plan, decision["candidate"], staged)
+    elif removal := removal_review(store, pid, plan):
+        editor = None
+        plan = plan | {"removal": removal, "discard_revision": _revision(store, pid, plan)}
     elif plan:
         from .dispatch import provider_for
         from .plan_run import offer

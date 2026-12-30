@@ -5,6 +5,7 @@ its own ID. A family is a discovery hint, never permission to edit its members.
 """
 from __future__ import annotations
 
+import heapq
 import re
 
 from .gear import TOOL_ATTRS, gear_recipes
@@ -62,6 +63,28 @@ def record_components(store, pid, task_id, handoff, run_id, targets):
     if accepted:
         store.add_event(pid, "controller", "COMPONENTS_REPORTED",
                         {"schema": SCHEMA, "task": task_id, "run": run_id, "components": accepted})
+
+
+def current_reports(store, pid, active):
+    """Replay per-field updates for live nodes only. A reused ID starts with no inherited facts."""
+    reports = {}
+    for event in heapq.merge(store.events_of(pid, "COMPONENTS_REPORTED"), store.events_of(pid, "FEATURE_REMOVED"),
+                             key=lambda row: row["id"]):
+        if event["actor"] != "controller":
+            continue
+        report = event["payload"]
+        if event["kind"] == "FEATURE_REMOVED":
+            retired = {report["card"]["id"], report["recipe"]}
+            for cid in retired:
+                reports.pop(cid, None)
+            for facts in reports.values():
+                if "uses" in facts:
+                    facts["uses"] = [dep for dep in facts["uses"] if dep not in retired]
+        elif report.get("schema") == SCHEMA:
+            for cid, data in report["components"].items():
+                if cid in active:
+                    reports.setdefault(cid, {}).update(data)
+    return reports
 
 
 def component_index(store, pid, project, cards, edges):
@@ -134,13 +157,8 @@ def component_index(store, pid, project, cards, edges):
             if ":" in source or source.startswith("#"):
                 source = "vanilla:" + source
             link(source, recipe.result, "crafts", recipe.id)
-    for event in store.events_of(pid, "COMPONENTS_REPORTED"):
-        report = event["payload"]
-        if event["actor"] != "controller" or report.get("schema") != SCHEMA:
-            continue
-        for cid, data in report["components"].items():
-            if cid in nodes:
-                nodes[cid].setdefault("reported", {}).update(data)
+    for cid, facts in current_reports(store, pid, nodes).items():
+        nodes[cid]["reported"] = facts
 
     groups, candidates = {}, {}
     for cid, node in sorted(nodes.items()):

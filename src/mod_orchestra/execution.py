@@ -95,6 +95,10 @@ def reconcile_execution(store: Store, pid: str, *, confirmed_stopped: bool) -> d
             root = Path(con.execute("SELECT root FROM projects WHERE id=?", (pid,)).fetchone()[0])
             recover_restore(con, root, pid, lock)
             lock.pop("restore")
+        if lock.get("operation") == "remove" and lock.get("removal"):
+            from .conversation import ConversationTransaction
+            from .removal_apply import recover
+            recover(ConversationTransaction(store, con), pid, lock.pop("removal"))
         con.execute("DELETE FROM project_settings WHERE project_id=? AND key='execution_lock'", (pid,))
         con.execute("UPDATE approvals SET state='DENIED' WHERE project_id=? AND state IN ('PENDING','GRANTED')", (pid,))
         store.event(con, pid, "user", "EXECUTION_RECONCILED", lock)
@@ -153,11 +157,29 @@ def execution(store: Store, pid: str, operation: str):
         raise
     finally:
         with store.tx() as con:
+            if operation == "remove":
+                from .conversation import ConversationTransaction
+                from .removal_apply import recover
+                local = ConversationTransaction(store, con)
+                current = local.get_setting(pid, "execution_lock") or {}
+                journal = current.pop("removal", None)
+                if current != active.lock:
+                    raise StateError("Removal lock changed. Review the project before continuing.")
+                # A successful commit clears the journal atomically with the card.
+                # After any other exit restore only our writes, or keep the journal.
+                if journal:
+                    try:
+                        recover(local, pid, journal)
+                    except Exception:
+                        active.lock.update(uncertain=True, removal=journal)
+                    else:
+                        store.event(con, pid, "controller", "REMOVAL_ROLLED_BACK", {})
             if active.lock.get("child") or active.lock.get("uncertain"):
                 if "restore" in active.lock:
                     active.lock = active.restore_journal(con, allow_resolved=True)
                 active.lock["uncertain"] = True
                 active._save(con)
-                store.event(con, pid, "controller", "RECOVERY_REQUIRED", {k: v for k, v in active.lock.items() if k != "restore"})
+                store.event(con, pid, "controller", "RECOVERY_REQUIRED",
+                            {k: v for k, v in active.lock.items() if k not in ("restore", "removal")})
             else:
                 con.execute("DELETE FROM project_settings WHERE project_id=? AND key='execution_lock'", (pid,))

@@ -782,18 +782,36 @@ def is_runtime_path(relative: str) -> bool:
     return any(rel.startswith(d) for d in RUNTIME_DIRS)
 
 
+def source_operations(before: dict[str, str], files: dict[str, str], *,
+                      removed: tuple[str, ...] | list[str] = ()) -> dict[str, list[str]]:
+    """Classify a reviewed delta against the previously accepted hashes, independent of provider."""
+    if (not isinstance(removed, (list, tuple)) or any(not isinstance(p, str) for p in removed)
+            or len(set(removed)) != len(removed)
+            or any(p not in before or p in files or is_runtime_path(p) for p in removed)):
+        raise StateError("A removal must identify a tracked source file once, without a replacement.")
+    return {"created": sorted(files.keys() - before.keys()),
+            "modified": sorted(p for p in files.keys() & before.keys() if before[p] != files[p]),
+            "removed": sorted(removed)}
+
+
 def current_hashes(manifest: dict) -> dict[str, str]:
     """Generation hashes overlaid with every accepted revision, in order; runtime paths are ignored even if an
     older revision recorded them (host run 5: a worker reported run/eula.txt as changed)."""
     files = dict(manifest["files"])
     for rev in manifest.get("revisions", []):
+        if "removed" in rev:
+            for path in source_operations(files, rev["files"], removed=rev["removed"])["removed"]:
+                del files[path]
         files.update(rev["files"])
     return {k: v for k, v in files.items() if not is_runtime_path(k)}
 
 
-def revised_manifest(manifest: dict, *, run_id: str, actor: str, files: dict[str, str]) -> str:
+def revised_manifest(manifest: dict, *, run_id: str, actor: str, files: dict[str, str],
+                     removed: tuple[str, ...] = ()) -> str:
     """Append the accepted file hashes without changing the original generation record."""
     revision = {"run": run_id, "actor": actor, "at": time.time(), "files": files}
+    if removed:
+        revision["removed"] = source_operations(current_hashes(manifest), files, removed=removed)["removed"]
     updated = {**manifest, "revisions": [*manifest.get("revisions", []), revision]}
     return json.dumps(updated, indent=2) + "\n"
 
@@ -821,7 +839,8 @@ def accept_changes(path: Path, *, run_id: str, actor: str, changed: list[str]) -
     if files:
         from .model_storage import install_text
         install_text(manifest_file, revised_manifest(manifest, run_id=run_id, actor=actor, files=files))
-    return {"accepted": sorted(files), "unchanged_or_missing": skipped}
+    return {"accepted": sorted(files), "unchanged_or_missing": skipped,
+            "operations": source_operations(before, files)}
 
 
 def validate_generated(path: Path) -> dict:
