@@ -612,6 +612,16 @@ Manual planning and chat calls require another decision to retry. Other worker c
 
 ## The UI stays out of your way
 
+### Minions in action
+
+One local UI server manages a first-in, first-out [queue](../src/mod_orchestra/job_queue.py) for agents, builds, game file preparation and test runs. Settings saves the project limit in SQLite as `minion_limit` (1 by default, up to 3). Increasing it can release waiting jobs. Lowering it leaves active jobs alone. A project can have one running or waiting job. Separate servers and CLI commands do not share this queue.
+
+The server checks available physical memory before starting work. It reserves 2 GiB for the system and estimates 2 GiB per active project including the candidate. If the probe is unavailable, only one project runs at a time. Waiting for a slot or memory costs no provider calls. The execution timer starts when the job gets a slot. The synchronous build endpoint refuses a wait.
+
+Activity identifies each request by job ID. Cancellation removes only a matching waiting request. It leaves saved messages, launched plans and prior decisions in place. A running plan keeps its existing Stop control. Waiting jobs live in memory and are dropped when the server exits. Restarting cannot launch them.
+
+Project changes are blocked while a job waits. Before execution, the controller checks the active workspace and the relevant agent settings or one-use approval. Queue time counts toward the one-hour window for starting plan steps and Autopilot work. A build and a Minecraft launch each need their own approval. Canceling a request leaves any unused grant subject to its normal validity checks. Polling cannot submit it again.
+
 **Background work.** Agents, builds, smokes and the client already run in a server thread (`start_job`); the page never waits on them. What used to hurt was the page itself: while a job ran it called `openProject()`
 every four seconds, which rebuilt every tab (so scroll, open sections and half-typed text were lost) and ran `show("project")`, which dragged you back from Environment or New mod. Now `openProject` is only what *you* do;
 `refreshProject` is the poll's way and it never navigates, skips a payload whose fingerprint did not change, waits while `Guard.busy()` (a dialog or modal is open, a field has the focus, or you typed in the last 8 seconds),

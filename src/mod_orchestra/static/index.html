@@ -115,6 +115,20 @@
           <div class="form inline"><button id="env-roles-save" class="mini" data-es="Guardar modelos por función">Save role models</button><span id="env-roles-note" class="muted"></span></div>
         </details>
       </div>
+      <div class="card hidden" id="minions-card">
+        <div class="card-head">
+          <h3><label for="env-minions" data-es="Minions en acción">Minions in action</label></h3>
+          <p id="minion-help" data-es="Elige cuántos proyectos pueden trabajar a la vez. Cada proyecto ejecuta una tarea a la vez. Si falta memoria, las demás tareas esperan en Actividad.">Choose how many projects can work at once. Each project runs one task at a time. If memory is low, tasks wait in Activity.</p>
+        </div>
+        <div class="form inline">
+          <select id="env-minions" aria-describedby="minion-help" disabled>
+            <option value="1" data-es="1 proyecto (predeterminado)">1 project (default)</option>
+            <option value="2" data-es="2 proyectos">2 projects</option>
+            <option value="3" data-es="3 proyectos">3 projects</option>
+          </select>
+          <span id="minion-note" role="status" class="muted"></span>
+        </div>
+      </div>
       <h2 data-es="Herramientas y diagnóstico">Tools and diagnostics</h2>
       <div id="env-grid" class="grid"></div>
     </section>

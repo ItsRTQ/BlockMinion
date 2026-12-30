@@ -3,7 +3,7 @@ from __future__ import annotations
 from dataclasses import asdict
 import sqlite3
 import threading
-import time
+from time import monotonic
 import json
 import os
 import re
@@ -14,13 +14,14 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from importlib.resources import files
 from urllib.parse import urlparse, parse_qs, unquote
 from .state import Store, StateError
+from .job_queue import JobQueue
 from .validation import InputError
 from .config import PROFILE
 from .doctor import inspect
 from .workflow import new_project, preview_project, start_from_idea, plan_project, approve_spec, generate_project, summary
 from .build import request_build, build_project, tail_log, approval_current, package_jar, reconcile_execution
 from .diagnostics import project_diagnose
-from .dispatch import dispatch, dispatch_with_retry, orchestrate, provider_for
+from .dispatch import dispatch, dispatch_with_retry, orchestrate, pick_task, provider_for
 from .provider import DESIGN_MAX_CALLS, PROVIDER_CAPABILITIES, capabilities_for, design_task
 from .guidance import guidance
 from .feedback import model_gallery, file_for_ui, give_model_feedback
@@ -89,61 +90,47 @@ def _worldgen(project):
                                                 "BUILD_FAILED", "GAME_VERIFIED")}
 
 
+def _job_revision(store, pid, provider):
+    """Bind the user's click to this workspace and the work visible before a possible wait."""
+    from .conversation import ConversationTransaction
+    with store.tx() as connection:
+        local = ConversationTransaction(store, connection)
+        if local.get_setting(pid, "execution_lock"):
+            raise StateError("Finish or reconcile the current execution before starting another job.")
+        state = {"project": local.project(pid), "workspace": local.get_setting(pid, "update_draft", {}).get("key")}
+        if provider is not None:
+            current = provider_for(local)
+            if (current.name, current.model, current.role_models) != (provider.name, provider.model, provider.role_models):
+                raise StateError("The provider or model changed. Review Settings and start again.")
+            # Task versions alone don't cover corrections, incoming messages or changes to plan settings.
+            state["tasks"] = local.tasks(pid)
+            state["instructions"] = list(map(tuple, connection.execute(
+                "SELECT i.task_id, i.text FROM task_instructions i JOIN tasks t ON t.id=i.task_id "
+                "WHERE t.project_id=? ORDER BY i.task_id", (pid,))))
+            state["last_event"] = connection.execute("SELECT MAX(id) FROM events WHERE project_id=?", (pid,)).fetchone()[0]
+            state["last_message"] = connection.execute("SELECT MAX(id) FROM chat WHERE project_id=?", (pid,)).fetchone()[0]
+        return Store.digest("ui-job", state)
+
+
 def serve(store: Store, port: int = 8765) -> None:
     if not 1024 <= port <= 65535:
         raise ValueError("Use a port between 1024 and 65535")
     token = secrets.token_urlsafe(32)
     origin = f"http://127.0.0.1:{port}"
 
-    inflight: dict[str, dict] = {}   # pid -> {"thread", "job", "started", "result", "error"}
-    inflight_lock = threading.Lock()
-    # Serialize synchronous changes with job admission and downloads, without
-    # holding the global activity lock during a build or allocating locks per URL.
+    jobs = JobQueue(store)
+    # Serialize project changes and job admission without holding a global lock over a build.
     commands = [threading.Lock() for _ in range(64)]
-    finished_jobs: list[dict] = []   # the last jobs that ended, newest last: the banner shows what finished and where to look
 
-    def start_job(pid: str, job: str, fn, *, stop=None, run_revision=None) -> dict:
-        """The UI is the user: long operations (agent runs, builds, smokes, the game client) run in a
-        background thread; the page polls /api/project/<id> whose `job` field shows progress and outcome."""
-        with inflight_lock:
-            cur = inflight.get(pid)
-            if cur and cur["thread"].is_alive():
-                raise StateError(f"'{cur['job']}' is still running for this project; wait for it to finish")
-            entry = {"job": job, "started": time.time(), "result": None, "error": None}
-            if stop is not None:
-                entry.update(stop=stop, run_revision=run_revision)
-            def worker():
-                try:
-                    entry["result"] = fn()
-                except Exception as exc:
-                    entry["error"] = redact(str(exc))[:500] or type(exc).__name__
-                    store.add_event(pid, "controller", "JOB_ERROR", {"job": job, "error": str(exc)[:400]})
-                finally:
-                    entry["finished"] = time.time()
-                    try:
-                        from .activity import finished_entry
-                        with inflight_lock:
-                            finished_jobs.append(finished_entry(store, pid, entry)); del finished_jobs[:-30]
-                    except Exception:
-                        pass   # the banner is a convenience: it must never break a job
-            th = threading.Thread(target=worker, name=f"{job}-{pid}", daemon=True)
-            entry["thread"] = th
-            inflight[pid] = entry
-            th.start()
-        return {"started": True, "project": pid, "job": job, "started_at": entry["started"]}
+    def start_job(pid, job, fn, *, provider=None, **options):
+        revision = _job_revision(store, pid, provider)
 
-    def job_status(pid: str) -> dict | None:
-        e = inflight.get(pid)
-        if not e:
-            return None
-        running = e["thread"].is_alive()
-        result = None if running else e.get("result")
-        reason = result.get("reason") if isinstance(result, dict) else None
-        if e.get("error"):
-            reason = {"run-client": "CLIENT_FAILED", "prepare-assets": "ASSETS_FAILED"}.get(e["job"])
-        controls = {"run_revision": e["run_revision"], "stop_requested": e["stop"].is_set()} if "stop" in e else {}
-        return {**controls, "job": e["job"], "started_at": e["started"], "running": running, "elapsed_s": round(time.time() - e["started"], 1),
-                "result": result, "reason": reason, "error": e.get("error")}
+        def checked():
+            if _job_revision(store, pid, provider) != revision:
+                raise StateError("The project or task changed while waiting. Review it before starting again.")
+            return fn()
+
+        return jobs.submit(pid, job, checked, **options)
 
     def selected_provider(payload: dict):
         provider = provider_for(store)
@@ -163,7 +150,10 @@ def serve(store: Store, port: int = 8765) -> None:
                         or payload.get("design_rounds") != DESIGN_MAX_CALLS):
                     raise StateError("Review the designer, model and maximum number of calls before starting.")
                 provider.confirmed_design_revision = check_design_revision(pid, task_id, payload)
-        return start_job(pid, "dispatch", lambda: dispatch_with_retry(store, pid, task_id=task_id, provider=provider))
+        if task_id is None:
+            task_id = pick_task(store, pid, None)["id"]
+        return start_job(pid, "dispatch", lambda: dispatch_with_retry(store, pid, task_id=task_id, provider=provider),
+                         provider=provider)
 
     def send_message(pid, payload):
         from .conversation import ConversationTransaction, prepare_send
@@ -176,7 +166,8 @@ def serve(store: Store, port: int = 8765) -> None:
                         "error": "This message was already saved. Check Activity before retrying."}
             provider.text_only_confirmed = payload.get("text_only") is True
         try:
-            job = start_job(pid, "dispatch", lambda: dispatch(store, pid, task_id=task, provider=provider))
+            job = start_job(pid, "dispatch", lambda: dispatch(store, pid, task_id=task, provider=provider),
+                            provider=provider)
             return job | {"task": task, "saved": True}
         except Exception:
             return {"task": task, "saved": True, "started": False,
@@ -189,24 +180,28 @@ def serve(store: Store, port: int = 8765) -> None:
             raise StateError("The design request changed. Review the current task again.")
         return current
 
-    def autopilot(pid: str, payload: dict):
+    def start_autopilot(pid: str, payload: dict, *, approve_revision: str | None = None):
+        from .plan_run import MAX_SECONDS
+        deadline = monotonic() + MAX_SECONDS
         provider = selected_provider(payload)
         runs, cost = int(payload.get("max_runs", 5)), float(payload.get("max_cost_usd", 5.0))
         if not (1 <= runs <= 50 and 0.5 <= cost <= 50):
             raise InputError("Check the run count and spending limit.")
-        return lambda: orchestrate(store, pid, provider=provider, max_runs=runs, max_cost_usd=cost)
+        if approve_revision is not None:
+            approve_spec(store, pid, ui_revision=approve_revision)
 
-    def decide(approval_id: str, payload: dict, pid: str | None = None) -> dict:
+        def run_autopilot():
+            remaining = int(deadline - monotonic())
+            if remaining <= 0:
+                raise StateError("The Autopilot time limit expired while waiting. Review and start again.")
+            return orchestrate(store, pid, provider=provider, max_runs=runs, max_cost_usd=cost, max_seconds=remaining)
+
+        return start_job(pid, "orchestrate", run_autopilot, provider=provider)
+
+    def decide(approval_id: str, payload: dict, pid: str) -> dict:
         grant = payload.get("grant")
         if type(grant) is not bool:
             raise InputError("Choose whether to grant or deny this request.")
-        if pid is None:
-            # The original /api/approval/<id> URL contains no project selector.
-            with store.tx() as con:
-                row = con.execute("SELECT project_id FROM approvals WHERE id=?", (approval_id,)).fetchone()
-            if not row:
-                raise StateError("Approval not found")
-            pid = row["project_id"]
         request = next((a for a in store.approvals(pid) if a["id"] == approval_id), None)
         if not request or (grant and not approval_current(store, pid, request)):
             raise StateError("Request no longer matches this project. Review it again.")
@@ -252,7 +247,7 @@ def serve(store: Store, port: int = 8765) -> None:
             host = self.headers.get("Host", "")
             return host == f"127.0.0.1:{port}" and self.headers.get("Authorization") == "Bearer " + token
 
-        def handle_api(self, body: dict | None = None):
+        def handle_api(self, body: dict | None = None, *, approval_project=None):
             path = unquote(urlparse(self.path).path)  # ids may arrive percent-encoded (task ids contain ':')
             payload = body or {}
             if "hook_side" in payload and (payload.get("automatic") is not True
@@ -269,7 +264,8 @@ def serve(store: Store, port: int = 8765) -> None:
                     from .provider import ClaudeCodeProvider, GeminiCliProvider, AntigravityCliProvider
                     current = provider_name_for(store)
                     from .provider import ROLES_WITH_TASKS, PLANNING_ONLY, planning_blocked
-                    return {"provider": current, "dispatch_blocked": planning_blocked(), "planning_only": list(PLANNING_ONLY),
+                    return {"provider": current, "minion_limit": jobs.limit,
+                            "dispatch_blocked": planning_blocked(), "planning_only": list(PLANNING_ONLY),
                             "capabilities": {name: asdict(policy) for name, policy in PROVIDER_CAPABILITIES.items()},
                             "design_available": design_available(),
                             "designer_model": provider_for(store).model_for("designer"),
@@ -282,9 +278,7 @@ def serve(store: Store, port: int = 8765) -> None:
                                           "antigravity-cli": AntigravityCliProvider().available()}}
                 if path == "/api/activity":
                     from .activity import snapshot
-                    with inflight_lock:
-                        done = list(finished_jobs)
-                    return snapshot(store, inflight, done)
+                    return snapshot(store, *jobs.activity())
                 if path == "/api/projects":
                     return [p | {"version": mod_version(p), "update_active": bool(store.get_setting(p["id"], "update_draft"))}
                             for p in store.projects()]
@@ -296,8 +290,8 @@ def serve(store: Store, port: int = 8765) -> None:
                     parts = path.strip("/").split("/")
                     if len(parts) == 3:
                         pid = parts[2]
-                        js = job_status(pid)
-                        busy = bool(js and js["running"])
+                        js = jobs.status(pid)
+                        busy = bool(js and (js["running"] or js["queued"]))
                         data = summary(store, pid, busy=busy)
                         for task in data["tasks"]:
                             task["design_mediated"] = design_task(pid, task["id"], task["role"])
@@ -323,7 +317,7 @@ def serve(store: Store, port: int = 8765) -> None:
                         return listing(store, pid)
                     if op == "guidance": return guidance(store, pid)
                     if op == "gallery": return model_gallery(store, pid)
-                    if op == "job": return job_status(pid) or {"job": None, "running": False}
+                    if op == "job": return jobs.status(pid) or {"job": None, "running": False, "queued": False}
                     if op == "autopilot":
                         from .dispatch import autopilot_policy
                         return autopilot_policy(store, pid)
@@ -366,6 +360,10 @@ def serve(store: Store, port: int = 8765) -> None:
                     raise InputError("Unknown project query")
             else:
                 if path == "/api/settings":
+                    if "minion_limit" in payload:
+                        if set(payload) != {"minion_limit"}:
+                            raise InputError("Save the minion limit separately.")
+                        return jobs.configure(payload["minion_limit"])
                     from .conversation import ConversationTransaction
                     with store.tx() as connection:
                         return _save_settings(ConversationTransaction(store, connection), payload)
@@ -395,6 +393,10 @@ def serve(store: Store, port: int = 8765) -> None:
                     if len(parts) != 4:
                         raise InputError("Invalid project command")
                     pid, op = parts[2], parts[3]
+                    if op == "cancel-job":
+                        if set(payload) != {"id"} or not isinstance(payload["id"], str):
+                            raise InputError("Select a queued job.")
+                        return jobs.cancel(pid, payload["id"])
                     if op in ("gear-preview", "gear-apply"):
                         from . import gear_edits
                         if op == "gear-preview" and set(payload) == {"text"}:
@@ -415,27 +417,39 @@ def serve(store: Store, port: int = 8765) -> None:
                         else:
                             result = update_drafts.discard(store, pid, key=payload.get("key"), revision=payload.get("revision"),
                                                            confirmed=payload.get("confirmed"))
-                        with inflight_lock:
-                            inflight.pop(pid, None)
+                        jobs.forget(pid)
                         return result
                     if op in ("build", "build-bg", "run-client", "prepare-assets", "gametest", "server-smoke"):
-                        kinds = {"build": "execute_gradle_build", "build-bg": "execute_gradle_build",
-                                 "prepare-assets": ASSET_KIND,
-                                 "run-client": "run_minecraft_client", "gametest": "run_gametests",
-                                 "server-smoke": "run_dedicated_server_smoke"}
-                        if not any(a["id"] == payload.get("approval_id") and a["kind"] == kinds[op]
-                                   and a["state"] == "GRANTED" and approval_current(store, pid, a)
-                                   for a in store.approvals(pid)):
-                            raise StateError("Review the current version and grant one run before starting.")
+                        from .gametest import run_gametest
+                        if op == "prepare-assets" and set(payload) != {"approval_id"}:
+                            raise InputError("Only a reviewed game file request can run.")
+                        job = "build" if op == "build-bg" else op
+                        kind, run = {
+                            "build": ("execute_gradle_build", build_project),
+                            "prepare-assets": (ASSET_KIND, prepare_assets),
+                            "run-client": ("run_minecraft_client", run_client),
+                            "gametest": ("run_gametests", run_gametest),
+                            "server-smoke": ("run_dedicated_server_smoke", server_smoke),
+                        }[job]
+                        approval_id = payload.get("approval_id")
+
+                        def check_grant():
+                            if not any(a["id"] == approval_id and a["kind"] == kind and a["state"] == "GRANTED"
+                                       and approval_current(store, pid, a) for a in store.approvals(pid)):
+                                raise StateError("Review the current version and grant one run before starting.")
+
+                        def execute_once():
+                            # Grants can expire while queued. The execution function still consumes exactly one.
+                            check_grant()
+                            return run(store, pid, approval_id)
+
+                        check_grant()
+                        return start_job(pid, job, execute_once, synchronous=op == "build")
                     if op == "request-client": return request_client(store, pid, **selection(payload))
                     if op == "request-assets":
                         if set(payload) != {"version", "revision"}:
                             raise InputError("Select the current release only.")
                         return request_assets(store, pid, **selection(payload))
-                    if op == "prepare-assets":
-                        if set(payload) != {"approval_id"}:
-                            raise InputError("Only a reviewed game file request can run.")
-                        return start_job(pid, op, lambda: prepare_assets(store, pid, payload["approval_id"]))
                     if op == "package": return package_jar(store, pid, **selection(payload))
                     if op == "package-bundle":
                         from .delivery import package_bundle
@@ -449,36 +463,23 @@ def serve(store: Store, port: int = 8765) -> None:
                         revision = payload.get("spec_revision", "")
                         if not isinstance(revision, str):
                             raise InputError("Review the current draft before approving.")
-                        job = autopilot(pid, payload) if payload.get("autopilot") is True else None
+                        if payload.get("autopilot") is True:
+                            job = start_autopilot(pid, payload, approve_revision=revision)
+                            return {"status": "SPEC_APPROVED", "autopilot": True, **job}
                         approve_spec(store, pid, ui_revision=revision)
-                        if job:
-                            start_job(pid, "orchestrate", job)
-                            return {"status": "SPEC_APPROVED", "autopilot": True}
                         return {"status": "SPEC_APPROVED"}
                     if op == "generate": return generate_project(store, pid)
                     if op == "request-build":
                         if "revision" in payload and not isinstance(payload["revision"], str):
                             raise InputError("Select a build revision before requesting review.")
                         return request_build(store, pid, revision=payload.get("revision"))
-                    if op == "build": return build_project(store, pid, payload["approval_id"])
                     if op == "dispatch": return start_dispatch(pid, payload)
-                    if op == "orchestrate":
-                        return start_job(pid, "orchestrate", autopilot(pid, payload))
-                    if op == "build-bg": return start_job(pid, "build", lambda: build_project(store, pid, payload["approval_id"]))
+                    if op == "orchestrate": return start_autopilot(pid, payload)
                     if op == "request-smoke": return request_smoke(store, pid)
                     if op == "request-gametest":
                         from .gametest import request_gametest
                         return request_gametest(store, pid)
-                    if op == "gametest":
-                        from .gametest import run_gametest
-                        return start_job(pid, "gametest", lambda: run_gametest(store, pid, payload["approval_id"]))
-                    if op == "server-smoke": return start_job(pid, "server-smoke", lambda: server_smoke(store, pid, payload["approval_id"]))
-                    if op == "run-client": return start_job(pid, "run-client", lambda: run_client(store, pid, payload["approval_id"]))
-                    if op == "answer":
-                        with inflight_lock:
-                            if (job_status(pid) or {}).get("running"):
-                                raise StateError("Wait for the current task to finish before changing the idea.")
-                            return answer(store, pid, payload.get("text", ""))
+                    if op == "answer": return answer(store, pid, payload.get("text", ""))
                     if op == "add-mob":
                         from .models import add_mob_after_generation
                         from .spec import Mob
@@ -497,10 +498,6 @@ def serve(store: Store, port: int = 8765) -> None:
                         return autopilot_policy(store, pid)
                     if op in ("backup", "restore", "delete-backup"):
                         from . import backups
-                        with inflight_lock:
-                            cur = inflight.get(pid)
-                            if cur and cur["thread"].is_alive():
-                                raise StateError("A job is still running for this project")
                         if op == "backup":
                             return backups.create(store, pid, str(payload.get("note") or ""))
                         if op == "restore":
@@ -510,11 +507,9 @@ def serve(store: Store, port: int = 8765) -> None:
                         from .workflow import delete_project
                         if payload.get("confirm") != pid:
                             raise InputError("Type the project id to confirm deletion")
-                        with inflight_lock:
-                            cur = inflight.get(pid)
-                            if cur and cur["thread"].is_alive():
-                                raise StateError("A job is still running for this project")
-                        return delete_project(store, pid, remove_workspace=bool(payload.get("workspace")))
+                        result = delete_project(store, pid, remove_workspace=bool(payload.get("workspace")))
+                        jobs.forget(pid)
+                        return result
                     if op == "add-feature":
                         from .content import add_feature
                         return add_feature(store, pid, kind=str(payload.get("kind", "item")), label=str(payload.get("label", "")), identifier=payload.get("identifier") or None,
@@ -582,18 +577,12 @@ def serve(store: Store, port: int = 8765) -> None:
                     if op == "chat-detach":
                         from .attachments import remove
                         return remove(store, pid, str(payload.get("id", "")))
-                    if op == "chat-stop":
-                        with inflight_lock:
-                            entry = inflight.get(pid)
-                            if (not entry or "stop" not in entry or not entry["thread"].is_alive()
-                                    or entry["run_revision"] != payload.get("run_revision")):
-                                raise StateError("This plan is no longer running.")
-                            entry["stop"].set()
-                            return {"stop_requested": True}
+                    if op == "chat-stop": return jobs.stop(pid, payload.get("run_revision"))
                     if op == "chat-remove":
                         from .removal_apply import execute
                         return execute(store, pid, payload)
                     if op in ("chat-launch", "chat-resume"):
+                        consent_started = monotonic()
                         from .chat import launch
                         if not isinstance(payload.get("turn"), str) or not payload["turn"]:
                             raise InputError("Review the latest plan before launching it.")
@@ -606,9 +595,14 @@ def serve(store: Store, port: int = 8765) -> None:
                                 return launch(local, pid, expected_turn=payload["turn"], revision=payload["plan_revision"])
                             from . import plan_run
                             approved = plan_run.prepare(local, pid, payload, resume=op == "chat-resume")
+                            provider = provider_for(local)
                         stop = threading.Event() if payload.get("bounded") is True else None
-                        return start_job(pid, "orchestrate", lambda: plan_run.run(store, pid, *approved, stop=stop),
-                                         stop=stop, run_revision=payload.get("run_revision"))
+
+                        def run_plan():
+                            return plan_run.run(store, pid, *approved, stop=stop, consent_started=consent_started)
+
+                        return start_job(pid, "orchestrate", run_plan, provider=provider, stop=stop,
+                                         run_revision=payload.get("run_revision"))
                     if op == "made-adopt":   # something found in the code becomes tracked content (a card)
                         from .made import adopt
                         return adopt(store, pid, str(payload.get("id", "")), kind=payload.get("kind") or None, card=payload.get("card") or None, what=str(payload.get("what") or ""))
@@ -791,10 +785,8 @@ def serve(store: Store, port: int = 8765) -> None:
                     if "design_revision" in payload:
                         check_design_revision(parts[2].split(":")[0], parts[2], payload)
                     return store.requeue(parts[2], str(payload.get("reason") or "requeued from UI"))
-                if path.startswith("/api/approval/"):
-                    approval_id = path.removeprefix("/api/approval/")
-                    if "/" in approval_id: raise InputError("Unexpected approval path")
-                    decide(approval_id, payload)
+                if path.startswith("/api/approval/") and approval_project is not None:
+                    decide(path.removeprefix("/api/approval/"), payload, approval_project)
                     return {"status": "DECIDED"}
             raise InputError("Unknown endpoint")
 
@@ -872,18 +864,26 @@ def serve(store: Store, port: int = 8765) -> None:
                 payload = json.loads(self.rfile.read(size) or b"{}")
                 if not isinstance(payload, dict): raise InputError("JSON object required")
                 parts = unquote(urlparse(self.path).path).strip("/").split("/")
-                if len(parts) == 4 and parts[:2] in (["api", "project"], ["api", "task"]):
-                    pid = parts[2].split(":", 1)[0]
+                legacy_approval = len(parts) == 3 and parts[:2] == ["api", "approval"]
+                if legacy_approval or (len(parts) == 4 and parts[:2] in (["api", "project"], ["api", "task"])):
+                    if legacy_approval:
+                        with store.tx() as con:
+                            row = con.execute("SELECT project_id FROM approvals WHERE id=?", (parts[2],)).fetchone()
+                        if not row:
+                            raise StateError("Approval not found")
+                        pid, op = row["project_id"], "decide"
+                    else:
+                        pid, op = parts[2].split(":", 1)[0], parts[3]
                     with commands[hash(pid) % len(commands)]:
                         workspace = store.get_setting(pid, "update_draft", {}).get("key", "")
                         if self.headers.get("X-BlockMinion-Workspace", "") != workspace:
                             raise StateError("The active version changed. Reopen this project before continuing.")
-                        if (job_status(pid) or {}).get("running") and parts[3] not in ("worldgen", "item3d-estimate", "chat-stop"):
-                            raise StateError("A job is still running for this project. Wait for it to finish.")
-                        if parts[3] not in ("worldgen", "item3d-estimate", "reconcile-execution") and store.get_setting(pid, "execution_lock"):
+                        if op not in ("worldgen", "item3d-estimate", "chat-stop", "cancel-job") and jobs.busy(pid):
+                            raise StateError("A job is running or queued for this project. Wait for it to finish.")
+                        if op not in ("worldgen", "item3d-estimate", "reconcile-execution", "cancel-job") and store.get_setting(pid, "execution_lock"):
                             raise StateError("Finish or reconcile the current execution before making changes.")
-                        result = self.handle_api(payload)
-                    if parts[1] == "project" and parts[3] in ("package", "package-bundle"):
+                        result = self.handle_api(payload, approval_project=pid if legacy_approval else None)
+                    if parts[1] == "project" and op in ("package", "package-bundle"):
                         name, data = result
                         bundle = parts[3] == "package-bundle"
                         suffix = "zip" if bundle else "jar"
@@ -917,3 +917,5 @@ def serve(store: Store, port: int = 8765) -> None:
             server.serve_forever(poll_interval=0.25)
         except KeyboardInterrupt:
             pass
+        finally:
+            jobs.close()

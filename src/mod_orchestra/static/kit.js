@@ -154,13 +154,44 @@ const Guard = (() => {
 })();
 
 // ---------------------------------------------------------------------------------------------------- activity: sidebar dots and the banner
+function queueLabel(job) {
+  const position = Number.isInteger(job.position) ? " · #" + job.position : "";
+  return ["Queued" + position, "En cola" + position];
+}
+function queueHint(job) {
+  switch (job.reason_code) {
+    case "memory": return ["Waiting for more free memory.", "Esperando a que se libere memoria."];
+    case "unknown": return ["Memory unknown. One project can run at a time.", "Memoria desconocida. Solo se ejecuta un proyecto a la vez."];
+    case "fifo": return ["Another project is ahead in the queue.", "Hay otro proyecto antes en la cola."];
+    default: return ["Waiting for another project to finish.", "Esperando a que termine otro proyecto."];
+  }
+}
+function queueDescription(job) {
+  const labels = {
+    dispatch: ["Agent task", "Tarea del agente"],
+    orchestrate: ["Plan / Autopilot", "Plan / Autopilot"],
+    build: ["Build", "Compilación"],
+    "run-client": ["Minecraft launch", "Inicio de Minecraft"],
+    "prepare-assets": ["Game file preparation", "Preparación de archivos del juego"],
+    "server-smoke": ["Server smoke test", "Prueba de servidor"],
+    gametest: ["GameTests", "GameTests"]
+  };
+  const kind = Object.hasOwn(labels, job.job) ? labels[job.job] : ["Task", "Tarea"];
+  return queueHint(job).map((reason, i) => kind[i] + " · " + reason);
+}
+// Queued work receives an ID before it has a start time. Older servers only supplied a timestamp.
+function sameJob(request, job) {
+  if (request.id) return request.id === job?.id;
+  return Number.isFinite(request.started_at) && request.started_at === job?.started_at;
+}
 const Activity = (() => {
   let data = { projects: {}, recent: [] }, receivedAt = 0, expanded = false, timer = null, ticker = null, running = new Set(), cfg = {};
   // A failed startup may finish between two polls. Match this tab's explicit
   // request to the controller's attempt, never to an older result for this mod.
   const requested = new Map();
   function watch(pid, reply) {
-    if (reply?.started && Number.isFinite(reply.started_at)) requested.set(pid, reply.started_at);
+    if ((reply?.started || reply?.queued) && (reply.id || Number.isFinite(reply.started_at)))
+      requested.set(pid, {id: reply.id, started_at: reply.started_at});
   }
   const dismissed = new Set(); const baseTitle = document.title;
   const keyOf = (r) => r.project + "|" + r.finished_at;
@@ -169,6 +200,7 @@ const Activity = (() => {
   const live = (a) => (a.elapsed_s || 0) + (performance.now() - receivedAt) / 1000;
   const unseen = () => data.recent.filter((r) => !dismissed.has(keyOf(r)));
   function stepLabel(a) {
+    if (a.queued) return copy(...queueDescription(a));
     if (a.job === "build") return a.running ? copy("Building with Gradle", "Compilando con Gradle") : copy("Build", "Compilación");
     if (a.job === "prepare-assets") return a.running ? copy("Preparing Minecraft…", "Preparando Minecraft…") : copy("Game files", "Archivos del juego");
     if (a.job === "run-client") {
@@ -182,11 +214,11 @@ const Activity = (() => {
   function updateSidebar() {
     for (const b of document.querySelectorAll("#project-list .proj[data-pid]")) {
       const pid = b.dataset.pid, a = data.projects[pid], done = unseen().find((r) => r.project === pid && pid !== cfg.selected?.());
-      b.classList.toggle("working", !!a);
+      b.classList.toggle("working", !!a && !a.queued);
       const tag = b.querySelector(".pwork");
       if (tag) {
-        tag.className = "pwork" + (a ? " running" : done ? " " + done.state : ""); tag.hidden = !a && !done;
-        tag.textContent = a ? "● " + (a.job === "build" || gameJob(a.job) ? stepLabel(a) :
+        tag.className = "pwork" + (a?.queued ? " queued" : a ? " running" : done ? " " + done.state : ""); tag.hidden = !a && !done;
+        tag.textContent = a?.queued ? copy(...queueLabel(a)) : a ? "● " + (a.job === "build" || gameJob(a.job) ? stepLabel(a) :
           (a.step.role && a.step.role !== "controller" ? a.step.role : a.job_label.toLowerCase()) + copy(" working", " en curso")) :
           done ? (done.state === "failed" ? "✕ " : done.state === "waiting" ? "● " : "✓ ") + outcome(done.state) : "";
         tag.title = a ? stepLabel(a) : done ? stepLabel(done) : "";
@@ -196,15 +228,16 @@ const Activity = (() => {
   function row(a, kind) {
     const r = kitEl("div", null, "act-row " + kind);
     const head = kitEl("div", null, "act-head");
-    head.append(kitEl("span", kind === "running" ? copy("RUNNING", "EN CURSO") : outcome(kind).toUpperCase(), "act-badge " + kind), kitEl("b", a.name || a.project));
+    const badge = a.queued ? copy(...queueLabel(a)) : kind === "running" ? copy("Running", "En curso") : outcome(kind);
+    head.append(kitEl("span", badge.toUpperCase(), "act-badge " + (a.queued ? "queued" : kind)), kitEl("b", a.name || a.project));
     const step = a.step || {};
     r.append(head, kitEl("div", stepLabel(a), "act-step"));
     const meta = [step.runtime ? runtimeLabel(step.runtime) : null, (kind === "running" ? dur(live(a)) : dur(a.elapsed_s) + (a.finished_at ? " · " + ago(a.finished_at) : ""))].filter(Boolean).join(" · ");
-    r.append(kitEl("div", meta, "act-meta"));
+    if (!a.queued) r.append(kitEl("div", meta, "act-meta"));
     if (kind === "failed" && gameJob(a.job)) r.append(kitEl("div", copy(...gameHint(a.reason, a.job === "prepare-assets")), "act-error"));
     else if (a.error) r.append(kitEl("div", a.error, "act-error"));
     const acts = kitEl("div", null, "act-actions");
-    const go = kitEl("button", kind === "running" ? copy("Watch it", "Ver progreso") : copy("See result", "Ver resultado"), "mini primary"); go.type = "button";
+    const go = kitEl("button", a.queued ? copy("Open Activity", "Abrir Actividad") : kind === "running" ? copy("Watch it", "Ver progreso") : copy("See result", "Ver resultado"), "mini primary"); go.type = "button";
     go.onclick = () => { expanded = false; render(); if (cfg.goTo) cfg.goTo(a.project || a.id, step.target || { tab: "activity" }); if (kind !== "running") dismissed.add(keyOf(a)); render(); };
     acts.append(go);
     if (kind !== "running") { const x = kitEl("button", copy("Dismiss", "Descartar"), "mini secondary"); x.type = "button"; x.onclick = () => { dismissed.add(keyOf(a)); render(); }; acts.append(x); }
@@ -215,17 +248,20 @@ const Activity = (() => {
     const runningList = Object.entries(data.projects).map(([pid, a]) => ({ ...a, project: pid })), fresh = unseen();
     bar.classList.toggle("hidden", !runningList.length && !fresh.length);
     if (!runningList.length && !fresh.length) { expanded = false; document.title = baseTitle; return; }
-    const first = runningList[0], lastDone = fresh[0], kind = first ? "running" : lastDone.state;
+    const first = runningList[0], lastDone = fresh[0], kind = first?.queued ? "queued" : first ? "running" : lastDone.state;
     pill.className = "activity-pill " + kind;
     pill.replaceChildren(kitEl("span", null, "act-dot"));
-    if (first) pill.append(kitEl("span", `${first.name} · ${stepLabel(first)} · ${dur(live(first))}`, "act-text"), ...(runningList.length > 1 ? [kitEl("span", `+${runningList.length - 1}`, "act-more")] : []));
+    if (first) pill.append(kitEl("span", first.queued ? `${first.name} · ${copy(...queueLabel(first))}` : `${first.name} · ${stepLabel(first)} · ${dur(live(first))}`, "act-text"), ...(runningList.length > 1 ? [kitEl("span", `+${runningList.length - 1}`, "act-more")] : []));
     else pill.append(kitEl("span", `${lastDone.name} · ${stepLabel(lastDone)} · ${outcome(lastDone.state)}`, "act-text"), ...(fresh.length > 1 ? [kitEl("span", `+${fresh.length - 1}`, "act-more")] : []));
     pill.setAttribute("aria-expanded", String(expanded)); panel.classList.toggle("hidden", !expanded);
-    document.title = (first ? copy("● working · ", "● en curso · ") : kind === "failed" ? copy("✕ failed · ", "✕ con errores · ") :
+    document.title = (first?.queued ? copy("Queued · ", "En cola · ") : first ? copy("● working · ", "● en curso · ") : kind === "failed" ? copy("✕ failed · ", "✕ con errores · ") :
       kind === "waiting" ? copy("● needs you · ", "● pendiente · ") : copy("✓ done · ", "✓ completado · ")) + baseTitle;
     if (expanded) {
       panel.replaceChildren();
-      if (runningList.length) { panel.append(kitEl("div", copy("Working now", "En curso"), "act-sec")); runningList.forEach((a) => panel.append(row(a, "running"))); }
+      if (runningList.length) {
+        panel.append(kitEl("div", runningList.some(a => a.queued) ? copy("Running and queued", "En curso y en cola") : copy("Working now", "En curso"), "act-sec"));
+        runningList.forEach((a) => panel.append(row(a, "running")));
+      }
       if (fresh.length) { panel.append(kitEl("div", copy("Recent activity", "Actividad reciente"), "act-sec")); fresh.forEach((r) => panel.append(row(r, r.state))); }
     }
   }
@@ -241,10 +277,15 @@ const Activity = (() => {
       data = latest; receivedAt = performance.now();
       const now = new Set(Object.keys(data.projects));
       for (const pid of new Set([...running, ...requested.keys()])) {
-        if (now.has(pid)) continue;
-        const started = requested.get(pid) ?? previous[pid]?.started_at;
-        const entry = data.recent.find(r => r.project === pid && (!started || r.started_at === started));
-        if (entry) requested.delete(pid);
+        const request = requested.get(pid);
+        if (now.has(pid)) {
+          if (request && sameJob(request, data.projects[pid])) requested.delete(pid);
+          continue;
+        }
+        const expected = request || previous[pid];
+        const legacy = !expected?.id && !Number.isFinite(expected?.started_at);
+        const entry = data.recent.find(r => r.project === pid && (legacy || sameJob(expected, r)));
+        if (entry || running.has(pid)) requested.delete(pid);
         if (entry || running.has(pid)) cfg.onFinished?.(pid, entry || null);
       }
       running = now; render();

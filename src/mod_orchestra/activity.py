@@ -68,9 +68,17 @@ def running_now(store: Store, inflight: dict[str, dict], now: float | None = Non
     now = now or time.time()
     out = {}
     for pid, entry in list(inflight.items()):
-        if not entry["thread"].is_alive():
+        label = JOB_LABELS.get(entry["job"], entry["job"])
+        if entry.get("queued"):
+            step = _step(store, pid, entry["job"], None)
+            step.update(label=entry["reason"], target={"tab": "activity"})
+            out[pid] = {"id": entry["id"], "job": entry["job"], "job_label": label, "step": step,
+                        "queued": True, "running": False, "started_at": None, "elapsed_s": 0,
+                        "reason": entry["reason"], "reason_code": entry["reason_code"], "position": entry["position"]}
             continue
-        out[pid] = {"running": True, "job": entry["job"], "job_label": JOB_LABELS.get(entry["job"], entry["job"]),
+        if not (entry["running"] if "running" in entry else entry["thread"].is_alive()):
+            continue
+        out[pid] = {"id": entry.get("id"), "queued": False, "running": True, "job": entry["job"], "job_label": label,
                     "started_at": entry["started"], "elapsed_s": round(now - entry["started"], 1),
                     "step": _step(store, pid, entry["job"], _running_run(store, pid))}
         if entry["job"] in ("run-client", "prepare-assets"):
@@ -103,7 +111,7 @@ def finished_entry(store: Store, pid: str, entry: dict) -> dict:
         if failed and not reason:
             reason = "CLIENT_FAILED" if entry["job"] == "run-client" else "ASSETS_FAILED"
     waiting = task_state == "WAITING_USER"
-    return {"project": pid, "job": entry["job"], "job_label": step["label"] if expected else JOB_LABELS.get(entry["job"], entry["job"]),
+    return {"id": entry.get("id"), "project": pid, "job": entry["job"], "job_label": step["label"] if expected else JOB_LABELS.get(entry["job"], entry["job"]),
             "started_at": entry["started"], "reason": reason, "state": "failed" if failed else "waiting" if waiting else "done",
             "finished_at": entry.get("finished") or time.time(), "elapsed_s": round((entry.get("finished") or time.time()) - entry["started"], 1), "step": step,
             "error": (entry.get("error") or result.get("error") or "")[:300] or None}

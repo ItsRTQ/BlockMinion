@@ -164,9 +164,11 @@ def prepare(store, pid, payload, *, resume):
     return plan, provider, cost, _workspace(store, pid), coding
 
 
-def run(store, pid, plan, provider, threshold, workspace, coding=None, *, stop=None):
+def run(store, pid, plan, provider, threshold, workspace, coding=None, *, stop=None, consent_started=None):
     """Recheck between calls. No automatic retries, controller gates or implicit grants."""
     started = time.monotonic()
+    # Waiting counts against the Launch or Resume approval, but not the reported execution time.
+    deadline = (started if consent_started is None else consent_started) + MAX_SECONDS
     runs, cost, unknown = [], Decimal(0), False
     limit = Decimal(str(threshold)) if threshold is not None else None
     source = coding["source"] if coding else None
@@ -227,7 +229,7 @@ def run(store, pid, plan, provider, threshold, workspace, coding=None, *, stop=N
             if task["role"] not in chat.FOLLOW_UP_ROLES or ":REPAIR:" in tid:
                 reason = "Review the next task in Activity."
                 break
-        if len(runs) >= MAX_CALLS or (limit is not None and cost >= limit) or time.monotonic() - started >= MAX_SECONDS:
+        if len(runs) >= MAX_CALLS or (limit is not None and cost >= limit) or time.monotonic() >= deadline:
             reason = "Call, spending or time limit reached. Review the remaining steps and resume the plan."
             break
         entry = next(a for a in plan["launched"]["applied"] if tid in a["tasks"])

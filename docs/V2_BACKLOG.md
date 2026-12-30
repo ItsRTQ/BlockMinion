@@ -2,6 +2,8 @@
 
 ## Beyond the first release
 
+- Coordinate work across separate UI servers and CLI processes. Keep same-project parallelism and automatic resumption after restart deferred until overlapping edits, stale permissions and recovery can be handled safely.
+
 - Evaluate standalone sprite tasks for Antigravity and Gemini through the reviewed designer workflow. Larger editable textures and layered worn armor remain deferred.
 
 - Extend removal beyond individually tracked recipes only when ownership and shared references can be verified. Items, blocks, mobs and mechanics need evidence that existing worlds can migrate or recover safely. Keep ambiguous assets until reviewed.

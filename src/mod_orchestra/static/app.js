@@ -94,6 +94,9 @@ async function api(path, payload, download = false) {
   if (!r.ok) throw Object.assign(new Error(body.error || r.statusText), {rejected:r.status >= 400 && r.status < 500});
   return body;
 }
+function jobNotice(job, started) {
+  toast(job?.queued ? copy(...queueLabel(job)) + " · " + copy(...queueHint(job)) : started, "ok");
+}
 const RUNTIME_LABELS = { "claude-code": "Claude Code", "gemini-cli": "Gemini CLI", "antigravity-cli": "Antigravity CLI" };
 let runtimeId = "claude-code";
 const runtimeName = (provider = runtimeId) => Object.hasOwn(RUNTIME_LABELS, provider) ? RUNTIME_LABELS[provider] : provider;
@@ -484,6 +487,7 @@ document.addEventListener("keydown", (e) => { if (e.key === "Escape") closeProje
 const isIdea = (p) => ["IDEA", "PLAN_READY"].includes(p.status);
 const versionLabel = (p) => p.version ? `v${p.version}` : "";
 function projectStatus(p) {
+  if (p.job?.queued) return queueLabel(p.job);
   if (isIdea(p)) return p.spec_state === "APPROVED" ? ["Approved", "Aprobado"] : ["Draft", "Borrador"];
   if (p.release?.test?.reason === "BUSY" || p.dispatching) return ["Working", "En curso"];
   if (p.status === "BUILD_FAILED") return ["Build failed", "Error de compilación"];
@@ -501,7 +505,7 @@ async function renderProjectList() {
   const list = qs("project-list"), request = ++listRequest;
   let projects; try { projects = await api("/api/projects"); } catch (e) { toast(e.message, "bad"); return []; }
   if (request !== listRequest) return projects;
-  const signature = JSON.stringify([selected, projects, lastProject?.release?.test, lastProject?.dispatching]);
+  const signature = JSON.stringify([selected, projects, lastProject?.release?.test, lastProject?.dispatching, lastProject?.job?.position]);
   if (listedProjects === signature) return projects;
   listedProjects = signature;
   list.replaceChildren();
@@ -668,6 +672,7 @@ async function renderEnv() {
   const ticket = navigation;
   const grid = qs("env-grid"); grid.replaceChildren();
   qs("runtime-card").classList.add("hidden");
+  qs("minions-card").classList.add("hidden");
   await renderRuntime(ticket);
   if (ticket !== navigation) return;
   const d = await api("/api/doctor");
@@ -686,11 +691,39 @@ async function renderEnv() {
   grid.append(item("Git", [["executable", d.git?.executable || "—"], ["version", d.git?.version]]));
 }
 
+let savingLimit = null;
+function renderLimit(saved) {
+  if (![1, 2, 3].includes(saved)) return;
+  qs("minions-card").classList.remove("hidden");
+  const limit = qs("env-minions"), note = qs("minion-note");
+  limit.value = saved;
+  limit.disabled = false;
+  localize(note, "", "");
+  limit.onchange = async () => {
+    limit.disabled = true;
+    localize(note, "Saving…", "Guardando…");
+    try {
+      savingLimit = api("/api/settings", {minion_limit: Number(limit.value)});
+      const result = await savingLimit;
+      if (![1, 2, 3].includes(result.minion_limit)) throw new Error();
+      saved = result.minion_limit;
+      localize(note, "Saved for all projects. Active tasks will finish.", "Guardado para todos los proyectos. Las tareas en curso terminarán.");
+    } catch {
+      localize(note, "Could not save. Check the setting again.", "No se pudo guardar. Revisa el ajuste de nuevo.");
+    } finally {
+      savingLimit = null;
+      limit.value = saved;
+      limit.disabled = false;
+    }
+  };
+}
 async function renderRuntime(ticket) {
   const sel = qs("env-provider"), note = qs("env-provider-note");
+  if (savingLimit) await savingLimit.catch(() => {});
   let s = await api("/api/settings");
   if (ticket !== navigation) return;
   qs("runtime-card").classList.remove("hidden");
+  renderLimit(s.minion_limit);
   useRuntime(s);
   const labels = { "claude-code": "Claude Code", "gemini-cli": "Gemini CLI", "antigravity-cli": "Antigravity CLI (agy)" };
   sel.replaceChildren();
@@ -783,6 +816,7 @@ let lastFp = null, deferredRefresh = null, lastRefreshAt = 0;
 const isProjectView = () => !qs("view-project").classList.contains("hidden");
 // what the page shows depends on this payload; the job's elapsed time moves on its own, so it is left out
 const fingerprint = (p) => JSON.stringify({ ...p, job: p.job ? { job: p.job.job, running: p.job.running, error: p.job.error,
+  id: p.job.id, queued: p.job.queued, reason_code: p.job.reason_code, position: p.job.position,
   run_revision: p.job.run_revision, stop_requested: p.job.stop_requested } : null });
 
 // The user opens a project: navigate to it and draw everything.
@@ -983,6 +1017,7 @@ function currentApproval(p, kind) {
 }
 function primaryAction(p) {
   const release = p.release, build = release?.build, test = releaseReason(p, "test");
+  if (p.job?.queued) return {label: queueLabel(p.job), art: "planning", hint: queueHint(p.job)};
   const label = [`Test ${p.name}`, `Probar ${p.name}`];
   const operation = !release?.recovery && (release?.operation || (p.job?.running && p.job.job));
   if (operation === "build") return {running: "build", label: ["Building…", "Compilando…"], art: "building",
@@ -1266,6 +1301,8 @@ function renderProgress(p, plan = chatPlans.get(p)) {
   const visit = tab => goTo(p.id, {tab});
   if (p.release?.recovery || primary.running || primary.action === "error" || (primary.action === "changes" && !designs.length)) {
     box.classList.add("hidden"); return;
+  } else if (p.job?.queued) {
+    box.append(localText("p", "This task will start automatically. You can cancel it in Activity.", "Esta tarea se iniciará automáticamente. Puedes cancelarla en Actividad."));
   } else if (p.dispatching || p.guidance.busy) {
     box.append(localText("p", "Work is in progress. Your chat is saved.", "Hay una tarea en curso. Tu chat está guardado."));
   } else if (review) {
@@ -1450,13 +1487,13 @@ async function runRelease(p, action, pendingApproval, stillCurrent = () => true)
 // Follow only the job started by this click. Reloading the page or discovering a
 // completed build in Activity must never start a game permission request.
 async function waitForTestBuild(p, started, active) {
-  if (started?.started !== true || started.project !== p.id || started.job !== "build" ||
-      !Number.isFinite(started.started_at) || !active()) return;
-  const matches = job => job?.job === "build" && job.started_at === started.started_at;
+  if (!(started?.started === true || (started?.queued === true && started.id)) ||
+      started.project !== p.id || started.job !== "build" || !active()) return;
+  const matches = job => job?.job === "build" && sameJob(started, job);
   await refreshProject(p.id, true);
   if (!active()) return;
   let job = lastProject.job;
-  while (matches(job) && job.running && active()) {
+  while (matches(job) && (job.queued || job.running) && active()) {
     await new Promise(resolve => setTimeout(resolve, 1500));
     if (!active()) return;
     job = await api(`/api/project/${p.id}/job`);
@@ -1520,7 +1557,7 @@ async function runPrimary(p, buildOnly = false) {
   // The build approval covers compilation alone. Match the new artifact and
   // obtain separate consent for game files or the freshly verified client.
   const next = completed && active() && primaryAction(lastProject);
-  const ready = () => active() && lastProject.job?.job === "build" && lastProject.job.started_at === completed.started_at &&
+  const ready = () => active() && lastProject.job?.job === "build" && sameJob(completed, lastProject.job) && !lastProject.job.queued &&
     lastProject.job.running === false && !lastProject.job.error && lastProject.job.result?.status === "BUILD_PASS" &&
     lastProject.release.artifact_sha256 === completed.result.evidence.artifact_sha256 &&
     releaseReason(lastProject, "package") === "NONE" && primaryAction(lastProject).action === next.action;
@@ -1552,7 +1589,23 @@ function renderNow(p) {
   else localize(qs("now-headline"), g.headline, (!g.busy && headlines[g.stage]) || g.headline);
   localize(qs("now-detail"), g.detail || "", g.detail === "No agent has run yet." ? "Todavía no se ha ejecutado ningún agente." : g.detail || "");
   const busy = qs("now-busy"); busy.classList.toggle("hidden", !p.dispatching);
-  if (p.dispatching && game) {
+  busy.querySelector(".spinner").classList.toggle("hidden", !!p.job?.queued);
+  busy.querySelector("button")?.remove();
+  if (p.job?.queued) {
+    localize(qs("now-headline"), ...queueLabel(p.job));
+    localize(qs("now-detail"), "This task will start automatically. Canceling keeps saved changes.", "La tarea se iniciará automáticamente. Cancelarla conserva los cambios guardados.");
+    localize(qs("now-busy-text"), ...queueDescription(p.job));
+    busy.append(localButton("Cancel queued task", "Cancelar tarea en cola", async () => {
+      if (!onProject(p) || !sameWorkspace(p) || !p.job.id) return;
+      try {
+        await api(`/api/project/${p.id}/cancel-job`, {id:p.job.id});
+        toast(copy("Removed from queue.", "Tarea retirada de la cola."), "ok");
+      } finally {
+        if (onProject(p)) await refreshProject(p.id, true);
+        await Activity.poll();
+      }
+    }, "mini secondary"));
+  } else if (p.dispatching && game) {
     localize(qs("now-busy-text"), ...primary.label);
     localize(qs("now-headline"), ...primary.label);
     localize(qs("now-detail"), ...(primary.hint || releaseReasons.BUSY));
@@ -1563,7 +1616,7 @@ function renderNow(p) {
   }
   const steps = qs("now-steps"); steps.replaceChildren();
   const jr = qs("now-job"); jr.classList.add("hidden");
-  if (p.job && !p.job.running && (game || p.job.result || p.job.error)) {
+  if (p.job && !p.job.queued && !p.job.running && (game || p.job.result || p.job.error)) {
     const result = p.job.result;
     const failed = p.job.error || result?.status === "BUILD_FAILED" || (game &&
       (result?.status !== (preparing ? "ASSETS_READY" : "CLIENT_CLOSED") || result?.killed || result?.timed_out ||
@@ -1736,8 +1789,8 @@ function actionButton(p, s) {
         `Start ONE ${runtimeName()} worker for ${s.payload.task || "the next task"}?\nUses your installed ${runtimeName()} and your session. It cannot approve, decide or build.\n${billing}`,
         `¿Ejecutar un agente de ${runtimeName()} para ${s.payload.task || "la siguiente tarea"}?\nUsará tu instalación y tu sesión. No podrá aprobar, decidir ni compilar.\n${billing}`
       ), { title: copy("Run an agent", "Ejecutar un agente"), ok: copy("Run agent", "Ejecutar agente"), cancel: copy("Cancel", "Cancelar") })) return;
-      await api(`/api/project/${id}/dispatch`, { task: s.payload.task, provider });
-      toast(copy("Agent started. The banner at the bottom follows it; this page stays where it is.", "El agente está en marcha. Puedes seguirlo en la barra inferior."), "ok"); await openProject(id);
+      const job = await api(`/api/project/${id}/dispatch`, { task: s.payload.task, provider });
+      jobNotice(job, copy("Agent started. The banner at the bottom follows it; this page stays where it is.", "El agente está en marcha. Puedes seguirlo en la barra inferior.")); await openProject(id);
     }, "primary");
     case "answer": return localButton("Answer", "Responder", async () => {
       const text = await promptBox(s.label.replace(/^Answer: /, ""), "", { title: copy("Answer the interpreter", "Responder al intérprete"), ok: copy("Send answer", "Enviar respuesta"), multiline: true, required: true });
@@ -1755,8 +1808,8 @@ function actionButton(p, s) {
         const provider = runtimeId;
         const budget = await askAutopilotBudget(5, 5, copy("Approve and run", "Aprobar y ejecutar"));
         if (budget == null) return;
-        await approve({ autopilot: true, provider, max_runs: 5, max_cost_usd: budget });
-        toast(copy("Approved. Autopilot running; it stops when it needs you.", "Plan aprobado. Autopilot se detendrá cuando te necesite."), "ok"); await openProject(id);
+        const job = await approve({ autopilot: true, provider, max_runs: 5, max_cost_usd: budget });
+        jobNotice(job, copy("Approved. Autopilot running; it stops when it needs you.", "Plan aprobado. Autopilot se detendrá cuando te necesite.")); await openProject(id);
       }, "secondary"));
       return wrap; }
     case "generate": return localButton("Generate source", "Generar código", () => run(() => api(`/api/project/${id}/generate`, {}), copy("Source generated (unverified).", "Código generado, pendiente de verificación.")), "primary");
@@ -2042,11 +2095,11 @@ async function renderGallery(p) {
       const out = await api(`/api/project/${p.id}/feedback`, body);
       if (executionBlocked()) return openDesignRequest(p, out.task, true);
       if (!await confirmBox("Feedback saved. Start the designer now? (about $12 and 24 minutes)", { title: "Start the designer", ok: "Start designer", cancel: "Not now" })) { await openProject(p.id); return; }
-      await api(`/api/project/${p.id}/dispatch`, { task: out.task }); toast("Designer started with your feedback.", "ok"); await openProject(p.id);
+      jobNotice(await api(`/api/project/${p.id}/dispatch`, { task: out.task }), "Designer started with your feedback."); await openProject(p.id);
     }, "primary"));
     if (executionBlocked()) {
       if (!m.modification && mediatedDesign(p, modelTask) && (modelTask.state === "READY" || designRetry(modelTask))) row.append(designButton(p, modelTask));
-    } else if (m.task_state === "READY") row.append(btn("Run designer as is", async () => { await api(`/api/project/${p.id}/dispatch`, { task: m.task }); toast("Designer started.", "ok"); await openProject(p.id); }));
+    } else if (m.task_state === "READY") row.append(btn("Run designer as is", async () => { jobNotice(await api(`/api/project/${p.id}/dispatch`, { task: m.task }), "Designer started."); await openProject(p.id); }));
     if (m.bbmodel) {
       row.append(btn("Open in Blockbench", async () => { const out = await api(`/api/project/${p.id}/open-model`, { mob: m.mob }); toast(out.note || `Opening ${out.opened.split(/[\\/]/).pop()} in ${out.app ? "Blockbench" : "the default app"}…`, "ok"); }, "secondary"));
       row.append(btn("Install my Blockbench edits", async () => {
@@ -2146,7 +2199,7 @@ function planStepRun(p, run, busy, plan) {
       review.disabled ||= busy;
       return review;
     }
-    const b = btn(label, async () => { if (retry) await api(`/api/task/${encodeURIComponent(task)}/requeue`, { reason: "retried from the plan" }); await api(`/api/project/${p.id}/dispatch`, { task }); toast(`Step ${run.step} is running.`, "ok"); await chatRefresh(p.id); }, retry ? "mini secondary" : "mini primary");
+    const b = btn(label, async () => { if (retry) await api(`/api/task/${encodeURIComponent(task)}/requeue`, { reason: "retried from the plan" }); jobNotice(await api(`/api/project/${p.id}/dispatch`, { task }), `Step ${run.step} is running.`); await chatRefresh(p.id); }, retry ? "mini secondary" : "mini primary");
     if (busy || executionBlocked()) { b.disabled = true; b.title = executionBlocked() ? copy(...providerBlockMessage()) : "Another task is running: one at a time"; } return b; };
   box.append(el("span", STEP_WORD[run.status] || run.status, "plan-state " + run.status));
   if (run.tasks && run.tasks.length > 1) box.append(el("span", `${run.done_tasks} of ${run.tasks.length} parts`, "muted"));
@@ -2233,14 +2286,15 @@ function hideBubble() { clearTimeout(bubbleTimer); qs("chat-bubble").classList.a
 function sayBubble(p, text, tone, prog) {
   const box = qs("chat-bubble"), fab = qs("chat-fab"); box.replaceChildren(); box.className = "chat-bubble " + (tone || "");
   const words = btn(text, () => openDock(true), "bubble-text"); words.title = "Open the chat"; box.append(words);
-  const ready = prog && !prog.busy && prog.steps.find((s) => s.status === "ready");
-  if (ready && tone !== "bad" && canDispatch(ready.start)) box.append(btn(`Start step ${ready.step}`, async () => { hideBubble(); await api(`/api/project/${p.id}/dispatch`, { task: ready.start }); toast(`Step ${ready.step} is running.`, "ok"); await chatRefresh(p.id); }, "mini primary"));
+  const ready = prog && !p.dispatching && !prog.busy && prog.steps.find((s) => s.status === "ready");
+  if (ready && tone !== "bad" && canDispatch(ready.start)) box.append(btn(`Start step ${ready.step}`, async () => { hideBubble(); jobNotice(await api(`/api/project/${p.id}/dispatch`, { task: ready.start }), `Step ${ready.step} is running.`); await chatRefresh(p.id); }, "mini primary"));
   const x = btn("×", () => hideBubble(), "tag-x"); x.setAttribute("aria-label", "Dismiss"); box.append(x);
   fab.classList.remove("hop"); void fab.offsetWidth; fab.classList.add("hop");   // one small hop to catch the eye
   document.body.classList.add("bubble-on"); clearTimeout(bubbleTimer); bubbleTimer = setTimeout(hideBubble, 12000);
 }
 function dockStatus(p, v) {
   const box = qs("chat-dock-status"), plan = v.plan, prog = plan && plan.progress; box.replaceChildren();
+  if (p.job?.queued) return box.append(localText("span", ...queueLabel(p.job)));
   if (v.thinking) return box.append("thinking…");
   if (prog) {
     const skipped = skippedSteps(prog);
@@ -2248,7 +2302,7 @@ function dockStatus(p, v) {
       `Plan · ${prog.done} completados, ${skipped.length} omitidos`));
     else box.append(prog.state === "done" ? `plan done: ${prog.done} of ${prog.total}` : `plan: ${prog.done} of ${prog.total} steps` + (prog.state === "stopped" ? " · a step stopped" : prog.state === "running" ? " · running" : ""));
     const ready = prog.steps.find((s) => s.status === "ready");
-    if (ready && !prog.busy && canDispatch(ready.start)) box.append(btn(`Start step ${ready.step}`, async () => { await api(`/api/project/${p.id}/dispatch`, { task: ready.start }); toast(`Step ${ready.step} is running.`, "ok"); await chatRefresh(p.id); }, "mini primary"));
+    if (ready && !prog.busy && canDispatch(ready.start)) box.append(btn(`Start step ${ready.step}`, async () => { jobNotice(await api(`/api/project/${p.id}/dispatch`, { task: ready.start }), `Step ${ready.step} is running.`); await chatRefresh(p.id); }, "mini primary"));
   } else if (plan?.removal) box.append(localText("span", "Review the removal in chat.", "Revisa la eliminación en el chat."));
   else if (plan && plan.steps && plan.steps.length) box.append("a plan is ready: open the chat to launch it");
 }
@@ -2566,6 +2620,11 @@ function showIdeaActions(p) {
   const retry = ["FAILED", "BLOCKED", "CANCELLED"].includes(state);
   const note = el("p"); note.setAttribute("role", "status"); box.replaceChildren(note);
   qs("chat-send").disabled = busy || chatState.sending.has(p.id);
+  if (p.job?.queued) {
+    localize(note, "Your idea is saved and waiting in the queue.", "Tu idea está guardada y en cola.");
+    box.append(localButton("Open Activity", "Abrir Actividad", () => goTo(p.id, {tab:"activity"})));
+    return;
+  }
   if (busy) {
     localize(note, "Working on this project… Your messages are saved.", "Trabajando en este proyecto… Tus mensajes están guardados.");
     return;
@@ -2658,7 +2717,7 @@ function discussionButton(p, tid, retry, labels) {
 }
 function showConversationActions(p, v) {
   const box = qs("idea-next"), tid = v.pending_turn;
-  const canAsk = tid && ["READY", "FAILED", "BLOCKED"].includes(v.pending_state);
+  const canAsk = !p.job?.queued && tid && ["READY", "FAILED", "BLOCKED"].includes(v.pending_state);
   box.classList.toggle("hidden", !canAsk); box.replaceChildren();
   if (!canAsk) return;
   const retry = v.pending_state !== "READY";
@@ -3214,7 +3273,7 @@ async function renderChat(p) {
   box.dataset.reply = reply;
   if (!v.plan?.steps?.length || incoming) selectChatPane("chat-messages");
   document.querySelector(".chat-right").classList.toggle("hidden", draft || !v.plan?.steps?.length);
-  chatState.limits = v.file_limits || chatState.limits; fabState(v); chatNews(p, v); dockStatus(p, v);
+  chatState.limits = v.file_limits || chatState.limits; fabState(p.job?.queued ? {} : v); chatNews(p, v); dockStatus(p, v);
   if (!chatState.busy && v.waiting_files) { chatState.files = v.waiting_files; renderChatFiles(); }   // files attached and not sent yet survive a reload
   const stick = box.scrollTop + box.clientHeight >= box.scrollHeight - 8;
   const fold = disclosures(box, planBox);
@@ -3270,7 +3329,7 @@ async function renderChat(p) {
     if (pointed.length || about.length) { const row = el("div", null, "chat-points sent"); for (const c of pointed.slice(0, 14)) row.append(cardChip(p.id, c)); if (pointed.length > 14) row.append(el("span", `+${pointed.length - 14} more`, "muted")); for (const t of about) row.append(taskChip(t)); d.append(row); }
     const sent = (m.meta && m.meta.attachments) || []; if (sent.length) { const row = el("div", null, "chat-files sent"); for (const f of sent) row.append(chatFileChip(p.id, f)); d.append(row); }
     box.append(d); }
-  if (v.thinking) box.append(localText("div", "Coordinator is thinking…", "El coordinador está pensando…", "chat-msg thinking"));
+  if (v.thinking && !p.job?.queued) box.append(localText("div", "Coordinator is thinking…", "El coordinador está pensando…", "chat-msg thinking"));
   if (switching || stick || v.thinking) box.scrollTop = box.scrollHeight;
   planBox.replaceChildren();
   if (draft) return;
@@ -3330,7 +3389,9 @@ async function renderChat(p) {
     if (!coding && canRun()) planBox.append(localText("p",
       "Run this plan and its follow-up tasks in order. Pauses for decisions or after an hour. Building and testing need separate approval.",
       "Ejecuta el plan y sus tareas derivadas en orden. Se pausa si hace falta una decisión o tras una hora. Compilar y probar requieren otra aprobación.", "muted"));
-    if (p.job?.running && p.job.run_revision && prog) {
+    if (p.job?.queued && prog) {
+      planBox.append(localText("p", ...queueLabel(p.job), "muted"));
+    } else if (p.job?.running && p.job.run_revision && prog) {
       planBox.append(runningPlanControls(p, prog));
     } else if (plan.launched && prog) {
       if (plan.launched.automatic && (prog.state === "ready" || (coding && review.retry))) {
@@ -3382,8 +3443,8 @@ async function renderChat(p) {
         const out = await api(`/api/project/${p.id}/chat-launch`, {turn: plan.turn, provider, plan_revision: policy?.revision});
         if (!onProject(p) || provider !== runtimeId) return;
         if (mediated && out.first) return openDesignRequest(p, out.first, true);
-        if (!mediated && out.first) await api(`/api/project/${p.id}/dispatch`, { task: out.first, provider });
-        toast(copy("Plan started. Start each next step here.", "Plan iniciado. Inicia los siguientes pasos aquí."), "ok");
+        const job = !mediated && out.first && await api(`/api/project/${p.id}/dispatch`, { task: out.first, provider });
+        jobNotice(job, copy("Plan started. Start each next step here.", "Plan iniciado. Inicia los siguientes pasos aquí."));
         await chatRefresh(p.id);
       }, recommendSample && v.sample.sample_first ? "secondary" : "primary");
       launch.disabled = !!blocked || !!p.dispatching;
@@ -3578,10 +3639,10 @@ async function submitChat({task, retry, local = false} = {}) {
     const out = local ? await api(`/api/project/${p.id}/answer`, {text}) :
       await api(`/api/project/${p.id}/chat-send`, payload);
     if (!sameWorkspace(p)) return;
-    if (!local && !out.started && !out.saved) throw new Error("Unknown response");
+    if (!local && !out.started && !out.queued && !out.saved) throw new Error("Unknown response");
     uncertainTurns.delete(p.id);
     chatIssues.delete(p.id);
-    if (!local && !out.started) chatIssues.set(p.id, [
+    if (!local && !out.started && !out.queued) chatIssues.set(p.id, [
       "Saved. The result is uncertain. Check the conversation before retrying. Another call may cost money.",
       "Guardado. Resultado incierto. Revisa la conversación antes de reintentar. Otra consulta puede tener coste."]);
     if (chatState.pid === p.id) selectChatPane("chat-messages");
@@ -3746,7 +3807,7 @@ function animatePanel(p, kind, ident, title) {
     const chained = (out.plan || []).length > 1;
     if (await confirmBox((chained ? "Some of these moments do not exist in the code yet, so a coder makes them first and the designer follows:\n\n" : "Saved. ") + steps + "\n\nStart now? Each step is an agent run.",
                          { title: chained ? "Start the plan" : "Start the designer", ok: chained ? "Start the plan" : "Start designer", cancel: "Not now" })) {
-      await api(`/api/project/${p.id}/dispatch`, { task: out.first }); toast(chained ? "Coder started; the designer follows when it is done." : "Designer animating…", "ok");
+      jobNotice(await api(`/api/project/${p.id}/dispatch`, { task: out.first }), chained ? "Coder started; the designer follows when it is done." : "Designer animating…");
     }
     await refreshProject(p.id);
   }, "primary"));
@@ -3778,7 +3839,7 @@ async function make3d(p, f) {
             : f.kind === "block" ? await api(`/api/project/${p.id}/block3d`, { block: f.identifier, notes: (notes.notes || "").trim() })
                            : await api(`/api/project/${p.id}/item3d`, { item: f.identifier, notes: (notes.notes || "").trim() });
   if (await confirmBox("Request saved. Start the designer now?", { title: "Start the designer", ok: "Start designer", cancel: "Not now" })) {
-    await api(`/api/project/${p.id}/dispatch`, { task: out.task }); toast("Designer building the 3D model…", "ok");
+    jobNotice(await api(`/api/project/${p.id}/dispatch`, { task: out.task }), "Designer building the 3D model…");
   }
   await refreshProject(p.id);
 }
@@ -3798,7 +3859,7 @@ function modifyPanel(p, m) {
       const task = actionableDesigns(p).find(t => t.id === m.task);
       if (task) pend.append(designButton(p, task, "mini primary"));
       else pend.append(localButton("View tasks", "Ver tareas", () => goTo(p.id, {tab: "tasks"})));
-    } else pend.append(btn("Run designer", async () => { await api(`/api/project/${p.id}/dispatch`, { task: m.task }); toast("Designer started on the modification.", "ok"); await refreshProject(p.id); }, "mini"));
+    } else pend.append(btn("Run designer", async () => { jobNotice(await api(`/api/project/${p.id}/dispatch`, { task: m.task }), "Designer started on the modification."); await refreshProject(p.id); }, "mini"));
     pend.append(btn("Cancel modification", async () => { await api(`/api/project/${p.id}/model-edit-cancel`, { mob: m.mob }); toast("Modification cancelled. The model stays as it is.", "ok"); await refreshProject(p.id); }, "mini secondary"));
     box.append(pend);
     return box;
@@ -3812,7 +3873,7 @@ function modifyPanel(p, m) {
     const out = await api(`/api/project/${p.id}/model-edit`, { mob: m.mob, text, may_change });
     if (executionBlocked()) return openDesignRequest(p, out.task, true);
     if (await confirmBox("Modification saved. Start the designer now? It works on this model and only on what you asked.", { title: "Start the designer", ok: "Start designer", cancel: "Not now" })) {
-      await api(`/api/project/${p.id}/dispatch`, { task: out.task }); toast("Designer started on the modification.", "ok");
+      jobNotice(await api(`/api/project/${p.id}/dispatch`, { task: out.task }), "Designer started on the modification.");
     }
     await refreshProject(p.id);
   }, "primary");
@@ -3999,7 +4060,7 @@ async function renderFeatures(p) {
       const text = ta.value.trim(); if (!text) throw new Error("Say what you want first");
       const out = await api(`/api/project/${p.id}/ask`, { text });
       if (await confirmBox("The planner reads the project and writes the plan (one agent run); the steps then appear in Now and start in order. Start it?", { title: "Plan it", ok: "Start planner", cancel: "Not now" })) {
-        await api(`/api/project/${p.id}/dispatch`, { task: out.task }); toast("Planner working… the plan's tasks appear in Now.", "ok");
+        jobNotice(await api(`/api/project/${p.id}/dispatch`, { task: out.task }), "Planner working… the plan's tasks appear in Now.");
       }
       ta.value = ""; await refreshProject(p.id);
     }, "primary"));
@@ -4069,8 +4130,8 @@ async function renderFeatures(p) {
         const pending = pendingDesign(p, "ARMOR3D:" + mat);
         const labels = pending ? ["Saved 3D request", "Solicitud 3D guardada"] : ["Design 3D armor", "Diseñar armadura 3D"];
         acts.append(localButton(...labels, () => requestMediatedModel(p, mat, "ARMOR3D", "armor3d-design", "material", mat), "mini primary"));
-      } else if (is3d) acts.append(btn("Design 3D armor", async () => { const notes = await promptBox(`Notes for the designer about the ${mat} 3D armor (silhouette, crest, pauldrons, colours), or leave empty:`, ""); if (notes === null) return; const out = await api(`/api/project/${p.id}/armor3d-design`, { material: mat, notes }); if (await confirmBox(`Task ${out.task} created. Start the designer now? (~$1–2, 3–6 min)`)) { await api(`/api/project/${p.id}/dispatch`, { task: out.task }); toast("Designer modelling the armor in Blockbench; renders appear here when done.", "ok"); } await openProject(p.id); }, "mini primary"));
-      else acts.append(btn("Design worn armor", async () => { const notes = await promptBox(`Notes for the designer about the ${mat} worn armor (style, motifs, colours), or leave empty:`, ""); if (notes === null) return; const out = await api(`/api/project/${p.id}/armor-design`, { material: mat, notes }); if (await confirmBox(`Task ${out.task} created. Start the designer now? (~$1, 2–4 min)`)) { await api(`/api/project/${p.id}/dispatch`, { task: out.task }); toast("Designer painting the worn armor; renders appear here when done.", "ok"); } await openProject(p.id); }, "mini primary"));
+      } else if (is3d) acts.append(btn("Design 3D armor", async () => { const notes = await promptBox(`Notes for the designer about the ${mat} 3D armor (silhouette, crest, pauldrons, colours), or leave empty:`, ""); if (notes === null) return; const out = await api(`/api/project/${p.id}/armor3d-design`, { material: mat, notes }); if (await confirmBox(`Task ${out.task} created. Start the designer now? (~$1–2, 3–6 min)`)) { jobNotice(await api(`/api/project/${p.id}/dispatch`, { task: out.task }), "Designer modelling the armor in Blockbench; renders appear here when done."); } await openProject(p.id); }, "mini primary"));
+      else acts.append(btn("Design worn armor", async () => { const notes = await promptBox(`Notes for the designer about the ${mat} worn armor (style, motifs, colours), or leave empty:`, ""); if (notes === null) return; const out = await api(`/api/project/${p.id}/armor-design`, { material: mat, notes }); if (await confirmBox(`Task ${out.task} created. Start the designer now? (~$1, 2–4 min)`)) { jobNotice(await api(`/api/project/${p.id}/dispatch`, { task: out.task }), "Designer painting the worn armor; renders appear here when done."); } await openProject(p.id); }, "mini primary"));
       acts.append(btn("Retint worn armor", async () => { const choice = await promptBox(`Worn armor for "${mat}":\n• leave EMPTY = match the icon's colours automatically\n• or type a colour like #2a9d8f`, ""); if (choice === null) return; const payload = choice.trim() ? { material: mat, color: choice.trim() } : { material: mat, match_icon: true }; const out = await api(`/api/project/${p.id}/retint-armor`, payload); toast(out.note, "ok"); await openProject(p.id); }, "mini secondary"));
       for (const layer of ["1", "2"]) { const upA = uploadInput(async (b64) => { const out = await api(`/api/project/${p.id}/set-texture`, { kind: "armor_layer_" + layer, identifier: mat, png_base64: b64 }); toast(out.note, "ok"); await openProject(p.id); }); acts.append(upA, btn(`Upload layer ${layer} (64×32)`, () => upA.click(), "mini secondary")); }
       head.append(acts); card.append(head);
@@ -4134,7 +4195,7 @@ qs("sprites-go").onclick = async () => {
   try {
     const out = await api(`/api/project/${selected}/sprites`, { identifiers, notes: qs("sprites-notes").value, armor });
     closeModal("modal-sprites");
-    if (await confirmBox(`Redesign ${out.task} created for ${identifiers.length} icon(s)${armor.length ? " + " + armor.length + " armor set(s)" : ""}. Start the designer now?`)) { await api(`/api/project/${selected}/dispatch`, { task: out.task }); toast("Designer painting… the contact sheet appears in Items when done.", "ok"); }
+    if (await confirmBox(`Redesign ${out.task} created for ${identifiers.length} icon(s)${armor.length ? " + " + armor.length + " armor set(s)" : ""}. Start the designer now?`)) { jobNotice(await api(`/api/project/${selected}/dispatch`, { task: out.task }), "Designer painting… the contact sheet appears in Items when done."); }
     await openProject(selected);
   } catch (err) { toast(err.message, "bad"); }
 };
@@ -4412,7 +4473,7 @@ qs("feature-form").onsubmit = async (e) => {
   try {
     const out = await api(`/api/project/${selected}/feature`, { title: qs("ft-title").value, description: qs("ft-desc").value, acceptance, derived_from });
     qs("feature-form").reset(); closeModal("modal-feature");
-    if (await confirmBox(`Card "${out.card.title}" created and task ${out.task} queued. Start the coder now?`)) { await api(`/api/project/${selected}/dispatch`, { task: out.task }); toast("Coder implementing the feature; the card updates when it finishes.", "ok"); }
+    if (await confirmBox(`Card "${out.card.title}" created and task ${out.task} queued. Start the coder now?`)) { jobNotice(await api(`/api/project/${selected}/dispatch`, { task: out.task }), "Coder implementing the feature; the card updates when it finishes."); }
     await openProject(selected);
   } catch (err) { toast(err.message, "bad"); }
 };

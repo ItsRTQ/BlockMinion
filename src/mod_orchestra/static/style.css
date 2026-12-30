@@ -119,6 +119,8 @@ button.proj-menu-item.is-risky{color:var(--bad)}button.proj-menu-item.is-risky:h
 .who.user{color:var(--warn)}.who.agent{color:var(--purple)}.who.controller{color:var(--info)}
 .stepcard .lbl{font-weight:600}.stepcard .det{color:var(--muted);font-size:12px}
 .busy{display:flex;align-items:center;gap:10px;color:var(--info);font-weight:600;white-space:nowrap;font-family:var(--display);letter-spacing:.04em}
+.now-head:has(#now-busy button),#now-busy:has(button),#minions-card .form.inline{flex-wrap:wrap}
+#now-busy:has(button){white-space:normal;font-family:inherit;font-size:14px;letter-spacing:normal}
 .spinner{width:14px;height:14px;border-radius:50%;border:2px solid var(--line-2);border-top-color:var(--accent);animation:spin .8s linear infinite;display:inline-block;box-shadow:0 0 8px rgba(var(--cyan-rgb),.4)}
 @keyframes spin{to{transform:rotate(360deg)}}
 .job-result{margin-top:12px;padding:10px 12px;border-radius:var(--radius-s);background:var(--bg);border:1px solid var(--line-2);font-family:var(--mono);font-size:12px;white-space:pre-wrap;max-height:240px;overflow:auto;box-shadow:inset 0 0 24px rgba(0,0,0,.4)}
@@ -358,6 +360,9 @@ button.danger{background:linear-gradient(135deg,#ff5c7a,#c2304f);color:#fff;bord
 .proj .pwork{display:block;font-size:10px;font-family:var(--display);letter-spacing:.06em;margin-top:3px}.proj .pwork[hidden]{display:none}
 .proj .pwork.running{color:var(--accent);animation:actpulse 1.6s ease-in-out infinite}.proj .pwork.done{color:var(--ok)}.proj .pwork.failed{color:var(--bad)}.proj .pwork.waiting{color:var(--warn)}
 .proj.working{box-shadow:inset 2px 0 0 var(--accent),0 0 14px rgba(var(--cyan-rgb),.16)}
+.proj .pwork.queued,.act-badge.queued{color:var(--info)}
+.act-badge.queued,.activity-pill.queued{border-color:var(--info)}
+.activity-pill.queued .act-dot{background:var(--info)}
 .flash{animation:flashfocus 1.6s ease-out 1}@keyframes flashfocus{0%{box-shadow:0 0 0 2px var(--accent),0 0 24px rgba(var(--cyan-rgb),.5)}100%{box-shadow:0 0 0 0 transparent}}
 @media (prefers-reduced-motion:reduce){.activity-pill.running .act-dot,.proj .pwork.running,.flash{animation:none}}
 

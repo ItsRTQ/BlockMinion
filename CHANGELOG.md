@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- **Minions in action.** Choose how many projects can run at once in Settings. BlockMinion starts with one and supports up to three. Activity shows why a project is waiting and lets you cancel that request. Each project still runs one job at a time.
+
 - **Editable sprites.** The Designer can revise part of a 16×16 item icon or block texture, preserve layers and recolor a shared shade. BlockMinion generates a close-up preview of accepted icons.
 
 - **Blockbench detection.** Settings now recognizes Blockbench Desktop in standard Windows and macOS locations even when the app is missing from `PATH`. The desktop app remains optional.
