@@ -46,15 +46,16 @@ class ProviderCapabilities:
     attachments: bool = False
     actions: tuple[str, ...] = ()
     fabric_hooks: bool = False
+    local_removal: bool = False  # A controller-only review. Never a worker action.
 
 
-_DIRECT = ProviderCapabilities("direct", "direct", "direct", True, ACTIONS)
+_DIRECT = ProviderCapabilities("direct", "direct", "direct", True, ACTIONS, local_removal=True)
 _UNSUPPORTED = ProviderCapabilities()
 PROVIDER_CAPABILITIES = {
     "claude-code": _DIRECT,
     "gemini-cli": ProviderCapabilities("reviewed", "none", "reviewed", False, DESIGN_ACTIONS),
     "antigravity-cli": ProviderCapabilities("reviewed", "reviewed", "reviewed", False, CODE_ACTIONS + DESIGN_ACTIONS,
-                                            fabric_hooks=True),
+                                            fabric_hooks=True, local_removal=True),
     "fake": _DIRECT,  # The offline adapter also stands in for Claude in attachment tests.
 }
 

@@ -382,11 +382,14 @@ class UiApi(unittest.TestCase):
         policies = out["capabilities"]
         self.assertTrue(policies["claude-code"]["attachments"])
         self.assertEqual(policies["claude-code"]["coding"], "direct")
+        self.assertTrue(policies["claude-code"]["local_removal"])
+        self.assertNotIn("remove", policies["claude-code"]["actions"])
         self.assertEqual(policies["antigravity-cli"], {
             "execution": "reviewed", "coding": "reviewed", "design": "reviewed",
             "attachments": False, "actions": ["feature", "change", "animate", "make_3d", "modify_model"],
-            "fabric_hooks": True})
+            "fabric_hooks": True, "local_removal": True})
         self.assertEqual(policies["gemini-cli"]["coding"], "none")
+        self.assertFalse(policies["gemini-cli"]["local_removal"])
         self.assertNotIn("feature", policies["gemini-cli"]["actions"])
         self.assertNotIn("codex", policies)
         for endpoint in ("dispatch", "chat-launch", "orchestrate"):

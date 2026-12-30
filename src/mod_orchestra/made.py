@@ -107,6 +107,18 @@ def entries(store: Store, pid: str) -> dict[str, dict]:
     return load(store, pid)["entries"]
 
 
+def retire_recipe(store: Store, pid: str, card: str, recipe: str) -> None:
+    """Forget only this card's declared recipe. Persist the completed backfill before retiring the card."""
+    reg = load(store, pid, persist=False)
+    entry = reg["entries"].get(recipe)
+    if entry and (entry.get("card") != card or entry.get("kind") != "content"):
+        raise StateError("The recipe belongs to other content. Review its use first.")
+    reg["entries"].pop(recipe, None)
+    if any(e.get("card") == card for e in reg["entries"].values()):
+        raise StateError("The feature has other content. Review its use first.")
+    _save(store, pid, reg)
+
+
 def _title(cid: str) -> str:
     return cid.replace("_", " ").capitalize()
 

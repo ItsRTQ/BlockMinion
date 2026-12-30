@@ -204,6 +204,15 @@ def create_feature_card(store: Store, pid: str, *, title: str, description: str,
     known.update(load(store, pid, persist=False)["entries"])
     if cid in known:
         raise InputError(f"A card named {cid!r} already exists")
+    # A retired card leaves its original tasks, runs and evidence in history.
+    # Never attach a newly created feature to those old task IDs.
+    past = {row["payload"]["card"]["id"] for row in store.events_of(pid, "FEATURE_REMOVED")}
+    if cid in past:
+        prefix, n = cid, 2
+        while cid in past or cid in known:
+            suffix = f"_{n}"
+            cid = prefix[:40 - len(suffix)] + suffix
+            n += 1
     bad = [d for d in (derived_from or []) if d not in known]
     if bad:
         raise InputError(f"derived_from references unknown cards: {bad}")
@@ -216,6 +225,17 @@ def create_feature_card(store: Store, pid: str, *, title: str, description: str,
                     (cid, pid, "custom", title, card["description"], owner, status, json.dumps(card["derived_from"]), "[]", "[]", json.dumps(card["acceptance"]), json.dumps(card["history"]), now, now))
         store.event(con, pid, owner, "CARD_CREATED", {"card": cid, "title": title})
     return card
+
+
+def retire_recipe(store: Store, pid: str, card_id: str, recipe: str, revision: str, operations: dict) -> None:
+    """Only called in the removal transaction. Keep evidence of the former card and its history."""
+    from . import made
+    card = custom_cards(store, pid)[card_id]
+    made.retire_recipe(store, pid, card_id, recipe)
+    with store.tx() as con:
+        con.execute("DELETE FROM feature_cards WHERE project_id=? AND id=?", (pid, card_id))
+        store.event(con, pid, "controller", "FEATURE_REMOVED",
+                    {"card": card, "recipe": recipe, "revision": revision, "operations": operations})
 
 
 def update_card(store: Store, pid: str, cid: str, *, by: str, description: str | None = None, files: list[str] | None = None,

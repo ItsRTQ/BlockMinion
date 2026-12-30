@@ -2,6 +2,8 @@
 
 ## Beyond the first release
 
+- Extend removal beyond individually tracked recipes only when ownership and shared references can be verified. Items, blocks, mobs and mechanics need evidence that existing worlds can migrate or recover safely. Keep ambiguous assets until reviewed.
+
 - Include incomplete copies with missing ownership records and temporary files still locked after the retry limit in the proposed storage review. Preserve those files until the creator can review them.
 
 - Offer a storage review for legacy imports, old launches and backups whose original project has been removed. Show the owner, size, and recovery impact before the creator chooses what to remove. Keep automatic cleanup limited to disposable files BlockMinion can identify.
@@ -40,7 +42,9 @@ The first release still requires its own RPG, upgrade, rollback and installation
 
 - Keep bounded coding approval scoped to Antigravity. Mixed coding and design automation, additional providers and cost forecasts need separate evidence. Validate proposed Minecraft changes against a real client, dedicated server and representative mod combinations before claiming compatibility.
 
-- Use the provider registry when evaluating Codex or other adapters. Verify per-role actions and approval behavior before enabling an adapter. Reviewed coding can now request supported vanilla tag additions and optional Fabric hooks for a single step. Retest the hook behavior and mod compatibility in an isolated client and server. Direct repair and research through Antigravity, additional tag families and arbitrary changes to other namespaces remain outside that route.
+- Plan Ollama as the first local model provider and Codex as a separate future adapter. Use the provider registry to verify model discovery, supported roles and approval behavior before enabling either integration. Reuse the controller's local removal checks.
+
+- Reviewed coding can now request supported vanilla tag additions and optional Fabric hooks for a single step. Retest the hook behavior and mod compatibility in an isolated client and server. Direct repair and research through Antigravity, additional tag families and arbitrary changes to other namespaces remain outside that route.
 
 - The current update flow keeps a single working draft alongside a saved build. A branch browser, multiple simultaneous drafts, comparisons across arbitrary versions and importing unrelated JARs remain outside the first release. The MVP still needs world migration and recovery evidence before claiming compatibility.
 - Keep creative scope independent of provider spending. Evaluate richer choice artwork and provider selection by stage after testing the existing two-ship interaction. Cross-provider automatic implementation needs its own approval design. Keep unsupported stages explicit.

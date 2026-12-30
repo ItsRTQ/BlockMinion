@@ -2249,7 +2249,8 @@ function dockStatus(p, v) {
     else box.append(prog.state === "done" ? `plan done: ${prog.done} of ${prog.total}` : `plan: ${prog.done} of ${prog.total} steps` + (prog.state === "stopped" ? " · a step stopped" : prog.state === "running" ? " · running" : ""));
     const ready = prog.steps.find((s) => s.status === "ready");
     if (ready && !prog.busy && canDispatch(ready.start)) box.append(btn(`Start step ${ready.step}`, async () => { await api(`/api/project/${p.id}/dispatch`, { task: ready.start }); toast(`Step ${ready.step} is running.`, "ok"); await chatRefresh(p.id); }, "mini primary"));
-  } else if (plan && plan.steps && plan.steps.length) box.append("a plan is ready: open the chat to launch it");
+  } else if (plan?.removal) box.append(localText("span", "Review the removal in chat.", "Revisa la eliminación en el chat."));
+  else if (plan && plan.steps && plan.steps.length) box.append("a plan is ready: open the chat to launch it");
 }
 // ---- dragging things of the page onto the chat points at them (the same as Send to chat) ----
 const DRAG_TYPE = "application/x-blockminion";
@@ -2770,7 +2771,7 @@ function planSteps(p, plan, prog, fold) {
   const ol = el("ol", null, "plan-steps");
   const runs = new Map(((prog && prog.steps) || []).map((r) => [r.step, r]));
   const actionNames = {modify_model:["Edit model", "Editar modelo"], make_3d:["Create 3D model", "Crear modelo 3D"],
-    animate:["Animate","Animar"], change:["Change","Modificar"], feature:["Add feature","Añadir función"],
+    animate:["Animate","Animar"], change:["Change","Modificar"], feature:["Add feature","Añadir función"], remove:["Remove","Eliminar"],
     research:["Research","Investigar"], art_pass:["Artwork","Arte"]};
   // A proposal can contain incomplete worker data. Keep the comparison usable.
   const list = value => Array.isArray(value) ? value : [];
@@ -2909,6 +2910,87 @@ function sampleControls(p, v, fold) {
   }
   if (choices.childElementCount) panel.append(choices);
   return panel;
+}
+
+function discardPlanButton(p, v) {
+  const revision = v.plan.discard_revision;
+  const discard = localButton("Discard plan", "Descartar plan", async () => {
+    if (!revision || !discard.isConnected || !onProject(p) || !sameWorkspace(p) || chatState.sending.has(p.id)) return;
+    try { await api(`/api/project/${p.id}/chat-discard`, {revision}); }
+    finally { await chatRefresh(p.id); }
+  }, "secondary");
+  discard.disabled = !revision || !!v.pending_turn || !!v.thinking || !!p.dispatching;
+  return discard;
+}
+
+// Describe the controller's verified target, never a provider's claim about what will be deleted.
+function removalPanel(p, v, fold, panel) {
+  const {turn, removal: review} = v.plan;
+  const body = el("div", null, "plan-brief plan-scroll");
+  body.id = "removal-summary";
+  const reasons = {
+    ownership:["We can’t confirm which files belong only to this recipe. Keep it until its files are verified.",
+      "No podemos confirmar qué archivos son exclusivos de esta receta. Consérvala hasta verificarlos."],
+    dependency:["Another feature depends on this recipe. Ask the Coordinator to review that connection first.",
+      "Otra función depende de esta receta. Pide al coordinador que revise esa relación primero."],
+    changed:["The project changed. Review the latest version before trying again.",
+      "El proyecto cambió. Revisa la última versión antes de volver a intentarlo."],
+    unsafe:["The project files could not be verified. Check the project before continuing.",
+      "No se pudieron verificar los archivos. Revisa el proyecto antes de continuar."],
+    busy:["Finish the pending work and review this plan again.",
+      "Termina el trabajo pendiente y revisa este plan de nuevo."],
+    world:["Removing this could affect existing worlds. It will stay in your mod until player data can be protected.",
+      "Eliminarlo podría afectar a mundos existentes. Se conservará hasta poder proteger los datos de los jugadores."],
+    provider:["Select a coding provider in Settings and review this plan again.",
+      "Elige un proveedor de programación en Ajustes y vuelve a revisar el plan."],
+    unsupported:["Only tracked recipes and their recipe book unlocks can be removed here.",
+      "Aquí solo puedes eliminar recetas registradas y sus desbloqueos en el libro de recetas."]
+  };
+  const reason = review.provider !== runtimeId ? "provider" : review.blocker;
+  const blocked = !!(reason || !turn || !review.recipe || !review.revision || v.pending_turn || v.thinking || p.dispatching);
+  if (blocked) {
+    body.append(el("strong", review.title || review.card, "plan-result"),
+      localText("p", ...(Object.hasOwn(reasons, reason) ? reasons[reason] : reasons.busy), "plan-problems"));
+  } else {
+    const recipe = removalName(review.recipe);
+    const unlock = review.delete.length > 1 || review.edit.length > 0;
+    body.append(localText("p",
+      unlock ? `Remove the ${recipe} recipe and its recipe book unlock.` : `Remove the ${recipe} recipe.`,
+      unlock ? `Eliminar la receta de ${recipe} y su desbloqueo en el libro de recetas.` : `Eliminar la receta de ${recipe}.`, "plan-result"));
+    const keep = review.keep.map(removalName).join(", ");
+    body.append(localText("p", keep ? "Ingredients stay available · " + keep : "All ingredients stay available.",
+      keep ? "Ingredientes que se conservan · " + keep : "Se conservan todos los ingredientes."));
+    const files = el("ul");
+    for (const path of review.delete) files.append(localText("li", "Remove · " + path, "Eliminar · " + path));
+    for (const path of review.edit) files.append(localText("li", "Update · " + path, "Actualizar · " + path));
+    body.append(fold("removal/" + review.revision, "File details", "Detalles de archivos", files, "plan-facts"),
+      localText("p", "Applied locally. No AI call or build will start.", "Cambio local. No se consultará a la IA ni se iniciará una compilación.", "review-note"));
+  }
+  const actions = el("div", null, "actions");
+  const launch = localButton("Launch removal", "Iniciar eliminación", async () => {
+    if (blocked || review.provider !== runtimeId || !launch.isConnected || !onProject(p) ||
+        !sameWorkspace(p) || chatState.sending.has(p.id)) return;
+    for (const control of actions.children) control.disabled = true;
+    let removed = false;
+    try {
+      await api(`/api/project/${p.id}/chat-remove`, {turn, revision:review.revision});
+      removed = true;
+    } finally {
+      await chatRefresh(p.id);
+      if (removed && onProject(p) && sameWorkspace(p) && document.activeElement === document.body) {
+        qs("chat-text").focus({preventScroll:true});
+      }
+    }
+  }, "danger");
+  launch.id = "chat-launch";
+  launch.setAttribute("aria-describedby", body.id);
+  launch.disabled = blocked;
+  actions.append(launch, discardPlanButton(p, v));
+  panel.append(body, actions);
+}
+
+function removalName(id) {
+  return id.split(":").pop().replaceAll("_", " ").replace(/\b[a-z]/g, c => c.toUpperCase());
 }
 
 function planBrief(p, plan, fold, slot) {
@@ -3150,6 +3232,8 @@ async function renderChat(p) {
       if (model) lines.push("Revisa la vista previa del modelo en Más → Contenido → Mobs.");
       lines.push("Cuando la compilación esté al día, pulsa Probar. Nada se inicia automáticamente.");
       localize(text, m.text, lines.join("\n"));
+    } else if (m.role === "system" && m.meta?.removal) {
+      localize(text, m.text, `Se eliminó la receta de ${removalName(m.meta.removal)}. Usa Probar para comprobar el cambio.`);
     } else if (m.role === "system" && m.meta?.brief_saved) {
       localize(text, m.text, "Cambios guardados en este equipo. Envíalos para solicitar una revisión.");
     } else if (m.role === "system" && m.meta?.plan_decision === "keep") {
@@ -3195,6 +3279,8 @@ async function renderChat(p) {
     planBox.append(localText("div", "No plan yet. When the coordinator has understood enough, the steps appear here: what will be done, in what order, by whom, and what you will have at the end.", "Aún no hay un plan. Cuando el coordinador tenga suficiente información, aquí verás los pasos, quién los hará y qué obtendrás.", "placeholder-note"));
   } else if (v.review) {
     planBox.append(planReview(p, v, fold));
+  } else if (plan.removal) {
+    removalPanel(p, v, fold, planBox);
   } else {
     const prog = plan.progress;
     const brief = planBrief(p, plan, fold, "current");
@@ -3303,15 +3389,9 @@ async function renderChat(p) {
       launch.disabled = !!blocked || !!p.dispatching;
       if (coding && !blocked) launch.setAttribute("aria-describedby", "coding-disclosure");
       launch.id = "chat-launch";
-      const discard = localButton("Discard plan", "Descartar plan", async () => {
-        if (!plan.discard_revision || !discard.isConnected || !onProject(p) || !sameWorkspace(p) || chatState.sending.has(p.id)) return;
-        try { await api(`/api/project/${p.id}/chat-discard`, {revision:plan.discard_revision}); }
-        finally { await chatRefresh(p.id); }
-      }, "secondary");
-      discard.disabled = !plan.discard_revision || !!v.pending_turn || !!v.thinking || !!p.dispatching;
       acts.append(launch);
       if (v.editor?.revision && !v.pending_turn && !v.thinking) acts.append(editPlanButton(p, v.editor));
-      if (v.sample?.phase !== "selected") acts.append(discard);
+      if (v.sample?.phase !== "selected") acts.append(discardPlanButton(p, v));
     }
     planBox.append(acts);
   }

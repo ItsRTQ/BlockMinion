@@ -590,6 +590,9 @@ def serve(store: Store, port: int = 8765) -> None:
                                 raise StateError("This plan is no longer running.")
                             entry["stop"].set()
                             return {"stop_requested": True}
+                    if op == "chat-remove":
+                        from .removal_apply import execute
+                        return execute(store, pid, payload)
                     if op in ("chat-launch", "chat-resume"):
                         from .chat import launch
                         if not isinstance(payload.get("turn"), str) or not payload["turn"]:
