@@ -489,7 +489,7 @@ def stage_pixels(workspace: Path, folder: str, expected: dict, pixels: dict | No
     """Encode only requested, bounded 2D grids. Existing PNG deliveries still go through the same checks."""
     if pixels is None:
         return
-    from .skin import encode_png
+    from .spritepaint import encode_grid
     if not isinstance(pixels, dict) or not pixels or pixels.keys() != expected.keys() or folder not in ("art", "sprites"):
         raise InputError("Return a pixel grid for each requested texture and no others.")
     root = workspace.resolve()
@@ -498,20 +498,7 @@ def stage_pixels(workspace: Path, folder: str, expected: dict, pixels: dict | No
         raise InputError("Texture staging directory must be inside the project without links.")
     staged = {}
     for name, grid in pixels.items():
-        w, h = expected[name]
-        if not isinstance(grid, dict) or not re.fullmatch("[a-z][a-z0-9_]{0,79}", name) or not (1 <= w <= 256 and 1 <= h <= 256):
-            raise InputError("Invalid texture identity or dimensions.")
-        palette, rows = grid.get("palette"), grid.get("rows")
-        if not isinstance(palette, dict) or not 1 <= len(palette) <= 64 or not isinstance(rows, list) or len(rows) != h:
-            raise InputError(f"{name} requires a palette and {h} rows.")
-        colors = {".": bytes(4)}
-        for key, value in palette.items():
-            if len(key) != 1 or key == "." or not isinstance(value, str) or not re.fullmatch("#[a-fA-F0-9]{6}", value):
-                raise InputError("Use single palette keys with #RRGGBB colors. Dot is reserved for transparency.")
-            colors[key] = bytes.fromhex(value[1:]) + b"\xff"
-        if any(not isinstance(row, str) or len(row) != w or not set(row) <= colors.keys() for row in rows):
-            raise InputError(f"{name} needs {w} palette symbols in each row.")
-        staged[target / f"{name}.png"] = encode_png(w, h, b"".join(colors[c] for row in rows for c in row))
+        staged[target / f"{name}.png"] = encode_grid(name, grid, expected[name])
     target.mkdir(parents=True, exist_ok=True)
     for dest, data in staged.items():
         replace_bytes(dest, data)
@@ -531,7 +518,17 @@ put at least two of the cues where they can be seen at 1x. Pieces of one set sha
 The controller REJECTS a sprite whose silhouette is 85% or more the stock template of its kind, one that is a copy of another sprite of the batch
 (85% identical pixels), and one with fewer than 4 colours. Check prior PNGs with `orchestra_check_sprites` if available.
 Re-read your grids before returning them. The controller checks and installs them.
-""" + PIXEL_HANDOFF
+""" + PIXEL_HANDOFF + """
+Return all requested textures together. One invalid grid rejects the entire delivery.
+For 16x16 icons only, you can also use up to 8 named layers (bottom first) and 128 drawing ops per icon.
+Use up to 62 letters or digits as palette keys with these edits. A fresh layer takes a name and optional rows.
+To adjust just part of an installed icon, use base=current with an existing layer name and zero-based [x,y]
+points. For example, an entry under the requested id can be
+{"base":"current","palette":{"z":"#ffee66"},"ops":[{"op":"pixel","layer":"base","points":[[5,6]],"color":"z"}]}.
+Use an unused key for a new color. To recolor a key across all layers, supply base=current and just that palette change.
+Available ops are pixel, line, curve, polygon, fill and patch. Clip with [left,top,right,bottom] inclusive.
+A patch uses its top-left point and rows, with ~ to preserve pixels and . to clear. The controller makes the 8x preview.
+"""
 
 
 ARMOR_LAYER_GUIDE = """
@@ -572,11 +569,12 @@ def request_sprites(store: Store, pid: str, identifiers: list[str], notes: str =
     bad = [a for a in armor_materials if a not in mats or not mats[a].armor]
     if bad:
         raise InputError(f"Not materials with armor: {bad}")
-    if not identifiers and not armor_materials:
-        raise InputError("Pick at least one item or armor set")
+    from .spritepaint import sprite_names
+    names, _ = sprite_names(spec, identifiers, armor_materials)
     ws = Path(proj["root"])
-    painted = [i for i in identifiers if (ws / "models" / "sprites" / f"{i}.png").is_file()] + \
-              [f"{a}_layer_{n}" for a in armor_materials for n in (1, 2) if (ws / "models" / "sprites" / f"{a}_layer_{n}.png").is_file()]
+    installed = {Path(rel).stem for e in store.events_of(pid, "SPRITES_INSTALLED")
+                 for rel in e["payload"].get("installed", [])}
+    painted = [name for name in names if name in installed or (ws / "models/sprites" / f"{name}.png").is_file()]
     if painted and not initial and not notes.strip():
         raise InputError("These icons were already designed: say what should change (the designer edits its previous work and repaints only that). "
                          "Example: 'the sword blade is too thin and the grip needs a red wrap'.")
@@ -598,9 +596,9 @@ def request_sprites(store: Store, pid: str, identifiers: list[str], notes: str =
     if armor_materials:
         lines += ["", "Worn-armor layers to paint for material(s): " + ", ".join(f"{a} (pieces: {', '.join(mats[a].armor)})" for a in armor_materials), ARMOR_LAYER_GUIDE]
     if painted and not initial:
-        earlier = [e["payload"]["notes"] for e in store.events(pid, 500) if e["kind"] == "SPRITES_REQUESTED" and e["payload"].get("notes")
+        earlier = [e["payload"]["notes"] for e in store.events_of(pid, "SPRITES_REQUESTED") if e["payload"].get("notes")
                    and (set(e["payload"].get("items") or []) & set(identifiers) or set(e["payload"].get("armor") or []) & set(armor_materials))]
-        lines += ["", f"REDESIGN: {len(painted)} of these were already painted by you. Their previous versions are in `models/sprites/`.",
+        lines += ["", f"REDESIGN: {len(painted)} of these were already painted by you. Use the installed textures for edits. Files in `models/sprites/` may be stale.",
                   "Repaint only what the feedback asks for. Keep every sprite and detail it does not mention, and keep the art direction above.",
                   "", "User feedback (newest first):", f"- {notes.strip()[:800]}"] + [f"- {t}" for t in reversed(earlier[-6:])]
     elif notes.strip():
@@ -649,8 +647,9 @@ def ensure_initial_sprites(store: Store, pid: str) -> dict | None:
         return None
     from .spritecheck import catalogue
     spec = read_spec(proj["spec"])
-    uploaded = {e["payload"].get("identifier") for e in store.events(pid, 1000) if e["kind"] == "TEXTURE_UPLOADED" and e["payload"].get("kind") in ("item", "block")}
-    uploaded_layers = {e["payload"].get("identifier") for e in store.events(pid, 1000) if e["kind"] == "TEXTURE_UPLOADED" and str(e["payload"].get("kind", "")).startswith("armor_layer")}
+    uploads = [e["payload"] for e in store.events_of(pid, "TEXTURE_UPLOADED")]
+    uploaded = {p.get("identifier") for p in uploads if p.get("kind") in ("item", "block")}
+    uploaded_layers = {p.get("identifier") for p in uploads if str(p.get("kind", "")).startswith("armor_layer")}
     identifiers = [i for i in catalogue(spec) if i not in uploaded]
     armor = [m.identifier for m in spec.materials if m.armor and m.armor_style != "3d" and m.identifier not in uploaded_layers]
     if not identifiers and not armor:
@@ -659,60 +658,34 @@ def ensure_initial_sprites(store: Store, pid: str) -> dict | None:
 
 
 def install_sprites(store: Store, pid: str, task_id: str, identifiers: list[str], *, run_id: str, actor: str,
-                    armor_materials: list[str] | None = None, pixels: dict | None = None) -> dict:
-    proj = store.project(pid); ws = Path(proj["root"]); spec = read_spec(proj["spec"])
-    sizes = {key: (16, 16) for key in identifiers}
-    sizes.update({f"{mat}_layer_{n}": (64, 32) for mat in armor_materials or [] for n in (1, 2)})
-    stage_pixels(ws, "sprites", sizes, pixels)
-    blocks = {f.identifier for f in spec.features if f.kind == "block"}
-    installed, rejected = [], {}
-    for mat in (armor_materials or []):
-        for n in (1, 2):
-            src = ws / "models" / "sprites" / f"{mat}_layer_{n}.png"
-            key = f"{mat}_layer_{n}"
-            if not src.is_file():
-                rejected[key] = "missing"; continue
-            try:
-                w, h, alpha_var, ncol = _png_info(src.read_bytes())
-            except InputError as exc:
-                rejected[key] = str(exc); continue
-            if (w, h) != (64, 32):
-                rejected[key] = f"{w}x{h}, need 64x32"; continue
-            if not alpha_var:
-                rejected[key] = "fully opaque: armor layers need transparent areas"; continue
-            rel = f"src/main/resources/assets/{pid}/textures/models/armor/{key}.png"
-            (ws / rel).parent.mkdir(parents=True, exist_ok=True); shutil.copyfile(src, ws / rel); installed.append(rel)
-    staged: dict[str, tuple[Path, str]] = {}
-    for ident in identifiers:
-        src = ws / "models" / "sprites" / f"{ident}.png"
-        if not src.is_file():
-            rejected[ident] = "missing"; continue
-        try:
-            w, h, alpha_var, ncol = _png_info(src.read_bytes())
-        except InputError as exc:
-            rejected[ident] = str(exc); continue
-        if (w, h) != (16, 16):
-            rejected[ident] = f"{w}x{h}, need 16x16"; continue
-        if ncol < 2:
-            rejected[ident] = "flat single colour"; continue
-        if ident not in blocks and not alpha_var:
-            rejected[ident] = "no transparency (items need a transparent background)"; continue
-        staged[ident] = (src, f"src/main/resources/assets/{pid}/textures/{'block' if ident in blocks else 'item'}/{ident}.png")
-    from .spritecheck import check_sprites
-    creative = check_sprites(spec, {i: s.read_bytes() for i, (s, _) in staged.items()})   # the stock template, a copy of a sibling, too few colours
-    for ident, (src, rel) in staged.items():
-        if ident in creative:
-            rejected[ident] = creative[ident]; continue
-        (ws / rel).parent.mkdir(parents=True, exist_ok=True); shutil.copyfile(src, ws / rel); installed.append(rel)
-    if not installed:
-        raise InputError("no sprite passed validation: " + "; ".join(f"{k}: {v}" for k, v in rejected.items()))
+                    armor_materials: list[str] | None = None, pixels: dict | None = None,
+                    staged_since: float | dict[str, float] | None = None) -> dict:
+    from .model_storage import verify_installation
+    from .spritepaint import publish_sprites
+
+    # Dispatch owns the outer transaction. Direct restore and manual installs need the same receipts.
+    if getattr(store, "connection", None) is None:
+        from .conversation import ConversationTransaction
+        from .model_storage import installation
+        with store.tx() as connection:
+            tracked = ConversationTransaction(store, connection)
+            with installation(Path(tracked.project(pid)["root"]), connection):
+                return install_sprites(tracked, pid, task_id, identifiers, run_id=run_id, actor=actor,
+                                       armor_materials=armor_materials, pixels=pixels, staged_since=staged_since)
+
+    proj = store.project(pid)
+    ws = Path(proj["root"])
+    installed, rejected, sheet = publish_sprites(ws, pid, read_spec(proj["spec"]), identifiers,
+                                                  armor_materials or [], pixels, staged_since=staged_since)
     accepted = accept_changes(ws, run_id=run_id, actor=actor, changed=installed)
-    sheet = ws / "models" / "sprites" / "contact_sheet.png"
-    archived = archive(ws, _safe_dirname(run_id), {"sprites_contact_sheet.png": sheet}, store)[0] if sheet.is_file() else None
+    if accepted["unchanged_or_missing"]:
+        raise StateError("One of the sprite files could not be recorded in the manifest.")
+    archived = archive(ws, _safe_dirname(run_id), {"sprites_contact_sheet.png": sheet}, store)[0] if sheet else None
     from .dispatch import _source_changed, _reopen_build
     _source_changed(store, pid); _reopen_build(store, pid)
     store.add_event(pid, "controller", "SPRITES_INSTALLED", {"task": task_id, "run": run_id, "installed": installed,
                                                              "rejected": rejected, "contact_sheet": archived})
+    verify_installation()
     return {"installed": installed, "rejected": rejected, "accepted": accepted["accepted"], "contact_sheet": archived}
 
 

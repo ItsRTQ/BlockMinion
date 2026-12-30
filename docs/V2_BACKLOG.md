@@ -2,6 +2,8 @@
 
 ## Beyond the first release
 
+- Evaluate standalone sprite tasks for Antigravity and Gemini through the reviewed designer workflow. Larger editable textures and layered worn armor remain deferred.
+
 - Extend removal beyond individually tracked recipes only when ownership and shared references can be verified. Items, blocks, mobs and mechanics need evidence that existing worlds can migrate or recover safely. Keep ambiguous assets until reviewed.
 
 - Include incomplete copies with missing ownership records and temporary files still locked after the retry limit in the proposed storage review. Preserve those files until the creator can review them.
