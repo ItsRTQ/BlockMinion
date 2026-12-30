@@ -55,7 +55,9 @@ def _wrapper_status() -> dict:
 
 
 def inspect() -> dict:
+    from .feedback import find_blockbench
     from .provider import GeminiCliProvider, AntigravityCliProvider
+
     gemini, agy = GeminiCliProvider(), AntigravityCliProvider()
     # Match the adapters' configured-path precedence. A stale override must
     # not make diagnostics report the unrelated executable next on PATH.
@@ -70,7 +72,6 @@ def inspect() -> dict:
             major = int(m.group(1))
     gradle = shutil.which("gradle")
     git = shutil.which("git")
-    blockbench = shutil.which("Blockbench") or shutil.which("blockbench")
     minecraft = Path(os.environ.get("APPDATA", "~/.minecraft")).expanduser() / ".minecraft" if os.name == "nt" and not os.environ.get("APPDATA", "").endswith(".minecraft") else Path.home() / ".minecraft"
     if os.name == "nt" and os.environ.get("APPDATA"):
         minecraft = Path(os.environ["APPDATA"]) / ".minecraft"
@@ -84,7 +85,7 @@ def inspect() -> dict:
         "wrapper": _wrapper_status(),
         "node": {"executable": shutil.which("node"), "version": _version([shutil.which("node"), "--version"]) if shutil.which("node") else None,
                  "note": "Required for the designer worker (vendored blockbench-mcp-safe runs on Node)"},
-        "blockbench": {"executable": __import__("mod_orchestra.feedback", fromlist=["find_blockbench"]).find_blockbench(),
+        "blockbench": {"executable": find_blockbench(),
                        "note": "Optional: opens the designer's .bbmodel files for inspection/editing (GeckoLib Animation Utils plugin recommended)"},
         "claude_code": {"executable": shutil.which("claude") or os.environ.get("CRAFTCTL_CLAUDE_BIN"),
                         "note": "Default agent runtime (craftctl dispatch / orchestrate); uses your own Claude login"},
@@ -97,7 +98,6 @@ def inspect() -> dict:
         "schema": _schema_status(),
         "stagings": _staging_status(),
         "git": {"executable": git, "version": _version([git, "--version"]) if git else None},
-        "blockbench": {"executable": blockbench, "note": "Optional for static item/block prototypes"},
         "minecraft": {"directory": str(minecraft), "launcher_files_found": minecraft.is_dir(),
                       "note": "Not required to generate Fabric source"},
         "notes": ["No dependencies were installed or changed.", "The toolchain has not been build-verified in this environment.",

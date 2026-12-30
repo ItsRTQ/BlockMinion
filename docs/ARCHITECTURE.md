@@ -212,6 +212,10 @@ The input check distinguishes the ordinary project-root `.gradle` cache director
 - The authenticated same-origin POST for Package returns only the verified local JAR as a download. It accepts no caller-selected filename or destination. It does not publish. Test requests a one-use client grant, then the controller repeats its checks before execution. Job admission and synchronous edits are serialized in the [local API](../src/mod_orchestra/ui.py).
 - [Compatibility](../src/mod_orchestra/compatibility.py) is a separate verdict. It needs a selected pair and the latest complete controller rehearsal, including restoration, under the [update contract](UPDATE_COMPATIBILITY.md). No production world rehearsal is available in this run. The historical [v1 acceptance criteria](V1_DEFINITION.md) remain separate.
 
+### Blockbench Desktop detection
+
+The environment check calls `feedback.find_blockbench()` once. It checks standard Windows and macOS install locations before searching `PATH`. Opening a `.bbmodel` in the desktop editor is optional. The local designer can work without the editor.
+
 ## Current implementation (v0.1)
 
 ```mermaid
