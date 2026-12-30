@@ -138,6 +138,13 @@ def serve(store: Store, port: int = 8765) -> None:
             raise StateError("The selected provider changed. Review the request again.")
         return provider
 
+    def pair_options(pid, provider):
+        # Capture eligibility at approval. A later limit increase must not turn a
+        # queued serial job into a concurrent one. Each reservation rechecks capacity.
+        if jobs.limit > 1 and capabilities_for(provider.name).execution == "direct":
+            return {"extra_slot": lambda: jobs.extra_slot(pid)}
+        return {}
+
     def start_dispatch(pid: str, payload: dict) -> dict:
         task_id = payload.get("task") or None
         provider = selected_provider(payload)
@@ -189,12 +196,14 @@ def serve(store: Store, port: int = 8765) -> None:
             raise InputError("Check the run count and spending limit.")
         if approve_revision is not None:
             approve_spec(store, pid, ui_revision=approve_revision)
+        options = pair_options(pid, provider)
 
         def run_autopilot():
             remaining = int(deadline - monotonic())
             if remaining <= 0:
                 raise StateError("The Autopilot time limit expired while waiting. Review and start again.")
-            return orchestrate(store, pid, provider=provider, max_runs=runs, max_cost_usd=cost, max_seconds=remaining)
+            return orchestrate(store, pid, provider=provider, max_runs=runs, max_cost_usd=cost,
+                               max_seconds=remaining, **options)
 
         return start_job(pid, "orchestrate", run_autopilot, provider=provider)
 
@@ -293,6 +302,9 @@ def serve(store: Store, port: int = 8765) -> None:
                         js = jobs.status(pid)
                         busy = bool(js and (js["running"] or js["queued"]))
                         data = summary(store, pid, busy=busy)
+                        if js and js.get("pair_reserved"):
+                            from .activity import pair_running
+                            js["paired"] = pair_running(data["runs_all"], js["started_at"])
                         for task in data["tasks"]:
                             task["design_mediated"] = design_task(pid, task["id"], task["role"])
                             if task["design_mediated"] and task["state"] in ("READY", "FAILED", "WAITING_USER", "BLOCKED"):
@@ -596,10 +608,12 @@ def serve(store: Store, port: int = 8765) -> None:
                             from . import plan_run
                             approved = plan_run.prepare(local, pid, payload, resume=op == "chat-resume")
                             provider = provider_for(local)
-                        stop = threading.Event() if payload.get("bounded") is True else None
+                            options = pair_options(pid, provider)
+                        stop = threading.Event() if payload.get("bounded") is True or options else None
 
                         def run_plan():
-                            return plan_run.run(store, pid, *approved, stop=stop, consent_started=consent_started)
+                            return plan_run.run(store, pid, *approved, stop=stop, consent_started=consent_started,
+                                                **options)
 
                         return start_job(pid, "orchestrate", run_plan, provider=provider, stop=stop,
                                          run_revision=payload.get("run_revision"))

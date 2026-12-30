@@ -62,7 +62,7 @@ _installation = ContextVar("designer_installation", default=None)
 
 
 @contextmanager
-def installation(root, connection):
+def installation(root, connection, *, before_write=None):
     """Track only the writes of this direct install, never the worker's own edits."""
     written = {}
     conflicts = []
@@ -82,7 +82,7 @@ def installation(root, connection):
                 conflicts.append(rel.name)
 
     connection.after_rollback.append(restore)
-    token = _installation.set((root, written))
+    token = _installation.set((root, written, before_write))
     try:
         yield conflicts
     finally:
@@ -90,7 +90,7 @@ def installation(root, connection):
 
 
 def _publish(target, data):
-    root, written = _installation.get()
+    root, written, before_write = _installation.get()
     rel = target.relative_to(root)
     current = safe_path(root, rel)
     if rel in written:
@@ -98,6 +98,8 @@ def _publish(target, data):
         if not current.is_file() or _signature(current) != signature:
             raise StateError("A design output changed during installation.")
     else:
+        if before_write:
+            before_write(current)
         original = current.read_bytes() if current.exists() else None
     written[rel] = original, replace_bytes(current, data, receipt=True)
 
@@ -119,7 +121,7 @@ def install_bytes(target, data):
 
 def verify_installation():
     """Reject a concurrent edit without undoing it when restoring this delivery's other files."""
-    root, written = _installation.get()
+    root, written, _ = _installation.get()
     for rel, (_, expected) in written.items():
         current = safe_path(root, rel)
         if not current.is_file() or _signature(current) != expected:

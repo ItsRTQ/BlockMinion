@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- **Minions in action.** Choose how many projects can run at once in Settings. BlockMinion starts with one and supports up to three. Activity shows why a project is waiting and lets you cancel that request. Each project still runs one job at a time.
+- **Minions in action.** Set the shared worker limit to two or three in Settings to let Claude Code work on independent code and artwork for the same mod. The default is one. Activity shows both roles and queued projects. BlockMinion checks each worker's changes before applying them, keeps completed work when the other worker fails and pauses if edits conflict. Two calls can use quota before the next spending check.
 
 - **Editable sprites.** The Designer can revise part of a 16×16 item icon or block texture, preserve layers and recolor a shared shade. BlockMinion generates a close-up preview of accepted icons.
 

@@ -88,6 +88,49 @@ class TestSnapshot(unittest.TestCase):
         recent = activity.snapshot(self.store, {}, [old, a, b], now)["recent"]
         self.assertEqual([r["job"] for r in recent], ["build", "dispatch"]); self.assertEqual(recent[0]["name"], "Infectious Zombies")
 
+    def test_finished_pair_reports_the_failed_assignment_regardless_of_creation_order(self):
+        tasks = {"coder": "infect:FEATURE:ice", "designer": "infect:SPRITES:1"}
+        for roles in (("coder", "designer"), ("designer", "coder")):
+            for failed in ("coder", "designer", None):
+                with self.subTest(roles=roles, failed=failed):
+                    entry = {"job": "orchestrate", "started": time.time(), "result": {"runs": []}}
+                    for role in roles:
+                        run = self.store.create_run("infect", tasks[role], role, "fake")
+                        state = "FAILED" if role == failed else "DONE"
+                        error = f"{role} rejected" if role == failed else None
+                        self.store.finish_run(run["id"], state=state, exit_code=int(bool(error)),
+                                              duration_s=1, log_path=None, error=error)
+                        entry["result"]["runs"].append({"run": run["id"], "task": tasks[role], "role": role,
+                                                         "task_state": state, "error": error, "paired": True})
+                    banner = activity.finished_entry(self.store, "infect", entry)
+                    self.assertEqual(banner["state"], "failed" if failed else "done")
+                    self.assertEqual(banner["error"], f"{failed} rejected" if failed else None)
+                    if failed:
+                        self.assertEqual(banner["step"]["role"], failed)
+                        self.assertEqual(banner["step"]["task"], tasks[failed])
+                        self.assertEqual(banner["step"]["runtime"], "fake")
+
+    def test_serial_cosmetic_failure_does_not_override_a_later_success(self):
+        entry = {"job": "orchestrate", "started": time.time(), "result": {"runs": []}}
+        for role, task, state in (("designer", "infect:SPRITES:1", "FAILED"), ("coder", "infect:FEATURE:ice", "DONE")):
+            run = self.store.create_run("infect", task, role, "fake")
+            self.store.finish_run(run["id"], state=state, exit_code=int(state == "FAILED"), duration_s=1, log_path=None)
+            entry["result"]["runs"].append({"run": run["id"], "task": task, "role": role, "task_state": state})
+        banner = activity.finished_entry(self.store, "infect", entry)
+        self.assertEqual((banner["state"], banner["step"]["role"], banner["error"]), ("done", "coder", None))
+
+    def test_pair_waits_for_the_right_user_decision_and_failures_take_priority(self):
+        for state in ("WAITING_USER", "BLOCKED"):
+            runs = [{"run": "a", "paired": True, "task": "infect:FEATURE:ice", "role": "coder", "task_state": state},
+                    {"run": "b", "paired": True, "task": "infect:SPRITES:1", "role": "designer", "task_state": "DONE"}]
+            entry = {"job": "orchestrate", "started": time.time(), "result": {"runs": runs}}
+            banner = activity.finished_entry(self.store, "infect", entry)
+            self.assertEqual((banner["state"], banner["step"]["role"]), ("waiting", "coder"))
+            self.assertEqual(banner["step"]["target"], {"tab": "activity"})
+            runs[1]["task_state"] = "FAILED"
+            banner = activity.finished_entry(self.store, "infect", entry)
+            self.assertEqual((banner["state"], banner["step"]["role"]), ("failed", "designer"))
+
 
 if __name__ == "__main__":
     unittest.main()

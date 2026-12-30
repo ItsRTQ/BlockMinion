@@ -1,7 +1,8 @@
-"""FIFO admission for jobs in one local UI server. Only the project limit persists."""
+"""FIFO admission for jobs in one local UI server. Only the worker limit persists."""
 from __future__ import annotations
 
 from collections import deque
+from contextlib import contextmanager
 from pathlib import Path
 import secrets
 import sys
@@ -17,7 +18,7 @@ SYSTEM_RESERVE = JOB_ALLOWANCE = 2 * GIB
 WAIT_REASONS = {
     "fifo": "Waiting behind another queued project.",
     "slot": "Waiting for a minion to finish.",
-    "unknown": "Available memory is unknown. Running one project at a time.",
+    "unknown": "Available memory is unknown. Running one minion at a time.",
     "memory": "Waiting for more available memory. Close unused apps to free some.",
 }
 
@@ -55,6 +56,7 @@ class JobQueue:
         self.entries = {}
         self.waiting = deque()
         self.active = set()
+        self.paired = set()
         self.finished = deque(maxlen=30)
         self.closed = False
         saved = store.get_global("minion_limit")
@@ -77,7 +79,11 @@ class JobQueue:
     def _reason(self, pid):
         if self.waiting[0] != pid:
             return "fifo"
-        if len(self.active) >= self.limit:
+        return self._resource_reason()
+
+    def _resource_reason(self):
+        used = len(self.active) + len(self.paired)
+        if used >= self.limit:
             return "slot"
         try:
             available = self.probe()
@@ -85,9 +91,28 @@ class JobQueue:
             available = None
         if type(available) is not int or available < 0:
             return "unknown" if self.active else None
-        if available < SYSTEM_RESERVE + JOB_ALLOWANCE * (len(self.active) + 1):
+        if available < SYSTEM_RESERVE + JOB_ALLOWANCE * (used + 1):
             return "memory"
         return None
+
+    @contextmanager
+    def extra_slot(self, pid: str):
+        """Borrow a second worker for this controller only. Never queue behind another job."""
+        with self.changed:
+            entry = self.entries.get(pid)
+            granted = (not self.closed and not self.waiting and pid in self.active and pid not in self.paired
+                       and entry is not None and entry["job"] == "orchestrate" and entry["running"]
+                       and ("stop" not in entry or not entry["stop"].is_set()) and self._resource_reason() is None)
+            if granted:
+                self.paired.add(pid)
+        try:
+            yield granted
+        finally:
+            if granted:
+                with self.changed:
+                    if self.entries.get(pid) is entry:
+                        self.paired.discard(pid)
+                        self.changed.notify_all()
 
     def _admit(self, pid, entry):
         code = self._reason(pid)
@@ -128,6 +153,7 @@ class JobQueue:
         if pid in self.waiting:
             self.waiting.remove(pid)
         self.active.discard(pid)
+        self.paired.discard(pid)
         self.changed.notify_all()
 
     def cancel(self, pid: str, job_id: str) -> dict:
@@ -201,7 +227,7 @@ class JobQueue:
         if entry["queued"]:
             return dict(queued=True, position=self.waiting.index(pid) + 1,
                         reason=entry["reason"], reason_code=entry["reason_code"])
-        return {"queued": False}
+        return {"queued": False, "pair_reserved": pid in self.paired}
 
     def status(self, pid: str) -> dict | None:
         with self.changed:

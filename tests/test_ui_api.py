@@ -545,6 +545,55 @@ class UiApi(unittest.TestCase):
             self.assertLessEqual(before, run.call_args.kwargs["consent_started"])
             self.assertLessEqual(run.call_args.kwargs["consent_started"], queued_at)
 
+    def test_direct_plan_and_autopilot_borrow_a_worker_only_after_review(self):
+        from mod_orchestra import chat, plan_run
+        pid = "paired_plan"
+        base = self.generated_release(pid)
+        chat.receive(self.store, pid, f"{pid}:CHAT:1", {"reply": "Gem details", "plan": {"steps": [
+            {"action": "change", "card": "gem", "text": "Darker gem"}]}})
+        old = self.call(base + "/chat")[1]["plan"]["run"]
+        self.addCleanup(self.call, "/api/settings", {"minion_limit": 1})
+        self.assertEqual(self.call("/api/settings", {"minion_limit": 2})[0], 200)
+        plan = self.call(base + "/chat")[1]["plan"]
+        review = plan["run"]
+        self.assertEqual(review["minion_limit"], 2)
+        launch = {"turn": plan["turn"], "automatic": True, "provider": "fake",
+                  "max_cost_usd": 1, "max_runs": review["max_runs"],
+                  "run_revision": review["revision"], "plan_revision": plan["launch"]["revision"]}
+        started = threading.Event()
+
+        def borrow(*args, extra_slot, stop=None, **kwargs):
+            with extra_slot() as granted:
+                started.set()
+                return {"granted": granted, "stopped": stop is not None and stop.wait(15)}
+
+        with patch.object(plan_run, "run", side_effect=borrow) as worker:
+            self.assertEqual(self.call(base + "/chat-launch", launch | {"run_revision": old["revision"]})[0], 400)
+            worker.assert_not_called()
+            status, reply = self.call(base + "/chat-launch", launch)
+            self.assertEqual(status, 200, reply)
+            self.assertTrue(started.wait(3))
+            self.assertTrue(self.call(base + "/job")[1]["pair_reserved"])
+            records = [self.store.create_run(pid, pid + ":" + task, role, "fake")
+                       for task, role in (("FEATURE:ice", "coder"), ("MODEL:wand", "designer"))]
+            try:
+                live = self.call("/api/activity")[1]["projects"][pid]
+                self.assertTrue(live["paired"])
+                self.assertEqual(live["step"]["target"], {"tab": "activity"})
+                self.assertTrue(self.call(base)[1]["job"]["paired"])
+            finally:
+                for record in records:
+                    self.store.finish_run(record["id"], state="DONE", exit_code=0, duration_s=1, log_path=None)
+                self.assertEqual(self.call(base + "/chat-stop", {"run_revision": review["revision"]})[0], 200)
+            self.assertEqual(self.finish_queued(base, reply)["result"], {"granted": True, "stopped": True})
+        self.assertEqual(self.call("/api/settings", {"minion_limit": 2})[0], 200)
+        started.clear()
+        with patch.object(ui, "orchestrate", side_effect=borrow):
+            status, reply = self.call(base + "/orchestrate", {})
+            self.assertEqual(status, 200, reply)
+            self.assertTrue(started.wait(3))
+            self.assertTrue(self.finish_queued(base, reply)["result"]["granted"])
+
     def test_2b_agent_runtime_setting(self):
         code, out = self.call("/api/settings")
         self.assertCountEqual(out["planning_only"], ["gemini-cli", "antigravity-cli"])

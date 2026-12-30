@@ -2,7 +2,7 @@
 
 ## Beyond the first release
 
-- Coordinate work across separate UI servers and CLI processes. Keep same-project parallelism and automatic resumption after restart deferred until overlapping edits, stale permissions and recovery can be handled safely.
+- Extend same-mod pairing beyond independent coding and new item models or sprite requests. Evaluate additional design types, reviewed providers, mixed-provider routing and wider task groups with separate permissions. Coordination across UI servers and CLI processes and automatic resumption after restart remain deferred.
 
 - Evaluate standalone sprite tasks for Antigravity and Gemini through the reviewed designer workflow. Larger editable textures and layered worn armor remain deferred.
 

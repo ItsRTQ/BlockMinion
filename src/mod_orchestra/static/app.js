@@ -817,6 +817,7 @@ const isProjectView = () => !qs("view-project").classList.contains("hidden");
 // what the page shows depends on this payload; the job's elapsed time moves on its own, so it is left out
 const fingerprint = (p) => JSON.stringify({ ...p, job: p.job ? { job: p.job.job, running: p.job.running, error: p.job.error,
   id: p.job.id, queued: p.job.queued, reason_code: p.job.reason_code, position: p.job.position,
+  paired: p.job.paired, pair_reserved: p.job.pair_reserved,
   run_revision: p.job.run_revision, stop_requested: p.job.stop_requested } : null });
 
 // The user opens a project: navigate to it and draw everything.
@@ -1605,6 +1606,10 @@ function renderNow(p) {
         await Activity.poll();
       }
     }, "mini secondary"));
+  } else if (p.dispatching && p.job?.paired) {
+    localize(qs("now-headline"), "Two agents are working on this mod", "Dos agentes están trabajando en este mod");
+    localize(qs("now-detail"), "See both tasks in Agent runs.", "Consulta ambas tareas en el historial de agentes.");
+    localize(qs("now-busy-text"), "Coder + Designer", "Programador + Diseñador");
   } else if (p.dispatching && game) {
     localize(qs("now-busy-text"), ...primary.label);
     localize(qs("now-headline"), ...primary.label);
@@ -1706,11 +1711,14 @@ function planBlockNote(reason) {
   const message = Object.hasOwn(planBlockReasons, reason) ? planBlockReasons[reason] : planBlockReasons.unsupported;
   return localText("p", ...message, "plan-error");
 }
-async function askAutopilotBudget(initial, maxRuns, ok) {
-  const message = copy(
-    `${runtimeName()} · Choose a spending threshold from 0.50 to 50 USD. Autopilot checks the total between calls. The last call can take spending above this amount.\nAutopilot pauses if the cost is unknown, the total reaches the threshold or ${maxRuns} calls have run.`,
-    `${runtimeName()} · Elige un umbral de gasto de 0,50 a 50 USD. Autopilot comprueba el total entre llamadas. La última llamada puede superar ese importe.\nAutopilot se pausa si desconoce el coste, si el gasto alcanza el umbral o tras ${maxRuns} llamadas.`
+async function askAutopilotBudget(initial, maxRuns, ok, minionLimit) {
+  let message = copy(
+    `${runtimeName()} · Choose a spending threshold from 0.50 to 50 USD. Calls already started can exceed it.\nAutopilot pauses if the cost is unknown, the total reaches the threshold or ${maxRuns} calls have run.`,
+    `${runtimeName()} · Elige un umbral de gasto de 0,50 a 50 USD. Las llamadas en curso pueden superarlo.\nAutopilot se pausa si desconoce el coste, si el gasto alcanza el umbral o tras ${maxRuns} llamadas.`
   );
+  if (maxRuns > 1 && minionLimit !== 1) message += "\n" + copy(
+    "With 2 or more agents, Coder and Designer can start two paid calls together before the next spending check.",
+    "Con dos o más agentes, el programador y el diseñador pueden iniciar dos llamadas de pago a la vez antes de volver a comprobar el gasto.");
   const input = await promptBox(message, String(initial), { title:copy("Autopilot budget", "Presupuesto de Autopilot"), ok, multiline:false });
   return input == null ? null : spendingThreshold(input);
 }
@@ -1759,9 +1767,14 @@ function runningPlanControls(p, prog) {
   const status = localText("span", `${prog.done} of ${prog.total} steps complete`, `${prog.done} de ${prog.total} pasos completados`);
   status.setAttribute("role", "status");
   controls.append(status);
-  if (stop_requested) controls.append(localText("span", "Stopping after this step…", "Se detendrá tras este paso…", "muted"));
+  const pair = p.job.pair_reserved;
+  if (pair) controls.append(localText("span",
+    "Stopping discards pending edits from both tasks. Calls in progress may still incur charges.",
+    "Detener descarta los cambios pendientes de ambas tareas. Las llamadas en curso pueden generar cargos.", "muted"));
+  if (stop_requested) controls.append(pair ? localText("span", "Stopping both tasks…", "Deteniendo ambas tareas…", "muted")
+    : localText("span", "Stopping after this step…", "Se detendrá tras este paso…", "muted"));
   else {
-    const stop = localButton("Stop after this step", "Detener tras este paso", async () => {
+    const stop = localButton(pair ? "Stop both tasks" : "Stop after this step", pair ? "Detener ambas tareas" : "Detener tras este paso", async () => {
       if (!onProject(p) || !stop.isConnected) return;
       await api(`/api/project/${p.id}/chat-stop`, {run_revision});
       await chatRefresh(p.id);
@@ -3377,7 +3390,7 @@ async function renderChat(p) {
       if (!current()) return;
       const ok = resume ? copy("Resume plan", "Reanudar plan") : copy("Run plan", "Ejecutar plan");
       const consent = coding ? {bounded:true, share_source:true, ...(hook ? {hook_side:hook.side} : {})}
-        : {max_cost_usd:await askAutopilotBudget(5, review.max_runs, ok)};
+        : {max_cost_usd:await askAutopilotBudget(5, review.max_runs, ok, review.minion_limit)};
       if ((!coding && consent.max_cost_usd == null) || !current()) return;
       const started = await api(`/api/project/${p.id}/${resume ? "chat-resume" : "chat-launch"}`, {
         turn: plan.turn, provider: review.provider, plan_revision: plan.launch?.revision,
@@ -3387,8 +3400,8 @@ async function renderChat(p) {
       await chatRefresh(p.id);
     };
     if (!coding && canRun()) planBox.append(localText("p",
-      "Run this plan and its follow-up tasks in order. Pauses for decisions or after an hour. Building and testing need separate approval.",
-      "Ejecuta el plan y sus tareas derivadas en orden. Se pausa si hace falta una decisión o tras una hora. Compilar y probar requieren otra aprobación.", "muted"));
+      "Run this plan and its follow-up tasks. Pauses for decisions or after an hour. Building and testing need separate approval.",
+      "Ejecuta el plan y sus tareas derivadas. Se pausa si hace falta una decisión o tras una hora. Compilar y probar requieren otra aprobación.", "muted"));
     if (p.job?.queued && prog) {
       planBox.append(localText("p", ...queueLabel(p.job), "muted"));
     } else if (p.job?.running && p.job.run_revision && prog) {

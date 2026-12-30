@@ -4,7 +4,7 @@ from __future__ import annotations
 from decimal import Decimal
 import time
 
-from . import chat
+from . import chat, pairing
 from .conversation import ConversationTransaction, coding_access
 from .dispatch import dispatch, provider_for
 from .provider import capabilities_for
@@ -76,6 +76,8 @@ def offer(store, pid, plan, provider, prog=None, *, access=None):
                   "max_runs": min(remaining, MAX_CALLS), "retry": retry,
                   "step": row["step"] if launched else plan["steps"][0].get("step", 1),
                   "fabric_hooks": cap.fabric_hooks}
+    if cap.execution == "direct":
+        coding["minion_limit"] = pairing.limit(store)
     messages = store.chat_messages(pid, 1)
     revision = Store.digest("plan-run", {"pid": pid, "plan": plan, "versions": versions,
                                          "message": messages[-1]["id"] if messages else None,
@@ -164,7 +166,8 @@ def prepare(store, pid, payload, *, resume):
     return plan, provider, cost, _workspace(store, pid), coding
 
 
-def run(store, pid, plan, provider, threshold, workspace, coding=None, *, stop=None, consent_started=None):
+def run(store, pid, plan, provider, threshold, workspace, coding=None, *, stop=None, consent_started=None,
+        extra_slot=None):
     """Recheck between calls. No automatic retries, controller gates or implicit grants."""
     started = time.monotonic()
     # Waiting counts against the Launch or Resume approval, but not the reported execution time.
@@ -190,6 +193,14 @@ def run(store, pid, plan, provider, threshold, workspace, coding=None, *, stop=N
             if expected["brief"] != _brief(local, current):
                 raise StateError("The coding assignment changed. Review it again.")
 
+    def pair_guard(local, *, publishing=False):
+        if stop is not None and stop.is_set():
+            raise StateError("Plan paused at your request.")
+        # A reservation or deadline controls starting calls, never discards paid work.
+        if (not still_current(local) or local.get_setting(pid, chat.REVIEW_KEY)
+                or (not publishing and (pairing.limit(local) < 2 or time.monotonic() >= deadline))):
+            raise StateError("The plan, project, provider or limits changed. Review the current plan.")
+
     while True:
         with store.tx() as connection:
             local = ConversationTransaction(store, connection)
@@ -210,10 +221,10 @@ def run(store, pid, plan, provider, threshold, workspace, coding=None, *, stop=N
                 break
             tid = row["start"]
             task = next(t for t in local.tasks(pid) if t["id"] == tid)
+            if stop is not None and stop.is_set():
+                reason = "Plan paused at your request."
+                break
             if coding:
-                if stop is not None and stop.is_set():
-                    reason = "Plan paused at your request."
-                    break
                 if len(runs) >= len(coding["queue"]):
                     reason = "Approved steps complete. Review the remaining steps before continuing."
                     break
@@ -229,28 +240,59 @@ def run(store, pid, plan, provider, threshold, workspace, coding=None, *, stop=N
             if task["role"] not in chat.FOLLOW_UP_ROLES or ":REPAIR:" in tid:
                 reason = "Review the next task in Activity."
                 break
+            pair = None
+            if not coding and extra_slot and len(runs) + 2 <= MAX_CALLS and pairing.limit(local) > 1:
+                pair = pairing.plan_pair(local, pid, plan, prog, row)
         if len(runs) >= MAX_CALLS or (limit is not None and cost >= limit) or time.monotonic() >= deadline:
             reason = "Call, spending or time limit reached. Review the remaining steps and resume the plan."
             break
         entry = next(a for a in plan["launched"]["applied"] if tid in a["tasks"])
         binding = entry.get("assignment") if entry["tasks"][0] == tid else None
-        if coding:
-            out = dispatch(store, pid, task_id=tid, provider=provider,
-                           coding_review=(source, expected["version"], check_current, coding["hook_side"] if not runs else None))
-        else:
-            out = dispatch(store, pid, task_id=tid, provider=provider, model_assignment=binding)
-        runs.append({k: out.get(k) for k in ("run", "task", "role", "task_state", "cost_usd", "duration_s", "error")})
-        unknown |= out["cost_unknown"]
-        if not out["cost_unknown"]:
-            cost += Decimal(str(out["cost_usd"]))
-        if coding and out.get("hook_request") and out["task_state"] == "FAILED":
-            hook_request = out["hook_request"]
-            reason = f"Step {row['step']} needs permission to change how Minecraft works. Review the plan to continue."
+        results = None
+        if pair:
+            from .parallel import run_pair
+            with extra_slot() as acquired:
+                if acquired:
+                    try:
+                        results = run_pair(store, pid, *pair, provider, guard=pair_guard, stop=stop)
+                    except StateError as exc:
+                        reason = str(exc)
+                        break
+        if results is None:
+            if stop is not None and stop.is_set():
+                reason = "Plan paused at your request."
+                break
+            if coding:
+                results = [dispatch(store, pid, task_id=tid, provider=provider,
+                                    coding_review=(source, expected["version"], check_current,
+                                                   coding["hook_side"] if not runs else None))]
+            else:
+                results = [dispatch(store, pid, task_id=tid, provider=provider, model_assignment=binding)]
+        # Both calls count even when one failed, the cost is unknown, or Stop was requested.
+        for out in results:
+            runs.append({k: out.get(k) for k in ("run", "task", "role", "task_state", "cost_usd", "duration_s", "error")})
+            if len(results) == 2:
+                runs[-1]["paired"] = True
+            unknown |= out["cost_unknown"]
+            if not out["cost_unknown"]:
+                cost += Decimal(str(out["cost_usd"]))
+            if not coding and out.get("plan_follow_ups"):
+                owner = next(a for a in plan["launched"]["applied"] if out["task"] in a["tasks"])
+                owner["tasks"].extend(out["plan_follow_ups"])
+        if stop is not None and stop.is_set() and not coding:
+            reason = "Plan paused at your request."
             break
-        if out["task_state"] != "DONE" or out.get("plan_follow_ups") is None:
-            reason = f"Step {row['step']} needs review. Check the plan and Activity."
+        failed = next((r for r in results if r["task_state"] != "DONE" or r.get("plan_follow_ups") is None), None)
+        if failed:
+            step = next(a["step"] for a in plan["launched"]["applied"] if failed["task"] in a["tasks"])
+            if coding and failed.get("hook_request") and failed["task_state"] == "FAILED":
+                hook_request = failed["hook_request"]
+                reason = f"Step {step} needs permission to change how Minecraft works. Review the plan to continue."
+            else:
+                reason = f"Step {step} needs review. Check the plan and Activity."
             break
         if coding:
+            out = results[0]
             if coding["bounded"]:
                 if out["plan_follow_ups"] or not out.get("source_revision"):
                     reason = "The task list or source needs review before continuing."
@@ -266,9 +308,6 @@ def run(store, pid, plan, provider, threshold, workspace, coding=None, *, stop=N
         if unknown:
             reason = "Cost unknown. Review the result before starting another run."
             break
-        # Only children actually adopted by this dispatch can extend the approved task list.
-        if out["plan_follow_ups"]:
-            entry["tasks"].extend(out["plan_follow_ups"])
     total = None if unknown else float(round(cost, 4))
     store.add_event(pid, "controller", "PLAN_RUN_STOPPED", {"turn": plan["turn"], "reason": reason,
                     "runs": len(runs), "cost_usd": total, "cost_unknown": unknown})

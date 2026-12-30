@@ -56,9 +56,40 @@ test('Minions in action saves independently of model drafts and restores the las
   assert.equal(select.value, '3');
   assert.match(page.$('#minion-note').textContent, /Could not save/);
   page.eval('setLanguage("es")');
-  assert.match(select.selectedOptions[0].textContent, /3 proyectos/);
+  assert.match(select.selectedOptions[0].textContent, /3 agentes/);
+  assert.match(page.$('#minion-help').textContent, /dos llamadas de pago/);
   assert.match(page.$('#minion-note').textContent, /No se pudo guardar/);
   await page.$('#env-back').onclick();
+});
+
+test('budget review explains overlapping charges before consent in both languages', async () => {
+  for (const [lang, warning] of [['en', /two paid calls/], ['es', /dos llamadas de pago/]]) {
+    page.eval(`setLanguage("${lang}")`);
+    for (const limit of [1, 2, undefined]) {
+      const result = page.eval(`askAutopilotBudget(5, 4, "OK", ${limit})`);
+      await page.waitFor(() => !page.hidden('#dlg'), 'budget dialog');
+      assert.equal(warning.test(page.$('#dlg-body').textContent), limit !== 1);
+      click('#dlg-actions .secondary');
+      assert.equal(await result, null);
+    }
+  }
+  assert.equal(page.calls.filter(c => c.method === 'POST').length, 0);
+});
+
+test('a live pair shows both roles in the project, sidebar and Activity', async () => {
+  const job = {job:'orchestrate', id:'together', running:true, paired:true, pair_reserved:true,
+    name:'Crystal', step:{role:'designer', target:{tab:'activity'}}, elapsed_s:4};
+  await openProject({dispatching:true, job});
+  page.overrides['/api/activity'] = {projects:{infect:job}, recent:[]};
+  await page.eval('Activity.poll()');
+  click('#activity-pill');
+  for (const selector of ['#now-busy-text', '#activity-panel', '#activity-pill', '.proj[data-pid="infect"] .pwork'])
+    assert.match(page.$(selector).textContent, /Coder \+ Designer/);
+  page.eval('setLanguage("es")');
+  assert.match(page.$('#activity-panel').textContent, /Programador \+ Diseñador/);
+  click('#activity-pill');
+  page.overrides['/api/activity'] = {projects:{}, recent:[]};
+  await page.eval('Activity.poll()');
 });
 
 test('queued chat shows why it waits, cancels the exact request and resumes only on a click', async () => {

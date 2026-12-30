@@ -47,6 +47,8 @@ goal before anything is built, and you turn it into a plan the tool can run. You
 Answer in the user's language (the one they write in). Reply to the newest message in the conversation below.
 - When a decision is still open, return a single choice or plain question and set plan to null.
 - Use up to 32 steps with unique positive step numbers. Only refer to earlier steps in after and references.
+  Put every real dependency in after, including when art needs new code or code needs a model.
+  Independent code and item design may run together. List affected cards in derived_from for features.
   If more steps are needed, ask the creator to agree on stages first, preserving the entire goal.
 - For large plans, order a small, independently playable outcome first, with any prerequisites. Group
   complete gameplay outcomes in order. Keep later goals separate. The user can choose a playable sample
@@ -571,7 +573,8 @@ def receive(store: Store, pid: str, task_id: str, handoff: dict) -> dict:
 
 
 def launch(store: Store, pid: str, *, expected_turn: str | None = None, revision=None, automatic=False, bounded=False) -> dict:
-    """USER-ONLY: run the plan on the screen, one task after another, through the same requests the buttons make."""
+    """USER-ONLY: launch the reviewed steps through the same requests the buttons make."""
+    from . import pairing
     from .ask import apply_plan, validate_order
     plan = current_plan(store, pid)
     if not plan or not plan.get("steps"):
@@ -597,7 +600,9 @@ def launch(store: Store, pid: str, *, expected_turn: str | None = None, revision
         if revision != access["revision"]:
             raise StateError("The plan or its inputs changed. Review it again.")
     completed = {t["id"] for t in store.tasks(pid) if t["state"] == "DONE" and ":MODEL:" in t["id"]}
-    out = apply_plan(store, pid, plan.get("turn") or f"{pid}:CHAT", {"plan": in_order(plan["steps"])},
+    concurrent = automatic and access["mode"] == "direct" and pairing.limit(store) > 1
+    pairs = pairing.candidates(plan["steps"]) if concurrent else []
+    out = apply_plan(store, pid, plan.get("turn") or f"{pid}:CHAT", {"plan": in_order(plan["steps"], pairs)},
                      reviewed_skins=skins)
     if access["mode"] == "mediated" and (out["skipped"] or not out["first"]):
         raise StateError("Could not prepare every reviewed design. Refresh the project.")
@@ -606,6 +611,16 @@ def launch(store: Store, pid: str, *, expected_turn: str | None = None, revision
             reason = out["skipped"][0]["why"] if out["skipped"] else "No tasks were created."
             raise StateError(f"Cannot prepare all plan steps. Review the plan with the coordinator. {reason}")
         out["automatic"] = True
+        if pairs:
+            tasks = {t["id"]: t for t in store.tasks(pid)}
+            ids = {a["step"]: a["tasks"][0] for a in out["applied"]}
+            for a, b in pairs:
+                # The actual requests expose previous work, shared files and dependencies.
+                pair = pairing.ordered_pair(tasks[ids[a]], tasks[ids[b]])
+                if pairing.independent(store, pid, *pair):
+                    out.setdefault("pairs", []).append([a, b])
+                else:
+                    store.wait_for(ids[b], [ids[a]])
     for entry in out["applied"]:
         if entry["action"] == "modify_model":
             from .modeledit import latest_model_event
@@ -623,6 +638,8 @@ def launch(store: Store, pid: str, *, expected_turn: str | None = None, revision
         lines.append("Running the approved coding steps in order. Build and game approvals stay separate.")
     elif access["mode"] == "coding":
         lines.append("Running the approved coding step. Review each remaining step before sharing source again. Build and game approvals stay separate.")
+    elif out.get("pairs"):
+        lines.append("Independent coding and design can run together. Build and game approvals stay separate.")
     elif automatic:
         lines.append("Running the approved plan in order, including its follow-ups. Build and game approvals stay separate.")
     else:
@@ -634,17 +651,19 @@ def launch(store: Store, pid: str, *, expected_turn: str | None = None, revision
     return out | {"next": ({"action": "dispatch", "payload": {"task": out["first"]}} if out["first"] else None)}
 
 
-def in_order(steps: list[dict]) -> list[dict]:
-    """A chat plan runs strictly in the order written: each step also waits for the one before it, whatever `after` it named.
-    A later step may need what an earlier one creates (a change to a thing that the step before adds), and two workers never
-    edit the same project at once. The store enforces it (BACKLOG until the predecessor is DONE), not only the screen."""
-    out, prev = [], None
+def in_order(steps: list[dict], pairs=()) -> list[dict]:
+    """Keep all explicit edges. Each group also waits for the entire preceding group."""
+    out, prev = [], []
+    seconds = {b for _, b in pairs}
     for i, s in enumerate(steps, start=1):
         s = dict(s); n = int(s.get("step") or i)
         after = [k for k in (s.get("after") or []) if isinstance(k, int)]
-        if prev is not None and prev not in after:
-            after.append(prev)
-        s["after"] = after; out.append(s); prev = n
+        if n not in seconds:
+            barrier, prev = prev, []
+        after.extend(k for k in barrier if k not in after)
+        s["after"] = after
+        out.append(s)
+        prev.append(n)
     return out
 
 
@@ -661,7 +680,7 @@ def adopt_follow_ups(store: Store, pid: str, parent: str, created: list[str]) ->
     Launch, so the step read "done" with half of it not started, nothing in the plan offered the rest, and the game showed
     no change. Called by dispatch with the tasks that appeared while `parent`'s outcome was applied: the ones that are
     agents' work join `parent`'s step (the plan shows them, Start runs them, the step is done when they are), and whatever
-    waited for that step waits for them too, so the plan stays one thing at a time, in order."""
+    waited for that step waits for them too, including the step after a paired group."""
     plan = current_plan(store, pid)
     launched = (plan or {}).get("launched")
     if not created or not isinstance(launched, dict):
@@ -860,7 +879,7 @@ def _said(store: Store, pid: str, turn: str, key: str) -> bool:
     return any((m.get("meta") or {}).get("plan_turn") == turn and (m.get("meta") or {}).get("plan_note") == key for m in store.chat_messages(pid))
 
 
-def note_progress(store: Store, pid: str, task_id: str, summary: str = "") -> None:
+def note_progress(store: Store, pid: str, task_id: str, summary: str = "", *, announce_completion=True) -> None:
     """A task just ended. If it belongs to the launched plan, the chat says what that means: the step finished (and which one
     can start now), the step stopped (and why), or the whole plan finished (and that nothing has been tried in the game yet).
     Each thing is said once. Called by dispatch after every run; it never raises into it."""
@@ -888,7 +907,7 @@ def note_progress(store: Store, pid: str, task_id: str, summary: str = "") -> No
         hint = "" if plan["launched"].get("automatic") else " Press Start in the plan for the next part."
         store.chat_add(pid, "system", f"Step {n} of {total}: {row['done_tasks']} of {len(row['tasks'])} parts finished." + hint,
                        meta={"plan_turn": turn, "plan_note": f"part:{n}:{row['done_tasks']}", "plan_step": n, "plan_state": "ready"})
-    if prog["state"] == "done" and total:
+    if announce_completion and prog["state"] == "done" and total:
         _say_all_done(store, pid, plan, prog)
 
 

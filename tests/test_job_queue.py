@@ -74,6 +74,67 @@ class TestQueue(unittest.TestCase):
         self.assertTrue(self.started["c"].wait(2))
         self.assertFalse(self.started["b"].is_set())
 
+    def test_pair_borrows_one_slot_and_releases_on_error_without_releasing_controller(self):
+        jobs = self.jobs
+        jobs.configure(2)
+        jobs.submit("a", "orchestrate", lambda: self.finish["a"].wait(5))
+        with self.assertRaisesRegex(ValueError, "worker failed"), jobs.extra_slot("a") as granted:
+            self.assertTrue(granted)
+            with jobs.extra_slot("a") as duplicate:
+                self.assertFalse(duplicate)
+            self.assertEqual(self.submit("b")["reason_code"], "slot")
+            self.assertTrue(jobs.status("a")["pair_reserved"])
+            started = jobs.status("a")["started_at"]
+            runs = [{"task_id": "a:FEATURE:ice", "role": "coder", "state": "RUNNING", "created_at": started}]
+            self.store.runs.return_value = runs
+            self.assertFalse(snapshot(self.store, *jobs.activity())["projects"]["a"].get("paired"))
+            runs.append({"task_id": "a:MODEL:wand", "role": "designer", "state": "RUNNING", "created_at": started})
+            live = snapshot(self.store, *jobs.activity())["projects"]["a"]
+            self.assertTrue(live["paired"])
+            self.assertEqual(live["step"]["target"], {"tab": "activity"})
+            raise ValueError("worker failed")
+        self.assertTrue(self.started["b"].wait(2))
+        self.assertTrue(jobs.busy("a"))
+        self.assertFalse(jobs.status("a")["pair_reserved"])
+        with self.assertRaises(StateError):
+            self.submit("a")
+
+    def test_pair_respects_limits_memory_fifo_stop_and_shutdown(self):
+        jobs = self.jobs
+        stop = threading.Event()
+        jobs.submit("a", "orchestrate", lambda: self.finish["a"].wait(5), stop=stop, run_revision="1")
+        with jobs.extra_slot("a") as granted:
+            self.assertFalse(granted)
+        jobs.configure(3)
+        for memory in (None, 6 * GIB - 1):
+            self.memory = memory
+            with jobs.extra_slot("a") as granted:
+                self.assertFalse(granted)
+        with jobs.changed:
+            waiter = self.submit("b")
+            self.memory = 6 * GIB
+            with jobs.extra_slot("a") as granted:
+                self.assertFalse(granted)
+            jobs.cancel("b", waiter["id"])
+        with jobs.extra_slot("a") as granted:
+            self.assertTrue(granted)
+            with jobs.extra_slot("a") as duplicate:
+                self.assertFalse(duplicate)
+            self.assertEqual(self.submit("c")["reason_code"], "memory")
+        self.assertTrue(self.started["c"].wait(2))
+        self.memory = 16 * GIB
+        jobs.stop("a", "1")
+        for pid in ("a", "b", "c"):
+            with jobs.extra_slot(pid) as granted:
+                self.assertFalse(granted)
+        jobs.submit("d", "orchestrate", lambda: self.finish["d"].wait(5))
+        self.finish["a"].set()
+        with jobs.changed:
+            self.assertTrue(jobs.changed.wait_for(lambda: "a" not in jobs.active, 2))
+        jobs.close()
+        with jobs.extra_slot("d") as granted:
+            self.assertFalse(granted)
+
     def test_worker_and_start_failures_release_slots(self):
         with patch("threading.Thread.start", side_effect=RuntimeError("cannot start")), self.assertRaises(StateError):
             self.submit("a")

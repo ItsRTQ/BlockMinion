@@ -161,7 +161,7 @@ function queueLabel(job) {
 function queueHint(job) {
   switch (job.reason_code) {
     case "memory": return ["Waiting for more free memory.", "Esperando a que se libere memoria."];
-    case "unknown": return ["Memory unknown. One project can run at a time.", "Memoria desconocida. Solo se ejecuta un proyecto a la vez."];
+    case "unknown": return ["Memory unknown. One agent can run at a time.", "Memoria desconocida. Solo se ejecuta un agente a la vez."];
     case "fifo": return ["Another project is ahead in the queue.", "Hay otro proyecto antes en la cola."];
     default: return ["Waiting for another project to finish.", "Esperando a que termine otro proyecto."];
   }
@@ -201,6 +201,7 @@ const Activity = (() => {
   const unseen = () => data.recent.filter((r) => !dismissed.has(keyOf(r)));
   function stepLabel(a) {
     if (a.queued) return copy(...queueDescription(a));
+    if (a.paired) return copy("Coder + Designer", "Programador + Diseñador");
     if (a.job === "build") return a.running ? copy("Building with Gradle", "Compilando con Gradle") : copy("Build", "Compilación");
     if (a.job === "prepare-assets") return a.running ? copy("Preparing Minecraft…", "Preparando Minecraft…") : copy("Game files", "Archivos del juego");
     if (a.job === "run-client") {
@@ -218,7 +219,7 @@ const Activity = (() => {
       const tag = b.querySelector(".pwork");
       if (tag) {
         tag.className = "pwork" + (a?.queued ? " queued" : a ? " running" : done ? " " + done.state : ""); tag.hidden = !a && !done;
-        tag.textContent = a?.queued ? copy(...queueLabel(a)) : a ? "● " + (a.job === "build" || gameJob(a.job) ? stepLabel(a) :
+        tag.textContent = a?.queued ? copy(...queueLabel(a)) : a ? "● " + (a.paired || a.job === "build" || gameJob(a.job) ? stepLabel(a) :
           (a.step.role && a.step.role !== "controller" ? a.step.role : a.job_label.toLowerCase()) + copy(" working", " en curso")) :
           done ? (done.state === "failed" ? "✕ " : done.state === "waiting" ? "● " : "✓ ") + outcome(done.state) : "";
         tag.title = a ? stepLabel(a) : done ? stepLabel(done) : "";
