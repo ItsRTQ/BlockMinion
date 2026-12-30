@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- **Restore recovery.** BlockMinion keeps the original project files until the restored files and project record are ready together. Interrupted restores can be recovered after confirming that the previous operation stopped.
+- **Edits and attachments.** A failed designer handoff keeps the previous installation and pending edit available. Attachment changes roll back with the chat record.
+- **Less repeated storage.** Rechecking an update can reuse a verified, identical saved-world backup. A failed client startup now participates in normal test-log retention. Temporary files get limited cleanup retries only when BlockMinion can verify ownership.
+
 - **Project storage.** Model imports use temporary files, repeated previews share unchanged artwork, and closed edits release their working copies. New backups and update drafts leave out old import scratch files.
 - **Build and test cleanup.** BlockMinion protects the last verified release JAR during a rebuild and keeps the newest test log for each operation. Older temporary runs are eligible for cleanup only when their files are recognized and unchanged. A saved world protects the whole run.
 - **Windows project recovery.** Generation briefly retries temporary file locks after checking the staged files and destination again. When a discarded draft stays locked, the next app startup can remove its verified leftovers without touching a newer draft.

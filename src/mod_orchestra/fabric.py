@@ -83,9 +83,15 @@ def staging_dir_for(spec: Spec, directory: Path) -> Path:
     return directory.parent / STAGING_DIRNAME / f"{label}-{stamp}"
 
 
-def _stage_receipt(folder: Path, manifest_hash: str) -> bytes:
+def _stage_receipt(folder: Path, manifest_hash: str, written: dict) -> bytes:
+    """A byte-identical replacement is no longer the file we staged."""
     info = folder.lstat()
-    return json.dumps([folder.name, info.st_dev, info.st_ino, manifest_hash]).encode()
+    identities = hashlib.sha256()
+    for name in sorted(written):
+        if name != _STAGE_RECEIPT:
+            st = safe_path(folder, name).lstat()
+            identities.update(json.dumps([name, st.st_dev, st.st_ino, st.st_mtime_ns]).encode())
+    return json.dumps([folder.name, info.st_dev, info.st_ino, manifest_hash, identities.hexdigest()]).encode()
 
 
 def _stage_inventory(projects_root: Path, folder: Path, written: dict[str, str], *, moved=()):
@@ -142,8 +148,6 @@ def sweep_orphan_stagings(projects_root: Path, max_age: int = STAGING_ORPHAN_AGE
             marker = safe_path(entry, _STAGE_RECEIPT).read_bytes()
             raw = safe_path(entry, _MANIFEST).read_bytes()
             digest = hashlib.sha256(raw).hexdigest()
-            if marker != _stage_receipt(entry, digest):
-                continue
             manifest = json.loads(raw)
             files = manifest.get("files")
             if (manifest.get("generator") != "mod-orchestra 0.1.0" or manifest.get("revisions")
@@ -154,6 +158,8 @@ def sweep_orphan_stagings(projects_root: Path, max_age: int = STAGING_ORPHAN_AGE
                     } and not k.startswith("src/main/") for k in files)):
                 continue
             known = files | {_MANIFEST: digest, _STAGE_RECEIPT: hashlib.sha256(marker).hexdigest()}
+            if marker != _stage_receipt(entry, digest, known):
+                continue
             if _remove_staging(projects_root, entry, known):
                 removed.append(entry.name)
         except (OSError, UnsafePath, ValueError, TypeError, AttributeError):
@@ -208,13 +214,14 @@ def generate(spec: Spec, directory: Path) -> dict:
     written: dict[str, str] = {}
     try:
         output = _generate_into(spec, staging, written=written)
-        checked = validate_generated(staging)
-        if checked["status"] != "PASS":
-            raise StateError("Staged source failed integrity validation before install: " + str(checked["problems"][:5]))
-        marker = _stage_receipt(staging, written[_MANIFEST])
+        # An interrupted validation must leave a verifiable, unpublished tree.
+        marker = _stage_receipt(staging, written[_MANIFEST], written)
         with safe_path(staging, _STAGE_RECEIPT).open("xb") as record:
             record.write(marker)
         written[_STAGE_RECEIPT] = hashlib.sha256(marker).hexdigest()
+        checked = validate_generated(staging)
+        if checked["status"] != "PASS":
+            raise StateError("Staged source failed integrity validation before install: " + str(checked["problems"][:5]))
         if original is not None and not os.path.samestat(original, safe_path(directory.parent, directory.name).lstat()):
             raise FileExistsError("The destination changed during generation.")
         if controller_dir is not None:
@@ -233,10 +240,11 @@ def generate(spec: Spec, directory: Path) -> dict:
 
         def install(*, retry):
             safe_path(directory.parent, staging.relative_to(directory.parent))
-            if (_stage_receipt(staging, written[_MANIFEST]) != marker
+            if (not os.path.samestat(owned, staging.lstat())
                     or safe_path(staging, _STAGE_RECEIPT).read_bytes() != marker):
                 raise StateError("Staging ownership changed during generation.")
-            if retry and _stage_inventory(directory.parent, staging, written, moved=moved) is None:
+            if retry and (_stage_inventory(directory.parent, staging, written, moved=moved) is None
+                          or _stage_receipt(staging, written[_MANIFEST], written) != marker):
                 raise StateError("Staged files changed during generation.")
             if safe_path(directory.parent, directory.name).exists():
                 raise FileExistsError("The destination appeared during generation.")
@@ -255,7 +263,9 @@ def generate(spec: Spec, directory: Path) -> dict:
                     for source, target in moved:
                         if not safe_path(directory, target.relative_to(directory)).exists():
                             safe_path(staging, source.relative_to(staging)).rename(target)
-                _remove_staging(directory.parent, staging, written)
+                if (_STAGE_RECEIPT not in written
+                        or _stage_receipt(staging, written[_MANIFEST], written) == marker):
+                    _remove_staging(directory.parent, staging, written)
         except (OSError, UnsafePath):
             pass
         raise
@@ -809,7 +819,8 @@ def accept_changes(path: Path, *, run_id: str, actor: str, changed: list[str]) -
         if before.get(relative) != digest:
             files[relative] = digest
     if files:
-        manifest_file.write_text(revised_manifest(manifest, run_id=run_id, actor=actor, files=files), encoding="utf8")
+        from .model_storage import install_text
+        install_text(manifest_file, revised_manifest(manifest, run_id=run_id, actor=actor, files=files))
     return {"accepted": sorted(files), "unchanged_or_missing": skipped}
 
 

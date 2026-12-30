@@ -737,9 +737,8 @@ def launch(store: Store, pid: str, approval_id: str, task: str, runner, **option
             active.lock.update(client_dir=target.name, version=args["source"]["version"])
             with store.tx() as con:
                 active._save(con)
-        seed = runtime_storage.run_seed(root, target, task)
-        rec = active.run(runner, [args["toolchain"]["launcher"], *args["args"]], cwd=root, log=log, env=env, **options)
-        runtime_storage.finish_run(store, pid, root, task, target, seed)
+        with runtime_storage.track_run(active, root, task, target):
+            rec = active.run(runner, [args["toolchain"]["launcher"], *args["args"]], cwd=root, log=log, env=env, **options)
         _, current = _verified(store, pid, held=True)
         if current != args["outputs"]:
             raise StateError("Build outputs changed during launch. Request a new build.")

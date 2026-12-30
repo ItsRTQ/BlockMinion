@@ -6,7 +6,10 @@ importable backup or authority to run a process.
 """
 from __future__ import annotations
 
+import hashlib
+import io
 import json
+import os
 import re
 import secrets
 import shutil
@@ -16,7 +19,7 @@ from . import backups, build, workflow
 from .conversation import ConversationTransaction
 from .execution import execution, safe_path
 from .evidence import sha256_file
-from .fabric import accept_changes
+from .fabric import revised_manifest
 from .state import StateError, Store
 from .validation import project_id
 
@@ -60,9 +63,69 @@ def view(store: Store, pid: str, release: dict) -> dict:
                 "rehearsal": rehearsal.view(scoped, pid, draft, release)}
 
 
-def _copy(source: Path, target: Path, version: str, key: str) -> None:
+def _signature(path: Path) -> list:
+    stat = path.lstat()
+    identity = [stat.st_dev, stat.st_ino]
+    if not path.is_dir():
+        identity.extend([stat.st_mtime_ns, stat.st_size, sha256_file(path)])
+    return identity
+
+
+def _withdraw_partial(target, rel, created, src):
+    """Only withdraw our own unchanged prefix. Never adopt a replacement file."""
+    path = safe_path(target, rel)
+    current = path.lstat()
+    if not os.path.samestat(created, current):
+        return
+    src.seek(0)
+    with path.open("rb") as partial:
+        while chunk := partial.read(65536):
+            if chunk != src.read(len(chunk)):
+                return
+    now = safe_path(target, rel).lstat()
+    if os.path.samestat(current, now) and (now.st_size, now.st_mtime_ns) == (current.st_size, current.st_mtime_ns):
+        path.unlink()
+
+
+def _copy_entry(child, target, rel, replacement, remember):
+    destination = safe_path(target, rel)
+    with child.open("rb") if replacement is None else io.BytesIO(replacement) as src:
+        created = None
+        try:
+            with destination.open("xb") as out:
+                created = os.fstat(out.fileno())
+                shutil.copyfileobj(src, out)
+            if replacement is None:
+                if not os.path.samestat(created, safe_path(target, rel).lstat()):
+                    raise StateError("Draft file was replaced during copying.")
+                shutil.copystat(child, destination)
+            if not os.path.samestat(created, safe_path(target, rel).lstat()):
+                raise StateError("Draft file was replaced during copying.")
+            remember(destination)
+        except BaseException:
+            if created is not None:
+                _withdraw_partial(target, rel, created, src)
+            raise
+
+
+def _copy(source: Path, target: Path, version: str, key: str, store: Store) -> None:
+    """Journal new files outside the draft. A stopped copy never owns a pre-existing file."""
     ignored = {".git", ".gradle", "build", "bin", "out", "run", "saves", ".minecraft",
                ".mod-orchestra/logs", ".mod-orchestra/runs"}
+    prefix = _COPY_FILE + key + ":"
+
+    def remember(path):
+        store.set_global(prefix + path.relative_to(target.parent).as_posix(), _signature(path))
+
+    # Prepare both version changes before copying. Never truncate a journaled file.
+    props = Path("gradle.properties")
+    manifest = Path(".mod-orchestra/generation-manifest.json")
+    content = safe_path(source, props).read_text(encoding="utf8")
+    revised = re.sub(r"(?m)^version=.*$", "version=" + version, content).encode()
+    metadata = json.loads(safe_path(source, manifest).read_bytes())
+    change = revised_manifest(metadata, run_id=f"draft-{key}", actor="controller",
+                              files={props.name: hashlib.sha256(revised).hexdigest()})
+    replacements = {props: revised, manifest: change.encode()}
     todo = [source]
     while todo:
         for child in todo.pop().iterdir():
@@ -71,15 +134,12 @@ def _copy(source: Path, target: Path, version: str, key: str) -> None:
                 continue
             safe_path(source, rel)
             if child.is_dir():
+                destination = safe_path(target, rel)
+                destination.mkdir()
+                remember(destination)
                 todo.append(child)
             else:
-                destination = safe_path(target, rel)
-                destination.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(child, destination)
-    props = safe_path(target, "gradle.properties")
-    content = re.sub(r"(?m)^version=.*$", "version=" + version, props.read_text(encoding="utf8"))
-    props.write_text(content, encoding="utf8", newline="\n")
-    accept_changes(target, run_id=f"draft-{key}", actor="controller", changed=["gradle.properties"])
+                _copy_entry(child, target, rel, replacements.get(rel), remember)
 
 
 def _remove(pid: str, key: str) -> None:
@@ -90,6 +150,8 @@ def _remove(pid: str, key: str) -> None:
 
 
 _CLEANUP = "discarded-draft:"
+_COPY_FILE = "creating-draft-file:"
+_MAX_RETRIES = 2
 _PROTECTED = {"build", ".gradle", "run", "saves", "world", "playerdata", "level.dat", "backup", "backups", ".minecraft"}
 
 
@@ -106,8 +168,6 @@ def _inventory(root: Path, *, retry: bool = False) -> dict:
         path = pending.pop()
         rel = path.relative_to(root.parent)
         safe_path(root.parent, rel)
-        stat = path.lstat()
-        identity = [stat.st_dev, stat.st_ino]
         if path == root.parent or path.is_dir():
             for child in path.iterdir():
                 if ((path == root.parent and child != root) or child.name.casefold() in _PROTECTED
@@ -116,30 +176,40 @@ def _inventory(root: Path, *, retry: bool = False) -> dict:
                         raise StateError("Protected content in the discarded workspace.")
                     continue
                 pending.append(child)
-        else:
-            identity.extend([stat.st_mtime_ns, stat.st_size, sha256_file(path)])
-        files[rel.as_posix()] = identity
+        files[rel.as_posix()] = _signature(path)
     return files
 
 
-def _retry(store: Store, name: str, record: dict) -> None:
+def _forget(con, key: str) -> None:
+    con.execute("DELETE FROM settings WHERE key=?", (_CLEANUP + key,))
+    if re.fullmatch("[a-f0-9]{16}", key):
+        con.execute("DELETE FROM settings WHERE key GLOB ?", (_COPY_FILE + key + ":*",))
+
+
+def _retry(store: ConversationTransaction, name: str, record: dict) -> None:
     if not isinstance(record, dict) or not isinstance(record.get("files"), dict):
         return
     pid, key = record["pid"], name[len(_CLEANUP):]
     root = _path(pid, key)
     if not root.parent.exists():
         return
-    if store.get_setting(pid, "execution_lock") or store.get_setting(pid, "update_draft"):
-        raise BlockingIOError("The project is in use.")
     project = store.project(pid)
     if project["created_at"] != record["created"] or Path(project["root"]) != workflow.PROJECTS.resolve() / pid:
         return
+    expected = record["files"].copy()
+    if record.get("copying"):
+        prefix = _COPY_FILE + key + ":"
+        for path, signature in store.connection.execute("SELECT key,value_json FROM settings WHERE key GLOB ?",
+                                                        (prefix + "*",)):
+            expected[path[len(prefix):]] = json.loads(signature)
     current = _inventory(root, retry=True)
-    if any(record["files"].get(rel) != signature for rel, signature in current.items()):
+    if any(expected.get(rel) != signature for rel, signature in current.items()):
         return  # A changed or additional file permanently cancels this retry.
     # Only delete individually verified names, never recursively sweep the tree.
     for rel in reversed(current):
         path = safe_path(root.parent, rel)
+        if _signature(path) != current[rel]:
+            return
         if path.is_dir():
             path.rmdir()
         else:
@@ -147,18 +217,29 @@ def _retry(store: Store, name: str, record: dict) -> None:
 
 
 def retry_cleanup(store: Store) -> None:
-    """Retry interrupted discards, never infer ownership from a directory name or restored events."""
+    """Retry only recorded copies and discards, outside any active project operation."""
     with store.tx() as con:
         local = ConversationTransaction(store, con)
         rows = con.execute("SELECT key,value_json FROM settings WHERE key GLOB ?", (_CLEANUP + "*",)).fetchall()
         for name, data in rows:
+            key = name[len(_CLEANUP):]
             try:
-                _retry(local, name, json.loads(data))
-            except OSError:
-                continue  # Still in use on Windows.
-            except (StateError, KeyError, TypeError, ValueError, RecursionError):
+                record = json.loads(data)
+                pid = project_id(record["pid"])
+                if local.get_setting(pid, "execution_lock") or local.get_setting(pid, "update_draft"):
+                    continue
+                attempts = record.get("attempts", 0)
+                if type(attempts) is int and 0 <= attempts < _MAX_RETRIES:
+                    try:
+                        _retry(local, name, record)
+                    except (PermissionError, BlockingIOError) as exc:
+                        transient = getattr(exc, "winerror", None) in (5, 32, 33) or isinstance(exc, BlockingIOError)
+                        if transient and attempts + 1 < _MAX_RETRIES:
+                            local.set_global(name, record | {"attempts": attempts + 1})
+                            continue
+            except (OSError, StateError, KeyError, TypeError, ValueError, RecursionError):
                 pass  # Invalid or unsafe receipt. Leave the files alone.
-            con.execute("DELETE FROM settings WHERE key=?", (name,))
+            _forget(con, key)
 
 
 def _reset_gates(store: Store, pid: str) -> None:
@@ -188,7 +269,10 @@ def start(store: Store, pid: str, *, version: str, revision: str, confirmed: boo
         root.parent.mkdir(parents=True, exist_ok=False)
         try:
             root.mkdir()
-            _copy(Path(source["root"]), root, draft["version"], key)
+            store.set_global(_CLEANUP + key, {"pid": pid, "created": store.project(pid)["created_at"],
+                                              "copying": True, "files": {".": _signature(root.parent),
+                                                                       pid: _signature(root)}})
+            _copy(Path(source["root"]), root, draft["version"], key, store)
             with store.tx() as con:
                 scoped = ConversationTransaction(store, con)
                 rows = backups._rows(scoped, pid, for_update=True)
@@ -204,8 +288,19 @@ def start(store: Store, pid: str, *, version: str, revision: str, confirmed: boo
                 if build._source(scoped, pid, held=True)["version"] != draft["version"]:
                     raise StateError("Could not prepare the new mod version.")
                 store.event(con, pid, "user", "UPDATE_STARTED", draft)
+                _forget(con, key)
         except Exception:
-            _remove(pid, key)
+            # This execution still owns the lock. Never sweep files that appeared during copying.
+            with store.tx() as con:
+                local = ConversationTransaction(store, con)
+                record = local.get_global(_CLEANUP + key)
+                if record and not local.get_setting(pid, "update_draft"):
+                    try:
+                        _retry(local, _CLEANUP + key, record)
+                    except OSError:
+                        pass
+                    else:
+                        _forget(con, key)
             raise
     return draft
 

@@ -335,6 +335,88 @@ class Rehearsal(unittest.TestCase):
         with self.assertRaises(StateError):
             self.action("prepare")
 
+    def test_rebuild_reuses_only_verified_identical_backup_with_fresh_evidence(self):
+        self.run_game("1.0.0")
+        self.start()
+        self.action()
+        self.action("prepare")
+        prior = self.store.events_of(self.pid, rehearsal._EVENT)[-1]["payload"]
+        backup = self.draft / prior["folder"] / "backup"
+        saved = (backup / "world/level.dat").stat()
+        synthetic_build(self.store, self.pid)
+        self.assertEqual(self.view()["reason"], "READY")
+        self.action()
+        current = self.store.events_of(self.pid, rehearsal._EVENT)[-1]["payload"]
+        self.assertNotEqual(current["revision"], prior["revision"])
+        self.assertEqual(current["folder"], prior["folder"])
+        self.assertFalse(self.view()["prepared"])
+        self.assertTrue(os.path.samestat(saved, (backup / "world/level.dat").stat()))
+        self.assertEqual(list((self.draft / "run").iterdir()), [backup.parent])
+        (self.world.parent.parent / "config/game.json").write_text('{"changed":true}')
+        synthetic_build(self.store, self.pid)
+        self.action()
+        self.assertEqual(len(list(self.draft.glob("run/rehearsal-*/backup"))), 2)
+        self.assertEqual((backup / "config/game.json").read_text(), "{}")
+
+    def test_unpublished_backup_is_removed_on_late_failure_but_never_the_source_or_existing_backup(self):
+        self.run_game("1.0.0")
+        self.start()
+        original = rehearsal._world_files(self.world)
+        check = rehearsal._check
+
+        def late(*args):
+            check(*args)
+            raise StateError("simulated stale release after copy")
+
+        def short_write(src, dest):
+            dest.write(src.read(3))
+            raise OSError("disk full")
+
+        with patch.object(rehearsal.shutil, "copyfileobj", side_effect=short_write), self.assertRaises(StateError):
+            self.action()
+        self.assertFalse(list((self.draft / "run").iterdir()))
+        with patch.object(rehearsal, "_check", side_effect=late), self.assertRaises(StateError):
+            self.action()
+        self.assertFalse(list((self.draft / "run").iterdir()))
+        with patch.object(rehearsal, "_record", side_effect=OSError("write failure")), self.assertRaises(OSError):
+            self.action()
+        self.assertFalse(list((self.draft / "run").iterdir()))
+        self.action()
+        folder, = self.draft.glob("run/rehearsal-*")
+        previous = rehearsal._files(folder)
+        synthetic_build(self.store, self.pid)
+        with patch.object(rehearsal, "_record", side_effect=OSError("write failure")), self.assertRaises(OSError):
+            self.action()
+        self.assertEqual(list((self.draft / "run").iterdir()), [folder])
+        self.assertEqual(previous, rehearsal._files(folder))
+        self.assertEqual(original, rehearsal._world_files(self.world))
+
+    def test_combined_backup_size_checked_before_copying(self):
+        self.run_game("1.0.0")
+        self.start()
+        world_bytes = sum(p.stat().st_size for p in self.world.rglob("*") if p.is_file())
+        with patch.object(rehearsal, "_LIMIT", world_bytes), patch.object(rehearsal, "_copy_file") as copy:
+            self.assertTrue(rehearsal._world_files(self.world))
+            with self.assertRaises(StateError):
+                self.action()
+        copy.assert_not_called()
+        self.assertFalse(list(self.draft.glob("run/rehearsal-*")))
+        self.assertFalse(list(self.draft.glob("run/restore-*")))
+
+    def test_failed_rehearsal_never_sweeps_new_contents(self):
+        self.run_game("1.0.0")
+        self.start()
+
+        def fail(store, pid, record):
+            (self.draft / record["folder"] / "mine.txt").write_text("keep")
+            raise OSError("could not record")
+
+        with patch.object(rehearsal, "_record", side_effect=fail), self.assertRaises(OSError):
+            self.action()
+        folder, = self.draft.glob("run/rehearsal-*")
+        self.assertEqual((folder / "mine.txt").read_text(), "keep")
+        self.assertTrue((folder / "backup/world/level.dat").is_file())
+
     def test_modified_backup_is_not_used_and_rebuild_invalidates_check(self):
         self.run_game("1.0.0")
         self.start()

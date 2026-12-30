@@ -19,12 +19,11 @@ import hashlib
 import json
 import re
 import secrets
-import shutil
 import tempfile
 import time
 from pathlib import Path
 
-from .model_storage import archive
+from .model_storage import archive, install_copy, install_text
 from .state import Store, StateError
 from .validation import InputError
 
@@ -462,7 +461,7 @@ def install_geo(src: Path, dst: Path) -> list[dict]:
     geo = json.loads(src.read_text(encoding="utf8"))
     fixed, pairs = zfight.fix(geo)
     dst.parent.mkdir(parents=True, exist_ok=True)
-    dst.write_text(json.dumps(fixed if pairs else geo, indent=2) + "\n", encoding="utf8")
+    install_text(dst, json.dumps(fixed if pairs else geo, indent=2) + "\n")
     return pairs
 
 
@@ -581,10 +580,10 @@ def ensure_support(ws: Path, spec) -> tuple[list[str], list[str]]:
         rel = f"{jdir}/{name}"
         f = ws / rel
         if not f.is_file():
-            f.parent.mkdir(parents=True, exist_ok=True); f.write_text(src, encoding="utf8"); written.append(rel)
+            f.parent.mkdir(parents=True, exist_ok=True); install_text(f, src); written.append(rel)
         elif f.read_text(encoding="utf8") != src:
             if _known(ws, rel):   # the controller's own earlier version: update it
-                f.write_text(src, encoding="utf8"); written.append(rel)
+                install_text(f, src); written.append(rel)
             else:
                 coder.append(f"{rel} has edits the controller did not record; make it match the controller's current version, keeping what the edits need:\n{src}")
     gradle, props = ws / "build.gradle", ws / "gradle.properties"
@@ -593,7 +592,7 @@ def ensure_support(ws: Path, spec) -> tuple[list[str], list[str]]:
         if patched is None:
             coder.append("add GeckoLib to the build exactly like a project with mobs has it (the GeckoLib maven repository, the modImplementation line and geckolib_version in gradle.properties)")
         else:
-            gradle.write_text(patched[0], encoding="utf8"); props.write_text(patched[1], encoding="utf8"); written += ["build.gradle", "gradle.properties"]
+            install_text(gradle, patched[0]); install_text(props, patched[1]); written += ["build.gradle", "gradle.properties"]
     return written, coder
 
 
@@ -616,7 +615,7 @@ def _wire_item(ws: Path, spec, pid: str, ident: str, handheld: bool, animated: b
         index = {"items": []}
     index["items"] = [i for i in index.get("items", []) if i.get("id") != ident] + [{"id": ident, "animated": animated, **({"actions": actions} if actions else {}),
                                                                                        **({"hold": hold} if hold else {})}]
-    index_f.parent.mkdir(parents=True, exist_ok=True); index_f.write_text(json.dumps(index, indent=2) + "\n", encoding="utf8"); written.append(index_rel)
+    index_f.parent.mkdir(parents=True, exist_ok=True); install_text(index_f, json.dumps(index, indent=2) + "\n"); written.append(index_rel)
     fmj_rel = f"{res}/fabric.mod.json"
     fmj = ws / fmj_rel
     entry = f"{spec.package}.client.Model3DClient"
@@ -625,7 +624,7 @@ def _wire_item(ws: Path, spec, pid: str, ident: str, handheld: bool, animated: b
         if patched is None:
             coder.append(f"add \"{entry}\" to the client entrypoints in {fmj_rel} and depend on geckolib >=4.7")
         else:
-            fmj.write_text(patched, encoding="utf8"); written.append(fmj_rel)
+            install_text(fmj, patched); written.append(fmj_rel)
     model_rel = f"{res}/assets/{pid}/models/item/{ident}.json"
     want = json.dumps(item_model_json(pid, ident, handheld, display_block), indent=2) + "\n"
     model_f = ws / model_rel
@@ -635,8 +634,8 @@ def _wire_item(ws: Path, spec, pid: str, ident: str, handheld: bool, animated: b
                 keep = ws / ".mod-orchestra/items3d" / f"{ident}.icon-model.json"
                 keep.parent.mkdir(parents=True, exist_ok=True)
                 if not keep.is_file():
-                    shutil.copyfile(model_f, keep)
-            model_f.parent.mkdir(parents=True, exist_ok=True); model_f.write_text(want, encoding="utf8"); written.append(model_rel)
+                    install_copy(model_f, keep)
+            model_f.parent.mkdir(parents=True, exist_ok=True); install_text(model_f, want); written.append(model_rel)
         else:
             coder.append(f"replace {model_rel} with exactly this JSON (the item is drawn by its 3D renderer; the inventory keeps the icon):\n{want}")
 
@@ -667,7 +666,7 @@ def hold_previews(store: Store, pid: str, ident: str, model: dict, display_block
                 bb.write_text(json.dumps(comp), encoding="utf8")
                 rendered = Path(scratch) / "pose.png"
                 preview.render(bb, rendered, ["front", "right", "top", "iso"], 220)
-                rendered.replace(png)
+                install_copy(rendered, png, move=True)
             out.append(str(png.relative_to(ws)).replace("\\", "/"))
     except Exception as exc:   # a preview is help, not a gate
         store.add_event(pid, "controller", "HOLD_PREVIEW_FAILED", {"item": ident, "error": str(exc)[:200]})
@@ -699,7 +698,7 @@ def install_item3d(store: Store, pid: str, task_id: str, ident: str, *, run_id: 
         if k == "geo":
             info["zfight"] = install_geo(ws / info["files"][k], dst)
         else:
-            shutil.copyfile(ws / info["files"][k], dst)
+            install_copy(ws / info["files"][k], dst)
     changed = [str(t.relative_to(ws)).replace("\\", "/") for t in targets.values()]
     wired = wire(store, pid, ident, handheld=cand[ident]["handheld"], animated=info["animated"], actions=info["actions"], hold=hold, display_block=display_block)
     changed += wired["written"]
@@ -925,12 +924,12 @@ def install_proj3d(store: Store, pid: str, task_id: str, ident: str, *, run_id: 
         if k == "geo":
             info["zfight"] = install_geo(ws / info["files"][k], dst)
         else:
-            shutil.copyfile(ws / info["files"][k], dst)
+            install_copy(ws / info["files"][k], dst)
     changed = [str(t.relative_to(ws)).replace("\\", "/") for t in targets.values()]
     written, coder = ensure_support(ws, spec)
     index_f, index = _index(ws, pid)
     index["projectiles"] = sorted(set(index.get("projectiles", [])) | {ident})
-    index_f.parent.mkdir(parents=True, exist_ok=True); index_f.write_text(json.dumps(index, indent=2) + "\n", encoding="utf8")
+    index_f.parent.mkdir(parents=True, exist_ok=True); install_text(index_f, json.dumps(index, indent=2) + "\n")
     changed += written + [str(index_f.relative_to(ws)).replace("\\", "/")]
     archive(ws, _safe_dirname(run_id), {Path(r).name: ws / r for r in info["renders"]}, store)
     accepted = accept_changes(ws, run_id=run_id, actor=actor, changed=sorted(set(changed)))

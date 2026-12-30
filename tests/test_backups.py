@@ -6,12 +6,12 @@ from pathlib import Path
 from unittest.mock import patch
 
 from mod_orchestra import backups, build, chat
-from mod_orchestra.execution import execution
+from mod_orchestra.execution import execution, reconcile_execution
 from release_fixture import fake_jdk
 from mod_orchestra.dispatch import dispatch
 from mod_orchestra.modmap import request_change
 from mod_orchestra.provider import FakeProvider
-from mod_orchestra.state import StateError
+from mod_orchestra.state import StateError, Store
 from mod_orchestra.validation import InputError
 
 from test_art_requests import Base, handoff
@@ -58,6 +58,133 @@ class Backups(Base):
         undo = next(b for b in listed if b["id"] == out["undo"]); self.assertTrue(undo["automatic"]); self.assertEqual(undo["note"], f"before restoring {first['id']}")
         backups.restore(self.store, "s_mod", out["undo"])
         self.assertEqual(marker.read_text(encoding="utf8"), "work I did after")
+
+    def prepare_restore(self):
+        bid = backups.create(self.store, "s_mod")["id"]
+        self.store.set_setting("s_mod", "current", True)
+        for name in ("src/Latest.java", "build/libs/latest.jar", "run/saves/World/level.dat",
+                     ".mod-orchestra/imports/local.png"):
+            target = self.ws / name
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(b"latest")
+        return bid
+
+    def test_interrupted_install_returns_original_files_and_record(self):
+        bid = self.prepare_restore()
+        before = self.snapshot()
+        unrelated = self.home / "s_mod" / (".restoring-" + bid) / "mine.txt"
+        unrelated.parent.mkdir()
+        unrelated.write_text("mine")
+        original = backups._move_entry
+
+        def interrupt(source, *args, **kw):
+            original(source, *args, **kw)
+            if source.name == "new":
+                raise KeyboardInterrupt
+
+        with patch.object(backups, "_move_entry", side_effect=interrupt), self.assertRaises(KeyboardInterrupt):
+            backups.restore(self.store, "s_mod", bid)
+        self.assertEqual(self.snapshot(), before)
+        self.assertEqual(unrelated.read_text(), "mine")
+        self.assertFalse(list(self.home.glob("s_mod/.restore-*")))
+        self.assertIsNone(self.store.get_setting("s_mod", "execution_lock"))
+        self.assertEqual(len(backups.listing(self.store, "s_mod")), 2)
+
+    def test_restore_event_failure_rolls_back_completed_file_swap(self):
+        bid = self.prepare_restore()
+        before = self.snapshot()
+        original = self.store.event
+
+        def fail(con, pid, actor, kind, *args, **kw):
+            if kind == "BACKUP_RESTORED":
+                raise OSError("database error")
+            return original(con, pid, actor, kind, *args, **kw)
+
+        with patch.object(self.store, "event", side_effect=fail), self.assertRaisesRegex(OSError, "database error"):
+            backups.restore(self.store, "s_mod", bid)
+        self.assertEqual(self.snapshot(), before)
+        self.assertFalse(list(self.home.glob("s_mod/.restore-*")))
+
+    def test_interruption_after_restore_commit_keeps_new_files_and_rows_together(self):
+        before = self.snapshot()
+        bid = backups.create(self.store, "s_mod")["id"]
+        self.store.set_setting("s_mod", "current", True)
+        (self.ws / "src/Latest.java").write_text("newer")
+        original = self.store.event
+
+        def interrupt():
+            raise KeyboardInterrupt
+
+        def schedule(con, pid, actor, kind, *args, **kw):
+            if kind == "BACKUP_RESTORED":
+                con.after_commit.append(interrupt)
+            return original(con, pid, actor, kind, *args, **kw)
+
+        with patch.object(self.store, "event", side_effect=schedule), self.assertRaises(KeyboardInterrupt):
+            backups.restore(self.store, "s_mod", bid)
+        self.store = Store(self.db)
+        self.assertEqual(self.snapshot(), before)
+        self.assertIsNone(self.store.get_setting("s_mod", "execution_lock"))
+        self.assertFalse(list(self.home.glob("s_mod/.restore-*")))
+        undo = next(b for b in backups.listing(self.store, "s_mod") if b["automatic"])
+        backups.restore(self.store, "s_mod", undo["id"])
+        self.assertTrue(self.store.get_setting("s_mod", "current"))
+        self.assertEqual((self.ws / "src/Latest.java").read_text(), "newer")
+
+    def test_unpack_failure_preserves_unrelated_entries_in_recovery_folder(self):
+        bid = self.prepare_restore()
+        before = self.snapshot()
+        original = backups.shutil.copyfileobj
+
+        def interrupt(source, output, *args, **kw):
+            scratch = next(self.home.glob("s_mod/.restore-*"), None)
+            if scratch is None:
+                return original(source, output, *args, **kw)
+            (scratch / "old/unrelated").write_bytes(b"mine")
+            output.write(b"partial")
+            raise OSError("extraction failed")
+
+        with patch.object(backups.shutil, "copyfileobj", side_effect=interrupt), self.assertRaisesRegex(OSError, "extraction failed"):
+            backups.restore(self.store, "s_mod", bid)
+        self.assertEqual(self.snapshot(), before)
+        scratch = next(self.home.glob("s_mod/.restore-*"))
+        self.assertEqual((scratch / "old/unrelated").read_bytes(), b"mine")
+        self.assertFalse((scratch / "new").exists())
+
+    def test_locked_rollback_resumes_on_confirmed_recovery(self):
+        bid = self.prepare_restore()
+        before = self.snapshot()
+        original = backups._move_entry
+
+        def lock(source, target, name, *args, **kw):
+            if source.name == "new" or (source.name == "old" and name == "src"):
+                raise PermissionError("locked")
+            original(source, target, name, *args, **kw)
+
+        with patch.object(backups, "_move_entry", side_effect=lock), self.assertRaisesRegex(StateError, "recover"):
+            backups.restore(self.store, "s_mod", bid)
+        reopened = Store(self.db)
+        self.assertTrue(reopened.get_setting("s_mod", "execution_lock")["uncertain"])
+        with self.assertRaises(StateError):
+            reconcile_execution(reopened, "s_mod", confirmed_stopped=False)
+        # A new file in the way is never overwritten during recovery.
+        (self.ws / "src").write_text("mine")
+        with self.assertRaises(StateError):
+            reconcile_execution(reopened, "s_mod", confirmed_stopped=True)
+        self.assertEqual((self.ws / "src").read_text(), "mine")
+        (self.ws / "src").unlink()
+        reconcile_execution(reopened, "s_mod", confirmed_stopped=True)
+        self.assertEqual(self.snapshot(), before)
+        self.assertFalse(list(self.home.glob("s_mod/.restore-*")))
+        self.assertIsNone(reopened.get_setting("s_mod", "execution_lock"))
+
+    def test_recreated_project_refuses_old_backup_before_taking_safety_copy(self):
+        bid = backups.create(self.store, "s_mod")["id"]
+        with self.store.tx() as con:
+            con.execute("UPDATE projects SET created_at=created_at+1 WHERE id='s_mod'")
+        with self.assertRaisesRegex(StateError, "not of this project"):
+            backups.restore(self.store, "s_mod", bid)
+        self.assertEqual([item["id"] for item in backups.listing(self.store, "s_mod")], [bid])
 
     def test_caches_and_worlds_are_neither_taken_nor_touched(self):
         for name in backups.LEFT_OUT:

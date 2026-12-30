@@ -1,10 +1,12 @@
 """Retention for controller-owned launch scratch and temporary release protection."""
 from __future__ import annotations
 
+import errno
 import json
 import re
 import secrets
 import shutil
+from contextlib import contextmanager
 from pathlib import Path
 
 from .evidence import sha256_file
@@ -13,6 +15,7 @@ from .state import StateError, Store
 
 
 _KEY = "runtime_scratch"
+_MAX_RETRIES = 2
 _OUTPUTS = {
     "downloadAssets": {"prepare.gradle", "controller.log"},
     "runClient": {"launch.gradle", "controller.log", "options.txt"},
@@ -74,11 +77,18 @@ def _retire(root: Path, task: str, name: str, receipt: dict) -> None:
         return
     for filename in now["files"]:
         path = safe_path(root, folder.relative_to(root) / filename)
+        if _identity(folder) != receipt["dir"]:
+            return
         if filename == "resources":
+            if _identity(path) != receipt["files"][filename]:
+                return
             path.rmdir()
         else:
+            if _fingerprint(path) != receipt["files"][filename]:
+                return
             path.unlink()
-    folder.rmdir()
+    if _identity(folder) == receipt["dir"]:
+        folder.rmdir()
 
 
 def run_seed(root: Path, target: Path, task: str) -> dict | None:
@@ -89,8 +99,19 @@ def run_seed(root: Path, target: Path, task: str) -> dict | None:
         return None
 
 
+@contextmanager
+def track_run(active, root: Path, task: str, target: Path):
+    """Remember a failed startup too. Leave any potentially live process alone."""
+    seed = run_seed(root, target, task)
+    try:
+        yield
+    finally:
+        if not active.lock.get("child") and not active.lock.get("uncertain"):
+            finish_run(active.store, active.pid, root, task, target, seed)
+
+
 def finish_run(store: Store, pid: str, root: Path, task: str, target: Path, seed: dict | None) -> None:
-    """Keep the latest diagnostic for each operation. Retry Windows locks next time."""
+    """Keep the latest diagnostic. Retry locks only on the next two approved runs."""
     data = _receipts(store, pid, root)
     pending = {}
     for name, receipt in data.get(task, {}).items():
@@ -98,8 +119,11 @@ def finish_run(store: Store, pid: str, root: Path, task: str, target: Path, seed
             continue
         try:
             _retire(root, task, name, receipt)
-        except OSError:
-            pending[name] = receipt
+        except OSError as exc:
+            retries = receipt.get("retries", 0)
+            if retries < _MAX_RETRIES and (isinstance(exc, PermissionError) or exc.errno == errno.EBUSY
+                                           or getattr(exc, "winerror", None) in (32, 33)):
+                pending[name] = receipt | {"retries": retries + 1}
         except StateError:
             pass  # An alias or another unsafe path forfeits automatic cleanup.
     current = run_seed(root, target, task)

@@ -15,7 +15,7 @@ import shutil
 from pathlib import Path
 
 from .fabric import accept_changes
-from .model_storage import archive, replace_bytes
+from .model_storage import archive, replace_bytes, install_copy
 from .state import Store, StateError
 from .validation import InputError
 
@@ -249,7 +249,7 @@ def install_model(store: Store, pid: str, mob_id: str, *, run_id: str, actor: st
             from .model3d import install_geo
             info["zfight"] = install_geo(ws / info["files"][key], dst)   # coplanar overlapping faces nudged apart in the installed copy
         else:
-            shutil.copyfile(ws / info["files"][key], dst)
+            install_copy(ws / info["files"][key], dst)
     changed = [str(t.relative_to(ws)).replace("\\", "/") for t in targets.values()]
     from .modeledit import pending_edit, retire_edit
     previous = pending_edit(store, pid, mob_id)

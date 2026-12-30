@@ -11,6 +11,7 @@ import math
 import os
 import re
 import time
+from contextlib import nullcontext
 from pathlib import Path
 
 from .capabilities import CAPABILITIES, IDEA_EXCERPT, handoff
@@ -708,6 +709,7 @@ def dispatch(store: Store, pid: str, *, task_id: str | None = None, provider: Ag
     with store.tx() as con:
         con.execute("UPDATE runs SET log_path=? WHERE id=?", (str(log_path), run["id"]))
     rollback = None
+    conflicts = None
     result = None
     try:
         if mediated:
@@ -763,19 +765,27 @@ def dispatch(store: Store, pid: str, *, task_id: str | None = None, provider: Ag
                     result.errors.append(str(exc))
         if mediated and result.handoff:
             check_design()
-        if coding or mediated:
+        direct_install = (capabilities.execution == "direct" and design_task(pid, task["id"], task["role"])
+                          and not result.errors and (result.handoff or {}).get("status") == "DONE")
+        if coding or mediated or direct_install:
             from .conversation import ConversationTransaction
             try:
                 with store.tx() as connection:
                     tracked = _OutcomeStore(ConversationTransaction(store, connection))
-                    outcome = apply_outcome(tracked, pid, task, lease, run, result)
+                    from .model_storage import installation
+                    if direct_install and Path(tracked.project(pid)["root"]) != envelope.workspace:
+                        raise StateError("The active workspace changed. Review the design again.")
+                    with installation(envelope.workspace, connection) if direct_install else nullcontext() as conflicts:
+                        outcome = apply_outcome(tracked, pid, task, lease, run, result)
                     if coding and outcome["task_state"] == "DONE":
                         outcome["source_revision"] = delivery.verified_revision()
-                    if mediated and outcome["task_state"] == "FAILED" and (result.handoff or {}).get("status") == "DONE":
+                    if (mediated or direct_install) and outcome["task_state"] == "FAILED" and (result.handoff or {}).get("status") == "DONE":
                         raise _RejectedDesign
             except _RejectedDesign:
                 tracked = _OutcomeStore(store)
                 error = outcome.get("error") or "Design installation failed."
+                if conflicts:
+                    raise StateError(error) from None
                 store.set_task_state(task["id"], worker, lease["version"], "FAILED", error=error[:500])
                 store.finish_run(run["id"], state="FAILED", exit_code=result.exit_code, duration_s=result.duration_s,
                                  log_path=str(log_path), session_id=result.session_id, cost_usd=result.cost_usd,
@@ -787,7 +797,9 @@ def dispatch(store: Store, pid: str, *, task_id: str | None = None, provider: Ag
             rollback()
     except Exception as exc:
         reason = redact(str(exc))[:500]
-        if mediated or coding:
+        if conflicts:
+            reason = f"Restoration incomplete. Review {', '.join(conflicts[:3])} before retrying. {reason}"[:500]
+        if mediated or coding or conflicts:
             if rollback:
                 try:
                     rollback()
@@ -805,7 +817,7 @@ def dispatch(store: Store, pid: str, *, task_id: str | None = None, provider: Ag
             return {"run": run["id"], "task": task["id"], "role": task["role"], "provider": provider.name,
                     "task_state": "FAILED", "cost_unknown": True, "cost_usd": None, "error": reason,
                     "plan_follow_ups": [], "hook_request": exc.request}
-        if mediated or coding:
+        if mediated or coding or conflicts:
             raise StateError(reason) from None
         raise
     store.refresh_ready(pid)

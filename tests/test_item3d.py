@@ -59,6 +59,46 @@ class Base(unittest.TestCase):
 
 
 class Request(Base):
+    def test_rejected_validation_never_reverts_external_writes(self):
+        task = self.task()
+        build = self.ws / "build.gradle"
+        support = self.ws / "src/main/java/com/x/m" / next(iter(model3d.support_java("com.x.m")))
+
+        def conflict(*args):
+            build.write_bytes(b"external")
+            support.parent.mkdir(parents=True, exist_ok=True)
+            support.write_bytes(b"external")
+            raise InputError("invalid candidate")
+
+        with patch.object(model3d, "validate_item3d", side_effect=conflict):
+            result = dispatch(self.store, "m_mod", task_id=task, provider=FakeProvider(handoff(task)))
+        self.assertEqual(result["task_state"], "FAILED")
+        self.assertEqual(build.read_bytes(), b"external")
+        self.assertEqual(support.read_bytes(), b"external")
+
+    def test_rejected_install_preserves_replaced_and_edited_outputs(self):
+        task = self.task()
+        self.deliver()
+        texture = self.assets / "textures/item/model3d/moon_sword.png"
+        geo = self.assets / "geo/item/model3d/moon_sword.geo.json"
+        anim = self.assets / "animations/item/model3d/moon_sword.animation.json"
+        manifest = self.ws / ".mod-orchestra/generation-manifest.json"
+        before = manifest.read_bytes()
+
+        def conflict(*args):
+            replacement = texture.with_suffix(".new")
+            replacement.write_bytes(texture.read_bytes())
+            replacement.replace(texture)
+            geo.write_bytes(b"edited after install")
+            return False
+
+        with patch.object(Store, "finish", side_effect=conflict), self.assertRaisesRegex(StateError, "no longer assigned"):
+            dispatch(self.store, "m_mod", task_id=task, provider=FakeProvider(handoff(task)))
+        self.assertEqual(texture.read_bytes(), PNG)
+        self.assertEqual(geo.read_bytes(), b"edited after install")
+        self.assertFalse(anim.exists())
+        self.assertEqual(manifest.read_bytes(), before)
+
     def test_what_can_be_3d(self):
         from mod_orchestra.spec import read_spec
         cand = model3d.candidates(read_spec(self.store.project("m_mod")["spec"]))

@@ -18,6 +18,7 @@ import re
 import shutil
 from pathlib import Path
 
+from .model_storage import install_copy, install_text
 from .state import Store, StateError
 from .validation import InputError
 
@@ -166,10 +167,10 @@ def ensure_support(ws: Path, spec) -> tuple[list[str], list[str]]:
     for name, src in support_java(spec.package, spec.mod_id).items():
         rel = f"{jdir}/{name}"; f = ws / rel
         if not f.is_file():
-            f.parent.mkdir(parents=True, exist_ok=True); f.write_text(src, encoding="utf8"); written.append(rel)
+            f.parent.mkdir(parents=True, exist_ok=True); install_text(f, src); written.append(rel)
         elif f.read_text(encoding="utf8") != src:
             if _known(ws, rel):
-                f.write_text(src, encoding="utf8"); written.append(rel)
+                install_text(f, src); written.append(rel)
             else:
                 coder.append(f"{rel} has edits the controller did not record; make it match its current version, keeping what the edits need:\n{src}")
     gradle, props = ws / "build.gradle", ws / "gradle.properties"
@@ -179,7 +180,7 @@ def ensure_support(ws: Path, spec) -> tuple[list[str], list[str]]:
             coder.append(f"add Player Animation Library to the build: maven {PAL_MAVEN} (group com.zigythebird.playeranim), "
                          f'modImplementation include("com.zigythebird.playeranim:PlayerAnimationLibFabric:${{project.pal_version}}"), pal_version={PAL_VERSION} in gradle.properties')
         else:
-            gradle.write_text(patched[0], encoding="utf8"); props.write_text(patched[1], encoding="utf8"); written += ["build.gradle", "gradle.properties"]
+            install_text(gradle, patched[0]); install_text(props, patched[1]); written += ["build.gradle", "gradle.properties"]
     fmj_rel = "src/main/resources/fabric.mod.json"; fmj = ws / fmj_rel
     text = fmj.read_text(encoding="utf8")
     if f"{spec.package}.playeranim.PlayerAnims" not in text or f"{spec.package}.client.PlayerAnimsClient" not in text:
@@ -188,7 +189,7 @@ def ensure_support(ws: Path, spec) -> tuple[list[str], list[str]]:
             coder.append(f"in {fmj_rel}: add \"{spec.package}.playeranim.PlayerAnims\" to the main entrypoints, \"{spec.package}.client.PlayerAnimsClient\" "
                          "to the client entrypoints, and depend on player_animation_library")
         else:
-            fmj.write_text(patched, encoding="utf8"); written.append(fmj_rel)
+            install_text(fmj, patched); written.append(fmj_rel)
     return written, coder
 
 
@@ -224,7 +225,7 @@ def install(store: Store, pid: str, wanted: list[str], *, run_id: str, actor: st
     info = validate(ws, wanted)
     rel = f"src/main/resources/assets/{pid}/player_animations/{STEM}.json"
     (ws / rel).parent.mkdir(parents=True, exist_ok=True)
-    shutil.copyfile(ws / PDIR / f"{STEM}.animation.json", ws / rel)
+    install_copy(ws / PDIR / f"{STEM}.animation.json", ws / rel)
     written, coder = ensure_support(ws, spec)
     accept_changes(ws, run_id=run_id + ":player", actor=actor, changed=sorted(set(written + [rel])))
     store.add_event(pid, "controller", "PLAYER_ANIMS_INSTALLED", {"run": run_id, "clips": info["clips"], "coder": bool(coder)})
