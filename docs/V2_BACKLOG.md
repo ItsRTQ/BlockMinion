@@ -2,6 +2,8 @@
 
 ## Beyond the first release
 
+- Extend same-mod pairing beyond independent coding and new item models or sprite requests. Evaluate additional design types, reviewed providers, mixed-provider routing and wider task groups with separate permissions. Coordination across UI servers and CLI processes and automatic resumption after restart remain deferred.
+
 - Evaluate standalone sprite tasks for Antigravity and Gemini through the reviewed designer workflow. Larger editable textures and layered worn armor remain deferred.
 
 - Extend removal beyond individually tracked recipes only when ownership and shared references can be verified. Items, blocks, mobs and mechanics need evidence that existing worlds can migrate or recover safely. Keep ambiguous assets until reviewed.

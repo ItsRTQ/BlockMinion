@@ -27,6 +27,7 @@ class UiApi(unittest.TestCase):
         cls.p1 = patch.object(workflow, "PROJECTS", base / "projects"); cls.p1.start(); (base / "projects").mkdir()
         cls.p2 = patch.object(dmod, "provider_from_env", lambda: FakeProvider(REPLY)); cls.p2.start()
         cls.p3 = patch.object(ui.webbrowser, "open", lambda *a, **k: None); cls.p3.start()
+        cls.memory = cls.enterClassContext(patch("mod_orchestra.job_queue.available_memory", return_value=16 * 1024**3))
         import socket
         with socket.socket() as sock:
             sock.bind(("127.0.0.1", 0)); cls.port = sock.getsockname()[1]
@@ -376,6 +377,223 @@ class UiApi(unittest.TestCase):
             time.sleep(0.1)
         self.assertFalse(self.call("/api/project/u_mod")[1]["dispatching"])
 
+    def low_memory(self):
+        self.addCleanup(setattr, self.memory, "return_value", self.memory.return_value)
+        self.memory.return_value = 0
+
+    def finish_queued(self, base, submitted):
+        self.memory.return_value = 16 * 1024**3
+        self.assertEqual(self.call("/api/settings", {"minion_limit": 1})[0], 200)
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            job = self.call(base + "/job")[1]
+            self.assertEqual(job["id"], submitted["id"])
+            if not job["running"] and not job["queued"]:
+                return job
+            time.sleep(.02)
+        self.fail("Job did not finish")
+
+    def test_minion_limit_is_global_and_only_saved_on_a_separate_valid_request(self):
+        self.assertEqual(self.call("/api/settings")[1]["minion_limit"], 1)
+        for value in (False, True, None, 0, 4, 1.5, "2"):
+            self.assertEqual(self.call("/api/settings", {"minion_limit": value})[0], 400)
+        self.assertEqual(self.call("/api/settings", {"minion_limit": 3, "provider": "claude-code"})[0], 400)
+        self.assertEqual(self.call("/api/settings")[1]["minion_limit"], 1)
+        try:
+            self.assertEqual(self.call("/api/settings", {"minion_limit": 2}), (200, {"minion_limit": 2}))
+            self.assertEqual(ui.JobQueue(self.store).limit, 2)
+        finally:
+            self.call("/api/settings", {"minion_limit": 1})
+
+    def test_queued_build_blocks_mutations_and_rechecks_grant_without_launching(self):
+        base = self.generated_release("queue_build")
+        self.low_memory()
+        approval = self.store.request_approval("queue_build", "execute_gradle_build", {}, "Test grant")
+        self.store.decide_approval(approval["id"], True)
+        grant = {"approval_id": approval["id"]}
+        pending = self.store.request_approval("queue_build", "execute_gradle_build", {}, "Second grant")
+        with patch.object(ui, "approval_current", return_value=True) as current, patch.object(ui, "build_project") as build:
+            self.assertEqual(self.call(base + "/build", grant)[0], 400, "synchronous builds must not wait")
+            code, job = self.call(base + "/build-bg", grant)
+            self.assertEqual(code, 200, job)
+            self.assertFalse(job["started"])
+            self.assertIsNone(job["started_at"])
+            self.assertTrue(job["queued"])
+            self.assertEqual(job["reason_code"], "memory")
+            project = self.call(base)[1]
+            self.assertTrue(project["dispatching"])
+            self.assertFalse(project["release"]["build"]["enabled"])
+            self.assertEqual(self.call("/api/activity")[1]["projects"]["queue_build"]["id"], job["id"])
+            for op in ("backup", "restore", "delete", "discard-update", "start-update", "dispatch", "build-bg"):
+                code, blocked = self.call(base + "/" + op, {})
+                self.assertEqual(code, 400, op)
+                self.assertIn("queued", blocked["error"])
+            for path in (base + "/decide", "/api/approval/" + pending["id"], "/api/task/queue_build:SPEC/requeue"):
+                code, blocked = self.call(path, {"approval_id": pending["id"], "grant": False})
+                self.assertEqual(code, 400, path)
+                self.assertIn("queued", blocked["error"])
+            self.assertEqual(self.call(base + "/cancel-job", {"id": job["id"]}, workspace="stale")[0], 400)
+            self.assertEqual(self.call(base + "/cancel-job", {"id": job["id"]}), (200, {"cancelled": True}))
+            self.assertFalse(self.call(base)[1]["dispatching"])
+            build.assert_not_called()
+            next_job = self.call(base + "/build-bg", grant)[1]
+            self.assertTrue(next_job["queued"])
+            self.assertEqual(self.call(base + "/cancel-job", {"id": job["id"]})[0], 400)
+            current.return_value = False
+            self.assertIn("grant one run", self.finish_queued(base, next_job)["error"])
+            build.assert_not_called()
+            self.assertEqual(self.call("/api/approval/" + pending["id"], {"grant": False})[0], 200)
+
+    def test_waiting_agents_reject_changed_runtime_model_role_or_task(self):
+        pid = "queue_agents"
+        base = self.generated_release(pid)
+        tid = pid + ":WORK"
+        self.store.add_task(pid, tid, "coder", "Test task")
+        for key in ("provider", "model:claude-code", "role_models:claude-code"):
+            self.addCleanup(self.store.set_global, key, self.store.get_global(key))
+        self.store.set_global("provider", "claude-code")
+        self.low_memory()
+        with patch.object(ui, "dispatch_with_retry") as worker, patch.object(ui, "orchestrate") as loop:
+            for op, change in (("dispatch", {"model": "TestModel"}), ("orchestrate", {"role_models": {"coder": "Changed"}}),
+                               ("dispatch", {"provider": "gemini-cli"}), ("dispatch", None)):
+                self.memory.return_value = 0
+                self.store.set_global("provider", "claude-code")
+                queued = self.call(base + "/" + op, {"provider": "claude-code", "task": tid})[1]
+                self.assertTrue(queued["queued"])
+                if change:
+                    self.assertEqual(self.call("/api/settings", change)[0], 200)
+                else:
+                    with self.store.tx() as con:
+                        con.execute("UPDATE tasks SET version=version+1 WHERE id=?", (tid,))
+                self.assertIn("changed", self.finish_queued(base, queued)["error"])
+            worker.assert_not_called()
+            loop.assert_not_called()
+
+    def test_cancelled_chat_is_saved_and_only_an_explicit_resume_consults_the_provider(self):
+        base = self.generated_release("queue_chat")
+        self.addCleanup(self.store.set_global, "provider", self.store.get_global("provider"))
+        self.store.set_global("provider", "claude-code")
+        self.low_memory()
+        with patch("mod_orchestra.provider.ClaudeCodeProvider.available", return_value=True), \
+                patch.object(ui, "dispatch", return_value={"task_state": "DONE"}) as worker:
+            request = {"request_id": "queued-request-1", "provider": "claude-code", "text": "Add a gem",
+                       "revision": self.call(base + "/chat")[1]["pending_revision"]}
+            queued = self.call(base + "/chat-send", request)[1]
+            self.assertTrue(queued["queued"] and queued["saved"])
+            self.assertEqual(self.call(base + "/cancel-job", {"id": queued["id"]})[0], 200)
+            self.assertTrue(self.call(base + "/chat-send", request)[1]["already_saved"])
+            view = self.call(base + "/chat")[1]
+            self.assertEqual(view["pending_turn"], queued["task"])
+            worker.assert_not_called()
+            resume = {"request_id": "queued-request-2", "provider": "claude-code", "task": queued["task"],
+                      "revision": view["pending_revision"]}
+            resumed = self.call(base + "/chat-send", resume)[1]
+            self.assertTrue(resumed["queued"])
+            self.assertIsNone(self.finish_queued(base, resumed)["error"])
+            worker.assert_called_once()
+            self.assertEqual(worker.call_args.kwargs["task_id"], queued["task"])
+
+    def test_autopilot_time_limit_includes_queue_wait_after_approval_or_manual_start(self):
+        pid = "queued_pilot"
+        workflow.new_project(self.store, name="Pilot", mod_id=pid, package="com.x.pilot", idea="items: gem")
+        base = "/api/project/" + pid
+        self.low_memory()
+        with patch.object(ui, "orchestrate", return_value={}) as loop, patch.object(ui, "monotonic", return_value=100) as now:
+            code, job = self.call(base + "/approve", {"spec_revision": self.call(base)[1]["spec_revision"],
+                                                     "autopilot": True, "max_runs": 3, "max_cost_usd": 4})
+            self.assertEqual(code, 200, job)
+            self.assertEqual(job["status"], "SPEC_APPROVED")
+            self.assertTrue(job["queued"])
+            now.return_value += 1200
+            self.assertIsNone(self.finish_queued(base, job)["error"])
+            loop.assert_called_once()
+            self.assertEqual(loop.call_args.kwargs["max_seconds"], 2400)
+            self.assertEqual(loop.call_args.kwargs["max_runs"], 3)
+            self.assertEqual(loop.call_args.kwargs["max_cost_usd"], 4)
+            self.memory.return_value = 0
+            job = self.call(base + "/orchestrate", {})[1]
+            self.assertTrue(job["queued"])
+            now.return_value += 3600
+            self.assertIn("expired", self.finish_queued(base, job)["error"])
+            loop.assert_called_once()
+
+    def test_cancelled_plan_requires_explicit_review_to_resume(self):
+        from mod_orchestra import chat, plan_run
+        pid = "queue_plan"
+        base = self.generated_release(pid)
+        chat.receive(self.store, pid, f"{pid}:CHAT:1", {"reply": "Gem details", "plan": {"steps": [
+            {"action": "change", "card": "gem", "text": "Darker gem"}]}})
+        self.low_memory()
+        with patch.object(plan_run, "run", return_value={}) as run:
+            plan = self.call(base + "/chat")[1]["plan"]
+            launch = {"turn": plan["turn"], "automatic": True, "provider": "fake",
+                      "max_cost_usd": 1, "max_runs": plan["run"]["max_runs"],
+                      "run_revision": plan["run"]["revision"], "plan_revision": plan["launch"]["revision"]}
+            job = self.call(base + "/chat-launch", launch)[1]
+            self.assertTrue(job["queued"])
+            self.assertEqual(self.call(base + "/cancel-job", {"id": job["id"]})[0], 200)
+            self.assertEqual(self.call(base + "/chat-launch", launch)[0], 400)
+            review = self.call(base + "/chat")[1]["plan"]["run"]
+            self.assertNotEqual(review["revision"], launch["run_revision"])
+            self.assertEqual(self.call(base + "/chat-resume", launch)[0], 400)
+            before = time.monotonic()
+            resumed = self.call(base + "/chat-resume", launch | {"run_revision": review["revision"]})[1]
+            queued_at = time.monotonic()
+            run.assert_not_called()
+            self.assertIsNone(self.finish_queued(base, resumed)["error"])
+            run.assert_called_once()
+            self.assertLessEqual(before, run.call_args.kwargs["consent_started"])
+            self.assertLessEqual(run.call_args.kwargs["consent_started"], queued_at)
+
+    def test_direct_plan_and_autopilot_borrow_a_worker_only_after_review(self):
+        from mod_orchestra import chat, plan_run
+        pid = "paired_plan"
+        base = self.generated_release(pid)
+        chat.receive(self.store, pid, f"{pid}:CHAT:1", {"reply": "Gem details", "plan": {"steps": [
+            {"action": "change", "card": "gem", "text": "Darker gem"}]}})
+        old = self.call(base + "/chat")[1]["plan"]["run"]
+        self.addCleanup(self.call, "/api/settings", {"minion_limit": 1})
+        self.assertEqual(self.call("/api/settings", {"minion_limit": 2})[0], 200)
+        plan = self.call(base + "/chat")[1]["plan"]
+        review = plan["run"]
+        self.assertEqual(review["minion_limit"], 2)
+        launch = {"turn": plan["turn"], "automatic": True, "provider": "fake",
+                  "max_cost_usd": 1, "max_runs": review["max_runs"],
+                  "run_revision": review["revision"], "plan_revision": plan["launch"]["revision"]}
+        started = threading.Event()
+
+        def borrow(*args, extra_slot, stop=None, **kwargs):
+            with extra_slot() as granted:
+                started.set()
+                return {"granted": granted, "stopped": stop is not None and stop.wait(15)}
+
+        with patch.object(plan_run, "run", side_effect=borrow) as worker:
+            self.assertEqual(self.call(base + "/chat-launch", launch | {"run_revision": old["revision"]})[0], 400)
+            worker.assert_not_called()
+            status, reply = self.call(base + "/chat-launch", launch)
+            self.assertEqual(status, 200, reply)
+            self.assertTrue(started.wait(3))
+            self.assertTrue(self.call(base + "/job")[1]["pair_reserved"])
+            records = [self.store.create_run(pid, pid + ":" + task, role, "fake")
+                       for task, role in (("FEATURE:ice", "coder"), ("MODEL:wand", "designer"))]
+            try:
+                live = self.call("/api/activity")[1]["projects"][pid]
+                self.assertTrue(live["paired"])
+                self.assertEqual(live["step"]["target"], {"tab": "activity"})
+                self.assertTrue(self.call(base)[1]["job"]["paired"])
+            finally:
+                for record in records:
+                    self.store.finish_run(record["id"], state="DONE", exit_code=0, duration_s=1, log_path=None)
+                self.assertEqual(self.call(base + "/chat-stop", {"run_revision": review["revision"]})[0], 200)
+            self.assertEqual(self.finish_queued(base, reply)["result"], {"granted": True, "stopped": True})
+        self.assertEqual(self.call("/api/settings", {"minion_limit": 2})[0], 200)
+        started.clear()
+        with patch.object(ui, "orchestrate", side_effect=borrow):
+            status, reply = self.call(base + "/orchestrate", {})
+            self.assertEqual(status, 200, reply)
+            self.assertTrue(started.wait(3))
+            self.assertTrue(self.finish_queued(base, reply)["result"]["granted"])
+
     def test_2b_agent_runtime_setting(self):
         code, out = self.call("/api/settings")
         self.assertCountEqual(out["planning_only"], ["gemini-cli", "antigravity-cli"])
@@ -629,7 +847,7 @@ class UiApi(unittest.TestCase):
         started = threading.Event()
         release = threading.Event()
 
-        def wait_for_stop(store, pid, *, stop):
+        def wait_for_stop(store, pid, *, stop, consent_started):
             started.set()
             release.wait(5)
             return {"stopped_because": "Paused" if stop.is_set() else "Timeout"}

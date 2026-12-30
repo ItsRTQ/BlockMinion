@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- **Minions in action.** Set the shared worker limit to two or three in Settings to let Claude Code work on independent code and artwork for the same mod. The default is one. Activity shows both roles and queued projects. BlockMinion checks each worker's changes before applying them, keeps completed work when the other worker fails and pauses if edits conflict. Two calls can use quota before the next spending check.
+
 - **Editable sprites.** The Designer can revise part of a 16×16 item icon or block texture, preserve layers and recolor a shared shade. BlockMinion generates a close-up preview of accepted icons.
 
 - **Blockbench detection.** Settings now recognizes Blockbench Desktop in standard Windows and macOS locations even when the app is missing from `PATH`. The desktop app remains optional.

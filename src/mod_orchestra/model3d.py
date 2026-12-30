@@ -367,6 +367,11 @@ def hold_for(model: dict, handheld: bool, declared: dict | None) -> tuple[dict, 
 
 # ------------------------------------------------------------------------------------------------ designer task
 
+LIVE_HOLD_CHECK = """Before you finish, LOOK at it in the hand: `mcp__minecraft-orchestra__orchestra_preview_hold {project, item, style, front, top}`
+renders the player holding it in third person and the first-person view, and tells you where the grip was taken from. If the
+barrel points sideways, the grip floats, or it is upside down, fix the model or the declaration and look again.
+"""
+
 ITEM3D_INSTRUCTIONS = """
 ## Your job on this task (designer — a 3D model for an item)
 Build a GeckoLib model of the item named below; in the game it replaces the flat icon in the hand, on the ground, in item
@@ -381,10 +386,7 @@ sights or back face; default `+y`). Put a bone named `grip` with its pivot exact
 facing the same way and overlapping (a plate on a body, a rail on a barrel): they flicker in the game (z-fighting); offset
 the detail by 0.05 px or merge the cubes. Report them in your
 handoff as `"hold": {"style": "aim", "front": "-z", "top": "+y"}`.
-Before you finish, LOOK at it in the hand: `mcp__minecraft-orchestra__orchestra_preview_hold {project, item, style, front, top}`
-renders the player holding it in third person and the first-person view, and tells you where the grip was taken from. If the
-barrel points sideways, the grip floats, or it is upside down, fix the model or the declaration and look again.
-Read the icon (`<icon>`) and keep its design, palette and proportions: this is the same object, now with depth.
+""" + LIVE_HOLD_CHECK + """Read the icon (`<icon>`) and keep its design, palette and proportions: this is the same object, now with depth.
 First-person parts (optional): bones whose name starts with `fp_` (arms, hands holding it) are drawn only in first person,
 where the vanilla arm is not; use them when the user asks for hands in actions.
 Texture: use `models/items3d/<id>.png` at the model's texture size. Report BLOCKED if unavailable. Set it

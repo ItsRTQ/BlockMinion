@@ -1,6 +1,6 @@
 """R2: controller-driven dispatch of one bounded worker per READY task.
 
-dispatch() is the only path by which an agent is started from application state:
+dispatch() handles a single worker. parallel.run_pair uses the same handoff and outcome machinery:
   pick task -> lease -> envelope -> provider.run -> validate handoff -> task state + Footprint.
 The worker never decides its own task state; the handoff's `status` is a claim the
 controller maps onto the task after validation.
@@ -1022,10 +1022,42 @@ def _gate_reason(store: Store, pid: str) -> str:
     }.get(g["stage"], "No tasks are ready. Review the project for pending decisions.")
 
 
+def _autopilot_pair(store, pid, provider, extra_slot, deadline):
+    from . import chat, pairing, plan_run
+    from .conversation import ConversationTransaction
+    from .parallel import run_pair
+
+    with store.tx() as connection:
+        local = ConversationTransaction(store, connection)
+        if (pairing.limit(local) < 2 or local.project(pid)["spec_state"] != "APPROVED"
+                or chat._pending_turn(local, pid) or local.get_setting(pid, chat.REVIEW_KEY)):
+            return None
+        pair = pairing.autonomous_pair(local, pid, pick_task(local, pid, None))
+        if not pair:
+            return None
+        workspace = plan_run._workspace(local, pid)
+        plan = chat.current_plan(local, pid)
+        models = plan_run._models(provider)
+
+    def guard(local, *, publishing=False):
+        current = provider_for(local)
+        if (current.name != provider.name or plan_run._models(current) != models
+                or local.project(pid)["spec_state"] != "APPROVED" or plan_run._workspace(local, pid) != workspace
+                or chat.current_plan(local, pid) != plan or chat._pending_turn(local, pid)
+                or local.get_setting(pid, chat.REVIEW_KEY)
+                or (not publishing and (pairing.limit(local) < 2 or time.monotonic() >= deadline))):
+            raise StateError("The project, provider or limits changed. Review Activity before continuing.")
+
+    with extra_slot() as acquired:
+        if acquired:
+            return run_pair(store, pid, *pair, provider, guard=guard)
+    return None
+
+
 def orchestrate(store: Store, pid: str, *, max_runs: int = 5, max_cost_usd: float = 5.0, max_seconds: int = 3600,
-                provider: AgentProvider | None = None) -> dict:
+                provider: AgentProvider | None = None, extra_slot=None) -> dict:
     """Run ready workers within budget. Every controller gate waits for the creator."""
-    started = time.time()
+    started = time.monotonic()
     provider = provider or provider_for(store)
     if not store.tasks(pid):
         from .workflow import plan_project
@@ -1044,7 +1076,7 @@ def orchestrate(store: Store, pid: str, *, max_runs: int = 5, max_cost_usd: floa
             reason = f"max_runs ({max_runs}) reached"; break
         if cost >= max_cost_usd:
             reason = f"max_cost_usd ({max_cost_usd}) reached"; break
-        if time.time() - started > max_seconds:
+        if time.monotonic() - started >= max_seconds:
             reason = f"max_seconds ({max_seconds}) reached"; break
         store.refresh_ready(pid)
         if not any(t["state"] == "READY" and t["role"] in DISPATCHABLE_ROLES and _dispatchable_now(store, pid, t) for t in store.tasks(pid)):
@@ -1053,13 +1085,33 @@ def orchestrate(store: Store, pid: str, *, max_runs: int = 5, max_cost_usd: floa
         if capabilities_for(provider.name).design == "reviewed" and pick_task(store, pid, None)["role"] == "designer":
             reason = "Confirm a specific 3D design task before starting a session. Other design work needs Claude Code."
             break
-        out = dispatch(store, pid, provider=provider)
-        runs.append({k: out.get(k) for k in ("run", "task", "role", "task_state", "cost_usd", "duration_s", "error")})
-        if out["cost_unknown"]:
-            cost_unknown = True
+        results = None
+        if extra_slot and len(runs) + 2 <= max_runs and capabilities_for(provider.name).execution == "direct":
+            try:
+                results = _autopilot_pair(store, pid, provider, extra_slot, started + max_seconds)
+            except StateError as exc:
+                reason = str(exc)
+                break
+        if results is None:
+            if time.monotonic() - started >= max_seconds:
+                reason = f"max_seconds ({max_seconds}) reached"; break
+            results = [dispatch(store, pid, provider=provider)]
+        for out in results:
+            runs.append({k: out.get(k) for k in ("run", "task", "role", "task_state", "cost_usd", "duration_s", "error")})
+            if len(results) == 2:
+                runs[-1]["paired"] = True
+            cost_unknown |= out["cost_unknown"]
+            if not out["cost_unknown"]:
+                cost += out["cost_usd"]
+        if cost_unknown:
             reason = "The provider did not report the cost. Review the result before starting another run."
             break
-        cost += out["cost_usd"]
+        if len(results) == 2:
+            if any(r["task_state"] != "DONE" for r in results):
+                reason = "Parallel work stopped. Review both tasks in Activity before continuing."
+                break
+            continue
+        out = results[0]
         if ":SPRITES:" in out["task"] and out["task_state"] != "DONE":
             # Icons are cosmetic: a failed or half-done icon run never stops the build and the game test. It is recorded and the user redesigns from the UI.
             store.add_event(pid, "controller", "SPRITES_NOT_DONE", {"task": out["task"], "state": out["task_state"], "error": str(out.get("error") or "")[:300]})
@@ -1085,7 +1137,7 @@ def orchestrate(store: Store, pid: str, *, max_runs: int = 5, max_cost_usd: floa
     store.add_event(pid, "controller", "ORCHESTRATE_STOPPED", {"reason": reason, "runs": len(runs), "cost_usd": total,
                                                              "cost_unknown": cost_unknown, "gates": gates})
     return {"project": pid, "runs": runs, "gates": gates, "total_cost_usd": total, "cost_unknown": cost_unknown,
-            "elapsed_s": round(time.time() - started, 1),
+            "elapsed_s": round(time.monotonic() - started, 1),
             "stopped_because": reason, "stale_runs_reconciled": stale}
 
 

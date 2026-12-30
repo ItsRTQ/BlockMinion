@@ -85,7 +85,8 @@ def record_contract(store: Store, pid: str, task_id: str, handoff: dict) -> dict
     geo = [str(x) for x in raw_geo if isinstance(x, str) and re.fullmatch(r"[a-z][a-z0-9_]{1,49}", x)] if isinstance(raw_geo, list) else []
     d["geo_items"] = sorted(set(d["geo_items"]) | set(geo))
     (ws / EVENTS_FILE).parent.mkdir(parents=True, exist_ok=True)
-    (ws / EVENTS_FILE).write_text(json.dumps(d, indent=2) + "\n", encoding="utf8")
+    from .model_storage import install_text
+    install_text(ws / EVENTS_FILE, json.dumps(d, indent=2) + "\n")
     store.add_event(pid, "controller", "ANIM_EVENTS_DECLARED", {"task": task_id, "events": kept, "geo_items": geo, "dropped": dropped})
     return {"events": kept, "geo_items": geo, "dropped": dropped}
 

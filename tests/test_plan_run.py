@@ -264,6 +264,37 @@ class PlanRun(models.Base):
             self.prepare(resume, resume=True)
         self.assertEqual(len(plan_run.run(self.store, PID, *approved)["runs"]), 1)
 
+    def test_queued_launch_expires_before_dispatch_and_requires_fresh_resume(self):
+        self.propose(changes(2))
+        approved = self.prepare(self.review())
+        with patch.object(plan_run, "time") as clock:
+            clock.monotonic.return_value = plan_run.MAX_SECONDS
+            result = plan_run.run(self.store, PID, *approved, consent_started=0)
+        self.assertIn("time limit", result["stopped_because"])
+        self.assertEqual(result["runs"], [])
+        self.assertEqual(self.provider.envelopes, [])
+        self.assertEqual(len(self.execute(self.review(), resume=True)["runs"]), 2)
+
+    def test_queued_resume_uses_only_its_remaining_time(self):
+        self.propose(changes(3))
+        self.cost = 0.5
+        self.execute(self.review() | {"max_cost_usd": 0.5})
+        approved = self.prepare(self.review(), resume=True)
+        with patch.object(plan_run, "time") as clock:
+            consent = 100
+            clock.monotonic.return_value = consent + plan_run.MAX_SECONDS - 1
+
+            def slow_step(envelope, log):
+                clock.monotonic.return_value += 2
+                return self.worker(envelope, log)
+
+            self.provider.run = slow_step
+            result = plan_run.run(self.store, PID, *approved, consent_started=consent)
+        self.assertEqual(len(result["runs"]), 1)
+        self.assertEqual(len(self.provider.envelopes), 2)
+        self.assertEqual(result["elapsed_s"], 2)
+        self.assertIn("time limit", result["stopped_because"])
+
     def test_exact_decimal_cost_boundary_does_not_authorize_an_eleventh_call(self):
         self.propose(changes(11))
         result = self.execute(self.review() | {"max_cost_usd": 1})

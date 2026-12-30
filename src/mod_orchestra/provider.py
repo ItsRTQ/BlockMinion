@@ -163,6 +163,7 @@ class TaskEnvelope:
     check_code: Callable[[], None] | None = None  # bound only by a reviewed coding step
     hook_side: str | None = None  # supplied by the creator for this step only
     shared_base: tuple[str, str] | None = None  # approved Java path and planned variant ID
+    staged: bool = False  # paired direct workers have private inputs and no project MCP
 
 
 @dataclass
@@ -527,17 +528,46 @@ class ClaudeCodeProvider(AgentProvider):
         defs = _load_agent_definitions(only, envelope.skills if envelope is not None else None)
         if only is not None and only not in defs:
             raise StateError(f"unknown role {only!r}; known: {', '.join(sorted(_load_agent_definitions()))}")
+        staged = envelope is not None and envelope.staged
+        blockbench = only == "designer" and (not staged or ":ITEM3D:" in envelope.task_id)
+        if staged:
+            allowed = {"Read", "Grep", "Glob"}
+            if only == "coder":
+                allowed.update(("Edit", "Write"))
+            if blockbench:
+                allowed.add("mcp__blockbench__*")
+                defs[only]["prompt"] = defs[only]["prompt"].replace("`models/`", "`models/items3d/`")
+            defs[only]["tools"] = [tool for tool in defs[only]["tools"] if tool in allowed]
+            defs[only]["prompt"] += ("\n\nFor this private parallel assignment, follow the narrower tool and file "
+                                     "limits at the end of the task brief over general examples above. The "
+                                     "minecraft-orchestra tools are unavailable. Return BLOCKED if required.")
         agents = tmp / "agents.json"; agents.write_text(json.dumps(defs), encoding="utf8")
         guard = RESOURCES / "hooks" / "guard.py"
-        settings = tmp / "settings.json"; settings.write_text(json.dumps(_settings_for_run(guard, defs[only]["tools"] if only else None), indent=1), encoding="utf8")
+        policy = _settings_for_run(guard, defs[only]["tools"] if only else None)
+        if staged:
+            fence = guard.with_name("pair_guard.py")
+            policy["hooks"]["PreToolUse"].append({
+                "matcher": "Read|Grep|Glob|Write|Edit|MultiEdit",
+                "hooks": [{"type": "command", "command": f'"{sys.executable}" -I "{fence}"'}],
+            })
+        settings = tmp / "settings.json"; settings.write_text(json.dumps(policy, indent=1), encoding="utf8")
         # Resolve the MCP from this installation. The project's Python files are untrusted.
         bootstrap = (f"import sys; sys.path.insert(0, {str(RESOURCES.parents[2])!r}); "
                      "from mod_orchestra.cli import main; sys.exit(main())")
         servers = {"minecraft-orchestra": {"command": sys.executable, "args": ["-I", "-c", bootstrap, "mcp"],
                                            "env": {"CRAFTCTL_HOME": str(HOME)}}}
-        if envelope is not None and envelope.role == "designer":
-            from .models import blockbench_server_config
-            servers["blockbench"] = blockbench_server_config(envelope.workspace)  # vendored, zero-dependency, Node only
+        if staged:
+            servers.clear()
+        if blockbench:
+            if staged:
+                from .execution import safe_path
+                from .model3d import DIR
+                from .models import SAFE_SERVER
+                root = safe_path(envelope.workspace, DIR)
+                servers["blockbench"] = {"command": "node", "args": [str(SAFE_SERVER), "--root", str(root), "--allow-write"]}
+            else:
+                from .models import blockbench_server_config
+                servers["blockbench"] = blockbench_server_config(envelope.workspace)
         mcp = tmp / "mcp.json"
         mcp.write_text(json.dumps({"mcpServers": servers}), encoding="utf8")
         return agents, settings, mcp
