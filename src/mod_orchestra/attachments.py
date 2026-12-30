@@ -15,10 +15,12 @@ from __future__ import annotations
 
 import base64
 import json
+import os
 import re
 from pathlib import Path
 
 from .state import Store, StateError
+from .execution import safe_path
 from .validation import InputError, safe_inside
 
 SETTING = "chat_attachments"
@@ -97,6 +99,12 @@ def _public(entry: dict) -> dict:
 
 def add(store: Store, pid: str, name: str, raw: bytes) -> dict:
     """USER-ONLY: keep a file for the next chat message."""
+    from .conversation import ConversationTransaction
+    with store.tx() as con:
+        return _add(ConversationTransaction(store, con), pid, name, raw)
+
+
+def _add(store, pid, name, raw):
     root = Path(store.project(pid)["root"])
     kind, ext = classify(raw, name)
     index = _index(store, pid)
@@ -104,15 +112,36 @@ def add(store: Store, pid: str, name: str, raw: bytes) -> dict:
     if len(waiting) >= MAX_WAITING:
         raise InputError(f"{MAX_WAITING} files are already waiting to be sent: send or remove some first")
     n = int(index.get("next") or 1)
-    att_id = f"att-{n}"
-    folder = root / FOLDER
+    folder = safe_path(root, FOLDER)
     folder.mkdir(parents=True, exist_ok=True)
-    target = safe_inside(root, f"{FOLDER}/{att_id}{ext}")
-    target.write_bytes(raw)
+    while f"att-{n}" in index["files"] or (folder / f"att-{n}{ext}").exists():
+        n += 1  # Never overwrite an earlier unindexed upload.
+    att_id = f"att-{n}"
+    target = safe_path(root, f"{FOLDER}/{att_id}{ext}")
     entry = {"id": att_id, "name": clean_name(name), "kind": kind, "path": f"{FOLDER}/{att_id}{ext}", "bytes": len(raw), "message": None}
     index["files"][att_id] = entry; index["next"] = n + 1
     _save(store, pid, index)
     store.add_event(pid, "user", "CHAT_FILE_ADDED", {"file": entry["path"], "kind": kind, "bytes": len(raw)})
+
+    written = raw
+
+    def undo():
+        path = safe_path(root, entry["path"])
+        if (path.is_file() and os.path.samestat(identity, path.stat())
+                and path.stat().st_size == len(written) and path.read_bytes() == written):
+            path.unlink()
+
+    file = target.open("xb")
+    try:
+        with file:
+            identity = os.fstat(file.fileno())
+            store.connection.after_rollback.append(undo)
+            file.write(raw)
+    except OSError:
+        # A short write can fail on flush. Only remove an unchanged prefix
+        # of this upload, never a different file occupying the same name.
+        written = raw[:target.stat().st_size]
+        raise
     return _public(entry)
 
 
@@ -126,6 +155,12 @@ def add_base64(store: Store, pid: str, name: str, data_base64: str) -> dict:
 
 def remove(store: Store, pid: str, att_id: str) -> dict:
     """USER-ONLY: drop a file that was not sent. A file that is part of a message stays: the conversation refers to it."""
+    from .conversation import ConversationTransaction
+    with store.tx() as con:
+        return _remove(ConversationTransaction(store, con), pid, att_id)
+
+
+def _remove(store, pid, att_id):
     index = _index(store, pid)
     entry = index["files"].get(att_id) if _ID.match(att_id or "") else None
     if entry is None:
@@ -133,12 +168,23 @@ def remove(store: Store, pid: str, att_id: str) -> dict:
     if entry.get("message") is not None:
         raise StateError("That file is part of a message already sent")
     root = Path(store.project(pid)["root"])
-    path = safe_inside(root, entry["path"])
-    if path.is_file():
-        path.unlink()
+    path = safe_path(root, entry["path"])
+    if path.parent != root / FOLDER or path.stem != att_id:
+        raise StateError("Invalid attachment path")
     del index["files"][att_id]
     _save(store, pid, index)
     store.add_event(pid, "user", "CHAT_FILE_REMOVED", {"file": entry["path"]})
+    if path.is_file():
+        if path.stat().st_size > MAX_BINARY_BYTES:
+            raise StateError("The attachment changed. Review it before removal.")
+        original = path.read_bytes()
+
+        def undo():
+            with safe_path(root, entry["path"]).open("xb") as file:
+                file.write(original)
+
+        path.unlink()
+        store.connection.after_rollback.append(undo)
     return {"removed": att_id, "waiting": waiting(store, pid)}
 
 

@@ -90,6 +90,11 @@ def reconcile_execution(store: Store, pid: str, *, confirmed_stopped: bool) -> d
         lock = json.loads(row[0]) if row else {}
         if confirmed_stopped is not True or not needs_recovery(lock) or _alive(lock.get("child")):
             raise StateError("Confirm the previous execution and all its child processes have stopped before recovery.")
+        if lock.get("operation") == "restore" and lock.get("restore"):
+            from .backups import recover_restore
+            root = Path(con.execute("SELECT root FROM projects WHERE id=?", (pid,)).fetchone()[0])
+            recover_restore(con, root, pid, lock)
+            lock.pop("restore")
         con.execute("DELETE FROM project_settings WHERE project_id=? AND key='execution_lock'", (pid,))
         con.execute("UPDATE approvals SET state='DENIED' WHERE project_id=? AND state IN ('PENDING','GRANTED')", (pid,))
         store.event(con, pid, "user", "EXECUTION_RECONCILED", lock)
@@ -104,6 +109,18 @@ class Execution:
     def _save(self, con):
         con.execute("INSERT OR REPLACE INTO project_settings(project_id,key,value_json) VALUES(?,'execution_lock',?)",
                     (self.pid, json.dumps(self.lock)))
+
+    def restore_journal(self, con, *, allow_resolved=False):
+        """Only the durable marker tells us which side of the restore committed."""
+        row = con.execute("SELECT value_json FROM project_settings WHERE project_id=? AND key='execution_lock'",
+                          (self.pid,)).fetchone()
+        persisted = json.loads(row[0]) if row else None
+        expected = {k: v for k, v in self.lock.items() if k != "uncertain"}
+        if persisted == expected or persisted == expected | {"installed": True}:
+            return persisted
+        if allow_resolved and persisted == {k: v for k, v in expected.items() if k != "restore"}:
+            return persisted  # A cleanup callback failed after the recovery commit.
+        raise StateError("The restore journal changed. Keep the files for review.")
 
     def _started(self, process_id: int):
         self.lock["child"] = process_id
@@ -137,8 +154,10 @@ def execution(store: Store, pid: str, operation: str):
     finally:
         with store.tx() as con:
             if active.lock.get("child") or active.lock.get("uncertain"):
+                if "restore" in active.lock:
+                    active.lock = active.restore_journal(con, allow_resolved=True)
                 active.lock["uncertain"] = True
                 active._save(con)
-                store.event(con, pid, "controller", "RECOVERY_REQUIRED", active.lock)
+                store.event(con, pid, "controller", "RECOVERY_REQUIRED", {k: v for k, v in active.lock.items() if k != "restore"})
             else:
                 con.execute("DELETE FROM project_settings WHERE project_id=? AND key='execution_lock'", (pid,))

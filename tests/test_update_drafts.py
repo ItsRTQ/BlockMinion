@@ -45,6 +45,100 @@ class UpdateDrafts(unittest.TestCase):
         self.assertTrue(result["cleanup_pending"])
         return root
 
+    def interrupted_copy(self):
+        copy = update_drafts._copy
+
+        def stop(source, target, *args):
+            copy(source, target, *args)
+            self.partial = target
+            raise KeyboardInterrupt
+
+        with patch.object(update_drafts, "_copy", stop), self.assertRaises(KeyboardInterrupt):
+            self.start()
+        return self.partial
+
+    def test_unpublished_copies_are_reconciled_once_after_restart(self):
+        original = (self.root / "gradle.properties").read_bytes()
+        first = self.interrupted_copy()
+        second = self.interrupted_copy()
+        (second / "gradle.properties").write_text("changed")
+        self.assertIsNone(self.store.get_setting(self.pid, "update_draft"))
+        update_drafts.retry_cleanup(Store(self.store.path))
+        self.assertFalse(first.parent.exists())
+        self.assertEqual((second / "gradle.properties").read_text(), "changed")
+        self.assertTrue((second / "gradlew").exists())
+        self.assertEqual((self.root / "gradle.properties").read_bytes(), original)
+        self.assertTrue(build.release_state(self.store, self.pid)["package"]["enabled"])
+        with self.store.tx() as con:
+            self.assertFalse(con.execute("SELECT key FROM settings WHERE key GLOB '*draft*'").fetchall())
+
+    def test_stop_mid_copy_only_retires_completed_owned_files(self):
+        original = Store.set_global
+        def stop(store, name, value):
+            original(store, name, value)
+            if name.startswith(update_drafts._COPY_FILE) and len(value) > 2:
+                raise KeyboardInterrupt
+
+        with patch.object(Store, "set_global", stop), self.assertRaises(KeyboardInterrupt):
+            self.start()
+        drafts = self.root.parent / ".drafts"
+        self.assertTrue(list(drafts.iterdir()))
+        update_drafts.retry_cleanup(Store(self.store.path))
+        self.assertFalse(list(drafts.iterdir()))
+        self.assertTrue((self.root / "gradlew").exists())
+
+    def test_transient_lock_has_a_fixed_retry_limit(self):
+        target = self.blocked_discard()
+        with patch.object(update_drafts, "_retry", side_effect=BlockingIOError()) as retry:
+            for _ in range(4):
+                update_drafts.retry_cleanup(self.store)
+        self.assertEqual(retry.call_count, 2)
+        update_drafts.retry_cleanup(self.store)
+        self.assertTrue((target / "gradle.properties").is_file())
+
+    def test_failed_copy_withdraws_only_our_short_write_or_metadata_failure(self):
+        original = update_drafts.shutil.copyfileobj
+        for operation in ("copyfileobj", "copystat"):
+            with self.subTest(operation=operation):
+                calls = []
+
+                def fail(src, dest, *args, **kwargs):
+                    calls.append(dest)
+                    if operation == "copyfileobj":
+                        if len(calls) == 1:
+                            return original(src, dest)
+                        dest.write(src.read(3))
+                    raise OSError("disk full")
+
+                with patch.object(update_drafts.shutil, operation, fail), self.assertRaisesRegex(OSError, "disk full"):
+                    self.start()
+                self.assertFalse(list((self.root.parent / ".drafts").iterdir()))
+                self.assertEqual(Path(self.store.project(self.pid)["root"]), self.root)
+
+    def test_failed_copy_never_withdraws_a_replacement(self):
+        def replace(src, dest, **kwargs):
+            self.changed = dest
+            incoming = dest.with_name("replacement")
+            incoming.write_bytes(b"keep")
+            incoming.replace(dest)
+            raise OSError("disk full")
+
+        with patch.object(update_drafts.shutil, "copystat", replace), self.assertRaisesRegex(OSError, "disk full"):
+            self.start()
+        update_drafts.retry_cleanup(self.store)
+        self.assertEqual(self.changed.read_bytes(), b"keep")
+
+    def test_interrupted_partial_write_can_resume_cleanup_on_restart(self):
+        def interrupt(src, dest, *args, **kwargs):
+            dest.write(src.read(3))
+            raise KeyboardInterrupt
+
+        with patch.object(update_drafts.shutil, "copyfileobj", interrupt), self.assertRaises(KeyboardInterrupt):
+            self.start()
+        update_drafts.retry_cleanup(Store(self.store.path))
+        self.assertFalse(list((self.root.parent / ".drafts").iterdir()))
+        self.assertEqual(Path(self.store.project(self.pid)["root"]), self.root)
+
     def test_locked_discard_retries_only_its_own_files_once(self):
         release = build.package_jar(self.store, self.pid, **self.selection)
         saved = self.root / "run/saves/World/level.dat"

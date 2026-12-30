@@ -5,9 +5,12 @@ local recovery evidence, never proof of an online player's reconnection.
 """
 from __future__ import annotations
 
+import hashlib
+import os
 import re
 import secrets
 import shutil
+from contextlib import ExitStack
 from pathlib import Path
 
 from . import build, workflow
@@ -110,15 +113,28 @@ def _files(root):
     return entries
 
 
+def _copy_file(source, path, digest, owned=None):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("x+b") as dest:
+        try:
+            with source.open("rb") as src:
+                shutil.copyfileobj(src, dest)
+        except OSError:
+            if owned is not None:
+                # Bind a short write to our still-open handle, never a replacement path.
+                dest.seek(0)
+                owned[path] = (os.fstat(dest.fileno()), hashlib.file_digest(dest, "sha256").hexdigest())
+            raise
+        if owned is not None:
+            owned[path] = (os.fstat(dest.fileno()), digest)
+    if sha256_file(path) != digest:
+        raise StateError(_CHANGE)
+
+
 def _copy(source, target, manifest):
     target.mkdir(parents=True, exist_ok=False)
     for rel, digest in manifest.items():
-        path = safe_path(target, rel)
-        path.parent.mkdir(parents=True, exist_ok=True)
-        with safe_path(source, rel).open("rb") as src, path.open("xb") as dest:
-            shutil.copyfileobj(src, dest)
-        if sha256_file(path) != digest:
-            raise StateError(_CHANGE)
+        _copy_file(safe_path(source, rel), safe_path(target, rel), digest)
     if _files(target) != manifest:
         raise StateError(_CHANGE)
 
@@ -155,49 +171,107 @@ def _base(pid, draft):
     return root, instance, world, jar
 
 
-def _check(pid, root, draft, outputs):
+def _previous_backup(store, pid, root, draft, saved):
+    """Compare the entire baseline, not just the world or the version string."""
+    digest = Store.digest("backup", saved)
+    checked = set()
+    for event in reversed(store.events_of(pid, _EVENT)):
+        rec = event["payload"]
+        folder = rec.get("folder")
+        if (event["actor"] != "controller" or rec.get("key") != draft["key"]
+                or rec.get("base_revision") != draft["base_revision"] or rec.get("backup") != digest
+                or not isinstance(folder, str) or not re.fullmatch("run/rehearsal-[0-9a-f]{16}", folder)
+                or folder in checked):
+            continue
+        checked.add(folder)
+        try:
+            if _files(safe_path(root, folder + "/backup")) == saved:
+                return folder
+        except (OSError, StateError):
+            continue  # Don't adopt or modify a damaged or unfamiliar old backup.
+
+
+def _retract(root, path, original, owned):
+    """Only withdraw this attempt's private copy. Never sweep a published backup."""
+    try:
+        folder = safe_path(root, path.relative_to(root))
+        if not os.path.samestat(original, folder.lstat()):
+            return
+        if _files(folder) != {p.relative_to(folder).as_posix(): digest for p, (_, digest) in owned.items()}:
+            return
+        if any(not os.path.samestat(stat, p.lstat()) for p, (stat, _) in owned.items()):
+            return
+        for p, (stat, digest) in owned.items():
+            safe_path(root, p.relative_to(root))
+            if not os.path.samestat(stat, p.lstat()) or sha256_file(p) != digest:
+                return
+            p.unlink()
+        # Never recursively remove unrecognized files, even on an error.
+        dirs = {parent for p in owned for parent in p.parents if parent.is_relative_to(folder)}
+        for parent in sorted(dirs | {folder}, key=lambda p: len(p.parts), reverse=True):
+            safe_path(root, parent.relative_to(root)).rmdir()
+    except (OSError, StateError):
+        pass  # Ambiguous or locked. Leave it for inspection.
+
+
+def _check(store, pid, root, draft, outputs, rollback):
     stable, instance, world, jar = _base(pid, draft)
     inventory = _world_files(world)
     count, players = progress(world, inventory)
-    # Keep private backups in the draft's ignored test area, never under the
-    # user's Minecraft profile or inside a dir chosen by HTTP or an event.
-    folder = "run/rehearsal-" + secrets.token_hex(8)
-    path = safe_path(root, folder)
-    path.mkdir(parents=True, exist_ok=False)
-    try:
+    sources = {"world/" + name: (safe_path(world, name), digest) for name, digest in inventory.items()}
+    for name in ("config", "mods"):
+        directory = safe_path(instance, name)
+        if directory.exists():
+            for rel, digest in _files(directory).items():
+                sources[name + "/" + rel] = (safe_path(directory, rel), digest)
+    for source in (jar, safe_path(stable, "gradle.properties"), safe_path(stable, "fabric-profile.lock.json"),
+                   safe_path(instance, "server.properties")):
+        if source.is_file():
+            sources[source.name] = (source, sha256_file(source))
+    saved = {name: digest for name, (_, digest) in sources.items()}
+    if len(saved) > 16384 or sum(p.stat().st_size for p, _ in sources.values()) > _LIMIT:
+        raise StateError("The isolated save exceeds the local rehearsal size limit.")
+    if saved[jar.name] != draft["base_jar"]:
+        raise StateError(_CHANGE)
+
+    folder = _previous_backup(store, pid, root, draft, saved)
+    if folder is None:
+        folder = "run/rehearsal-" + secrets.token_hex(8)
+        path = safe_path(root, folder)
+        path.mkdir(parents=True, exist_ok=False)
+        owned = {}
+        rollback.callback(_retract, root, path, path.lstat(), owned)
         backup = path / "backup"
-        _copy(world, backup / "world", inventory)
-        for name in ("config", "mods"):
-            directory = safe_path(instance, name)
-            if directory.exists():
-                _copy(directory, backup / name, _files(directory))
-        for source in (jar, safe_path(stable, "gradle.properties"), safe_path(stable, "fabric-profile.lock.json"),
-                       safe_path(instance, "server.properties")):
-            if source.is_file():
-                with source.open("rb") as src, safe_path(backup, source.name).open("xb") as dest:
-                    shutil.copyfileobj(src, dest)
-                if sha256_file(backup / source.name) != sha256_file(source):
-                    raise StateError(_CHANGE)
-        saved = _files(backup)
-        if saved[jar.name] != draft["base_jar"] or inventory != _world_files(world):
+        for name, (source, digest) in sources.items():
+            _copy_file(source, safe_path(backup, name), digest, owned)
+        if _files(backup) != saved:
             raise StateError(_CHANGE)
-        restored = path / "restored"
-        _copy(backup, restored, saved)
+    else:
+        backup = safe_path(root, folder + "/backup")
+
+    # Verify a fresh restore on every revision without writing into a prior backup.
+    if inventory != _world_files(world):
+        raise StateError(_CHANGE)
+    restored = safe_path(root, "run/restore-" + secrets.token_hex(8))
+    restored.mkdir()
+    owned = {}
+    original = restored.lstat()
+    try:
+        for name, digest in saved.items():
+            _copy_file(safe_path(backup, name), safe_path(restored, name), digest, owned)
         restored_world = restored / "world"
-        if progress(restored_world, _world_files(restored_world)) != (count, players):
+        if _files(restored) != saved or progress(restored_world, _world_files(restored_world)) != (count, players):
             raise StateError(_CHANGE)
-        workflow.rmtree_long(restored)
-        report = {"files": len(saved), "players": count, "player_files_verified": bool(count),
-                  "restored": True, "replays": 0, "save_observed": None,
-                  "progress_unchanged": None, "player_files_unchanged": None}
-        return {"key": draft["key"], "revision": outputs["revision"], "reason": "CHECKED", "folder": folder,
-                "jar": outputs["artifact_sha256"], "source_jar": draft["base_jar"],
-                "base_revision": draft["base_revision"], "backup": Store.digest("backup", saved),
-                "baseline": players, "player_files": _player_files(inventory),
-                "world": Store.digest("save", inventory), "report": report, "replayable": _replayable(inventory)}
-    except Exception:
-        workflow.rmtree_long(path)
-        raise
+    finally:
+        _retract(root, restored, original, owned)
+    report = {"files": len(saved), "players": count, "player_files_verified": bool(count),
+              "restored": True, "replays": 0, "save_observed": None,
+              "progress_unchanged": None, "player_files_unchanged": None}
+    return {"key": draft["key"], "revision": outputs["revision"], "reason": "CHECKED", "folder": folder,
+            "jar": outputs["artifact_sha256"], "source_jar": draft["base_jar"],
+            "base_revision": draft["base_revision"], "backup": Store.digest("backup", saved),
+            "baseline": players, "player_files": _player_files(inventory),
+            "world": Store.digest("save", inventory), "report": report, "replayable": _replayable(inventory)}
 
 
 def _player_files(files):
@@ -226,7 +300,7 @@ def _record(store, pid, rec):
 def rehearse(store, pid, *, revision, confirmed, action="check"):
     if confirmed is not True or action not in ("check", "prepare", "cancel"):
         raise StateError("Confirm the test copy before continuing.")
-    with execution(store, pid, "rehearsal"):
+    with execution(store, pid, "rehearsal"), ExitStack() as rollback:
         source, outputs = build._verified(store, pid, held=True)
         root = Path(source["root"])
         draft = store.get_setting(pid, "update_draft")
@@ -246,7 +320,7 @@ def rehearse(store, pid, *, revision, confirmed, action="check"):
         else:
             try:
                 if action == "check":
-                    rec = _check(pid, root, draft, outputs)
+                    rec = _check(store, pid, root, draft, outputs, rollback)
                 else:
                     _copy_source(root, rec)
                     rec["prepared"] = True
@@ -256,6 +330,7 @@ def rehearse(store, pid, *, revision, confirmed, action="check"):
                 _record(store, pid, {"key": draft["key"], "revision": outputs["revision"], "reason": "UNSAFE"})
                 raise StateError("Could not verify the copied world and backup. The saved version is unchanged.") from exc
         _record(store, pid, rec)
+        rollback.pop_all()
         return rec["report"]
 
 

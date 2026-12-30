@@ -119,6 +119,24 @@ class Staging(unittest.TestCase):
                 workflow.generate_project(self.store, "cf_mod")
         self.assertEqual(install.call_count, 1)
 
+    def test_interruption_at_validation_keeps_only_verified_staging_eligible(self):
+        spec = workflow.read_spec(self.store.project("cf_mod")["spec"])
+        stages = self.projects / STAGING_DIRNAME
+        with patch.object(fabric, "validate_generated", side_effect=KeyboardInterrupt):
+            with self.assertRaises(KeyboardInterrupt):
+                fabric.generate(spec, self.root)
+            first, = stages.iterdir()
+            with self.assertRaises(KeyboardInterrupt):
+                fabric.generate(spec, self.root)
+        second, = (p for p in stages.iterdir() if p != first)
+        (second / "README.md").write_text("user edit")
+        old = time.time() - 7200
+        for stage in (first, second):
+            os.utime(stage, (old, old))
+        self.assertFalse(self.root.exists())
+        self.assertEqual(sweep_orphan_stagings(self.projects), [first.name])
+        self.assertEqual((second / "README.md").read_text(), "user edit")
+
     def test_simulated_crash_leaves_only_staging_and_sweep_removes_old_ones(self):
         # A crash = exception that skips our cleanup; emulate by raising BaseException subclass we don't catch.
         class Crash(BaseException):
@@ -151,7 +169,7 @@ class Staging(unittest.TestCase):
             pass
         spec = workflow.read_spec(self.store.project("cf_mod")["spec"])
         root = self.projects / STAGING_DIRNAME
-        for n, item in enumerate(("saves", "backup.zip", "README.md", "alias", "unmarked")):
+        for n, item in enumerate(("saves", "backup.zip", "README.md", "alias", "unmarked", "replaced")):
             stage = root / f"cf_mod-20261212-123456-000{n}"
             with patch.object(fabric, "staging_dir_for", return_value=stage), patch.object(fabric.os, "replace", side_effect=Crash), self.assertRaises(Crash):
                 fabric.generate(spec, self.root)
@@ -161,12 +179,18 @@ class Staging(unittest.TestCase):
                 os.link(stage / "README.md", self.projects / item)
             elif item == "unmarked":
                 (stage / fabric._STAGE_RECEIPT).unlink()
+            elif item == "replaced":
+                original = stage / "README.md"
+                replacement = self.projects / "replacement"
+                replacement.write_bytes(original.read_bytes())
+                os.utime(replacement, ns=(original.stat().st_atime_ns, original.stat().st_mtime_ns))
+                replacement.replace(original)
             else:
                 (stage / item).write_text("mine")
             old = time.time() - 7200
             os.utime(stage, (old, old))
         self.assertEqual(sweep_orphan_stagings(self.projects), [])
-        self.assertEqual(len(list(root.iterdir())), 5)
+        self.assertEqual(len(list(root.iterdir())), 6)
         self.assertTrue(all((d / "README.md").is_file() for d in root.iterdir()))
 
     def test_staging_name_omits_slug_when_equal_to_id(self):

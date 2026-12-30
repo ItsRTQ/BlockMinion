@@ -10,6 +10,7 @@ import json
 import shutil
 from pathlib import Path
 
+from .model_storage import install_copy
 from .spec import Spec, Material
 from .state import Store, StateError
 from .validation import InputError
@@ -204,7 +205,7 @@ def install_armor3d(store: Store, pid: str, task_id: str, material: str, *, run_
     a = ws / "src/main/resources/assets" / pid
     targets = {"geo": a / "geo/item/armor" / f"{material}.geo.json", "anim": a / "animations/item/armor" / f"{material}.animation.json", "png": a / "textures/item/armor" / f"{material}.png"}
     for k, dst in targets.items():
-        dst.parent.mkdir(parents=True, exist_ok=True); shutil.copyfile(ws / info["files"][k], dst)
+        dst.parent.mkdir(parents=True, exist_ok=True); install_copy(ws / info["files"][k], dst)
     changed = [str(t.relative_to(ws)).replace("\\", "/") for t in targets.values()]
     from .model_storage import archive
     archived = archive(ws, _safe_dirname(run_id), {Path(r).name: ws / r for r in info["renders"]}, store)

@@ -2,6 +2,8 @@
 
 ## Beyond the first release
 
+- Include incomplete copies with missing ownership records and temporary files still locked after the retry limit in the proposed storage review. Preserve those files until the creator can review them.
+
 - Offer a storage review for legacy imports, old launches and backups whose original project has been removed. Show the owner, size, and recovery impact before the creator chooses what to remove. Keep automatic cleanup limited to disposable files BlockMinion can identify.
 
 - Extend saved-world comparisons beyond verified recipe unlocks to other reviewed progression changes. Require separate reconnect and rollback evidence for multiplayer.

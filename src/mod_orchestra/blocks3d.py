@@ -12,10 +12,10 @@ from __future__ import annotations
 
 import json
 import re
-import shutil
 import time
 from pathlib import Path
 
+from .model_storage import install_copy, install_text
 from .state import Store, StateError
 from .validation import InputError
 
@@ -185,15 +185,15 @@ def wire(store: Store, pid: str, ident: str, *, idle: bool, actions: list[str]) 
     for name, src in support_java(spec.package).items():
         rel = f"{jdir}/{name}"; f = ws / rel
         if not f.is_file():
-            f.parent.mkdir(parents=True, exist_ok=True); f.write_text(src, encoding="utf8"); written.append(rel)
+            f.parent.mkdir(parents=True, exist_ok=True); install_text(f, src); written.append(rel)
         elif f.read_text(encoding="utf8") != src:
             if model3d._known(ws, rel):
-                f.write_text(src, encoding="utf8"); written.append(rel)
+                install_text(f, src); written.append(rel)
             else:
                 coder.append(f"{rel} has edits the controller did not record; make it match its current version, keeping what the edits need:\n{src}")
     index_f, index = _index(ws, pid)
     index["blocks"] = [b for b in index.get("blocks", []) if b.get("id") != ident] + [{"id": ident, "idle": idle, **({"actions": actions} if actions else {})}]
-    index_f.parent.mkdir(parents=True, exist_ok=True); index_f.write_text(json.dumps(index, indent=2) + "\n", encoding="utf8")
+    index_f.parent.mkdir(parents=True, exist_ok=True); install_text(index_f, json.dumps(index, indent=2) + "\n")
     written.append(str(index_f.relative_to(ws)).replace("\\", "/"))
     fmj_rel = "src/main/resources/fabric.mod.json"; fmj = ws / fmj_rel
     if f"{spec.package}.model3d.Block3DInit" not in fmj.read_text(encoding="utf8") or f"{spec.package}.client.Block3DClient" not in fmj.read_text(encoding="utf8"):
@@ -201,7 +201,7 @@ def wire(store: Store, pid: str, ident: str, *, idle: bool, actions: list[str]) 
         if patched is None:
             coder.append(f"in {fmj_rel}: add \"{spec.package}.model3d.Block3DInit\" to the main entrypoints and \"{spec.package}.client.Block3DClient\" to the client ones (after the existing ones)")
         else:
-            fmj.write_text(patched, encoding="utf8"); written.append(fmj_rel)
+            install_text(fmj, patched); written.append(fmj_rel)
     main_rel = f"{jdir}/ModMain.java"; main = ws / main_rel
     text = main.read_text(encoding="utf8") if main.is_file() else ""
     patched = patch_main(text, ident, spec.package) if model3d._known(ws, main_rel) else None
@@ -209,7 +209,7 @@ def wire(store: Store, pid: str, ident: str, *, idle: bool, actions: list[str]) 
         coder.append(f"register the block {ident} as `new {spec.package}.model3d.Block3DBlock(<the same properties>)` instead of `new Block(...)` "
                      "(keep its id, properties and block item); if it already has its own class, make that class extend Block3DBlock")
     elif patched != text:
-        main.write_text(patched, encoding="utf8"); written.append(main_rel)
+        install_text(main, patched); written.append(main_rel)
     return written, coder
 
 
@@ -295,7 +295,7 @@ def install_block3d(store: Store, pid: str, task_id: str, ident: str, *, run_id:
         if k == "geo":
             info["zfight"] = install_geo(ws / info["files"][k], dst)
         else:
-            shutil.copyfile(ws / info["files"][k], dst)
+            install_copy(ws / info["files"][k], dst)
     changed = [str(t.relative_to(ws)).replace("\\", "/") for t in targets.values()]
     written, coder = wire(store, pid, ident, idle=info["animated"], actions=info["actions"])
     changed += written

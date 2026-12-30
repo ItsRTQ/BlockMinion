@@ -6,7 +6,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from mod_orchestra import build, game_assets, runtime_storage, smoke, workflow
-from mod_orchestra.state import Store
+from mod_orchestra.state import StateError, Store
 from release_fixture import fake_jdk, synthetic_build
 
 
@@ -48,6 +48,46 @@ class RuntimeStorage(unittest.TestCase):
             self.assertTrue((folder / "controller.log").is_file())
             self.assertFalse(build.approval_current(self.store, self.pid, stale))
 
+    def test_failed_start_keeps_only_latest_scratch_and_never_reuses_approval(self):
+        synthetic_build(self.store, self.pid, warm=True)
+        for n in (1, 2):
+            request = smoke.request_client(self.store, self.pid)
+            self.store.decide_approval(request["id"], True)
+            with patch.object(smoke, "run_logged", side_effect=OSError("startup failed")), self.assertRaises(OSError):
+                smoke.run_client(self.store, self.pid, request["id"])
+            self.assertEqual(list(self.runs.iterdir()), [self.runs / f"blockminion-runClient-{n}"])
+        self.assertEqual(self.client().name, "blockminion-runClient-3")
+        self.assertEqual(len(list(self.runs.iterdir())), 1)
+
+    def test_uncertain_process_does_not_grant_cleanup(self):
+        synthetic_build(self.store, self.pid, warm=True)
+        first = self.client()
+        request = smoke.request_client(self.store, self.pid)
+        self.store.decide_approval(request["id"], True)
+        with patch.object(smoke, "run_logged", return_value={"terminated": False, "exit_code": 1}), self.assertRaises(StateError):
+            smoke.run_client(self.store, self.pid, request["id"])
+        self.assertTrue(first.exists())
+        self.assertEqual(list(self.store.get_setting(self.pid, "runtime_scratch")["runClient"]), [first.name])
+
+    def test_older_scratch_retries_are_bounded_and_unknown_logs_are_protected(self):
+        synthetic_build(self.store, self.pid, warm=True)
+        first = self.client()
+        original = Path.unlink
+
+        def locked(path, *args, **kwargs):
+            if path.parent == first:
+                raise PermissionError("file locked")
+            return original(path, *args, **kwargs)
+
+        with patch.object(Path, "unlink", locked):
+            for _ in range(3):
+                self.client()
+        self.assertNotIn(first.name, self.store.get_setting(self.pid, "runtime_scratch")["runClient"])
+        protected = self.client(lambda t: (t / "logs").mkdir())
+        self.client()
+        self.assertTrue((first / "launch.gradle").is_file())
+        self.assertTrue((protected / "logs").exists())
+
     def test_protect_unknown_legacy_world_modified_link_and_welcome(self):
         synthetic_build(self.store, self.pid, warm=True)
         legacy = self.runs / "blockminion-runClient-1"
@@ -77,13 +117,14 @@ class RuntimeStorage(unittest.TestCase):
             log.write_text("recorded failure")
             return {"exit_code": 1, "duration_s": 1}
 
-        def prepare():
+        def prepare(runner=fail):
             request = game_assets.request_assets(self.store, self.pid, version=release["version"], revision=release["revision"])
             self.store.decide_approval(request["id"], True, network=True)
-            with patch.object(game_assets, "run_logged", side_effect=fail):
+            with patch.object(game_assets, "run_logged", side_effect=runner):
                 game_assets.prepare_assets(self.store, self.pid, request["id"])
 
-        prepare()
+        with self.assertRaises(OSError):
+            prepare(OSError("could not start preparation"))
         with patch.object(Path, "unlink", side_effect=PermissionError):
             prepare()
         self.assertEqual(len(list(self.runs.iterdir())), 2)

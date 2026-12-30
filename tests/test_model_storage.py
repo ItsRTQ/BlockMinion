@@ -1,5 +1,6 @@
 """Exercise storage boundaries using disposable projects, real local model exports, no agents."""
 import json
+import os
 import tempfile
 from pathlib import Path
 from unittest.mock import patch
@@ -7,9 +8,9 @@ from unittest.mock import patch
 from mod_orchestra import animate, feedback, modeledit, models, model_storage
 from mod_orchestra.conversation import ConversationTransaction
 from mod_orchestra.execution import UnsafePath
-from mod_orchestra.state import StateError
+from mod_orchestra.state import StateError, Store
 from mod_orchestra.validation import InputError
-from test_model_edit import Base, MOB, make_model
+from test_model_edit import Base, MOB, TASK, FakeProvider, dispatch, handoff, make_model
 
 PID = "c_mod"
 
@@ -136,6 +137,92 @@ class Storage(Base):
             before = contents(folder)
             modeledit.cancel_model_edit(self.store, PID, MOB)
             self.assertEqual(contents(folder), before)
+
+    def test_lost_lease_undoes_direct_installer_and_keeps_edit_for_retry(self):
+        self.designed()
+        edit = self.edit()
+        snapshot = contents(edit)
+        installs = self.store.events_of(PID, "MODEL_INSTALLED")
+        self.add_horn()
+        def installed():
+            # Keep the failed worker log. Only its installation should disappear.
+            return {k: v for k, v in contents(self.ws).items() if not k.startswith(".mod-orchestra/runs/")}
+        before = installed()
+        with patch.object(Store, "finish", return_value=False), self.assertRaisesRegex(StateError, "no longer assigned"):
+            dispatch(self.store, PID, task_id=TASK, provider=FakeProvider(handoff()))
+        self.store = Store(self.store.path)
+        self.assertEqual(installed(), before)
+        self.assertEqual(contents(edit), snapshot)
+        self.assertEqual(modeledit.pending_edit(self.store, PID, MOB)["edit"], edit.name)
+        self.assertEqual(self.store.events_of(PID, "MODEL_INSTALLED"), installs)
+        self.assertFalse(self.store.events_of(PID, "MODEL_EDIT_APPLIED"))
+        self.assertEqual(dispatch(self.store, PID, task_id=TASK, provider=FakeProvider(handoff()))["task_state"], "DONE")
+        self.assertFalse(edit.exists())
+
+    def test_lost_lease_reports_locked_output_after_restoring_other_files(self):
+        self.designed()
+        edit = self.edit()
+        self.add_horn()
+        manifest = self.ws / ".mod-orchestra/generation-manifest.json"
+        before = contents(self.assets)
+        signature = model_storage._signature
+
+        def locked(path):
+            if path == manifest:
+                raise PermissionError("sharing violation")
+            return signature(path)
+
+        with patch.object(model_storage, "_signature", side_effect=locked), patch.object(Store, "finish", return_value=False):
+            with self.assertRaisesRegex(StateError, "Restoration incomplete.*generation-manifest"):
+                dispatch(self.store, PID, task_id=TASK, provider=FakeProvider(handoff()))
+        self.assertEqual(contents(self.assets), before)
+        self.assertTrue(edit.exists())
+        self.assertIn("Restoration incomplete", self.store.runs(PID)[-1]["error"])
+
+    def test_locked_edit_retries_once_only_on_the_same_unchanged_snapshot(self):
+        self.model()
+        unlink = Path.unlink
+        for change in ("none", "extra", "modified", "replaced", "still_locked"):
+            with self.subTest(change=change):
+                edit = self.edit()
+                locked = list(edit.iterdir())[1]
+                def block(path, *args, **kwargs):
+                    if path == locked:
+                        raise PermissionError("sharing violation")
+                    return unlink(path, *args, **kwargs)
+                with patch.object(Path, "unlink", block), self.store.tx() as con:
+                    modeledit.cancel_model_edit(ConversationTransaction(self.store, con), PID, MOB)
+                self.assertEqual(len(contents(edit)), 4)
+                self.store = Store(self.store.path)
+                if change == "extra":
+                    (edit / "note").write_bytes(b"mine")
+                if change == "modified":
+                    locked.write_bytes(b"new")
+                if change == "replaced":
+                    old = locked.stat()
+                    other = self.ws / "replacement"
+                    other.write_bytes(locked.read_bytes())
+                    os.utime(other, ns=(old.st_atime_ns, old.st_mtime_ns))
+                    other.replace(locked)
+                left = contents(edit)
+                with patch.object(Path, "unlink", block if change == "still_locked" else unlink):
+                    self.edit()
+                self.edit()
+                if change == "none":
+                    self.assertFalse(edit.exists())
+                else:
+                    self.assertEqual(contents(edit), left)
+
+    def test_windows_sharing_lock_preserves_snapshot_until_a_later_edit(self):
+        if os.name != "nt":
+            self.skipTest("Windows locks open files")
+        self.model()
+        edit = self.edit()
+        with list(edit.iterdir())[1].open("rb"):
+            modeledit.cancel_model_edit(self.store, PID, MOB)
+        self.assertTrue(edit.is_dir())
+        self.edit()
+        self.assertFalse(edit.exists())
 
     def test_animation_requests_have_independent_retry_snapshots(self):
         self.model()

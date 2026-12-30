@@ -2,6 +2,16 @@
 
 ## Project storage and recovery
 
+### Recovery boundaries
+
+- **Restore.** The controller checks the backup's project identity before making a safety ZIP. A private staging directory holds the proposed files and displaced originals. The execution lock records the swap so confirmed recovery can reverse an interrupted installation or finish retiring the old side after a committed restore. Unresolved conflicts keep the recovery data. Gradle caches, build outputs and game runs stay in place.
+- **Draft creation.** Local SQLite settings track newly created entries during copying. Publishing the draft clears that record in the same transaction as the workspace switch. On startup, a live execution lock or active draft defers cleanup. An unrecognized or changed entry stops it. Transient locks get at most two startup attempts.
+- **Designer and chat.** Direct designer installation participates in task completion. A lost assignment rolls back controller-installed files and keeps the pending edit. A locked baseline gets one more check on a later edit of the same asset. Chat attachment files and their index share the transaction outcome.
+- **Test runs.** A failed launch can retire earlier scratch only when process termination is known. Temporary launch files get at most two further retries on later operations of the same kind. Saved worlds, extra game files and unrecognized runs remain untouched.
+- **Compatibility checks.** Within one draft, the controller can reuse a previous backup only when its recorded and on-disk contents match the whole baseline, including the world, configuration, mods and release JAR. Every revision gets a fresh restore check and its own evidence.
+
+### Storage lifecycle
+
 BlockMinion edits the active project in place. Starting a version update creates an isolated draft so the saved release remains available. New backups and drafts omit build outputs, runtime folders, Gradle caches and legacy import scratch. Existing backup ZIPs remain independent recovery points.
 
 - **Designer.** Imports validate in temporary storage. [Model storage](../src/mod_orchestra/model_storage.py) keeps editable files separate from history. Identical historical files can share a path. A pending edit keeps its baseline for retry. Cleanup checks the recorded contents and follows the transaction outcome.
