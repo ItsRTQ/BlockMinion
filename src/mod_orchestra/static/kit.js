@@ -144,7 +144,10 @@ const Guard = (() => {
     for (const d of document.querySelectorAll("#view-project details")) if (!d.dataset.brief && snap.open.includes(detailsKey(d))) d.open = true;
     for (const [key, top] of snap.inner) { const n = [...document.querySelectorAll("#view-project *")].find((x) => keyOf(x) === key); if (n) n.scrollTop = top; }
     window.scrollTo(snap.x, snap.y);
-    if (snap.focus && document.getElementById(snap.focus) && document.activeElement !== document.getElementById(snap.focus)) document.getElementById(snap.focus).focus();
+    // A dialog may have taken focus while the project was rendering.
+    const target = snap.focus && document.getElementById(snap.focus);
+    if (target && target !== document.activeElement && !document.activeElement?.closest(".lightbox:not(.hidden)") &&
+        !target.closest(".lightbox.hidden")) target.focus();
     document.body.style.minHeight = "";
   }
   return { busy, snapshot, hold, restore };
