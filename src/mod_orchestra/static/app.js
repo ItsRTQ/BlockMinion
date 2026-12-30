@@ -672,6 +672,7 @@ async function renderEnv() {
   const ticket = navigation;
   const grid = qs("env-grid"); grid.replaceChildren();
   qs("runtime-card").classList.add("hidden");
+  qs("quota-card").classList.add("hidden");
   qs("minions-card").classList.add("hidden");
   await renderRuntime(ticket);
   if (ticket !== navigation) return;
@@ -762,6 +763,7 @@ async function renderRuntime(ticket) {
       set ? `${set} ${set === 1 ? "función" : "funciones"} con modelo propio` : "Todas las funciones usan el modelo de arriba");
   };
   syncModel();
+  Quota.load();
   // Draft overrides live only in this page and never cross provider boundaries.
   const remember = () => {
     const roles = {};
@@ -790,6 +792,7 @@ async function renderRuntime(ticket) {
       sel.value = s.provider;
       describe();
       syncModel();
+      Quota.load();
     }
     catch (e) { toast(e.message, "bad"); sel.value = s.provider; syncModel(); }
     finally { saving(false); }
@@ -798,14 +801,14 @@ async function renderRuntime(ticket) {
     remember();
     saving(true);
     const role_models = {}; for (const input of qs("env-role-rows").querySelectorAll("input")) role_models[input.dataset.role] = input.value.trim();
-    try { s = { ...s, ...(await api("/api/settings", { role_models, expected_provider: s.provider })) }; delete modelDrafts.get(s.provider).roles; toast(copy("Role models saved", "Modelos por función guardados"), "ok"); syncModel(); }
+    try { s = { ...s, ...(await api("/api/settings", { role_models, expected_provider: s.provider })) }; delete modelDrafts.get(s.provider).roles; toast(copy("Role models saved", "Modelos por función guardados"), "ok"); syncModel(); Quota.load(); }
     catch (e) { toast(e.message, "bad"); }
     finally { saving(false); }
   };
   modelSave.onclick = async () => {
     remember();
     saving(true);
-    try { s = { ...s, ...(await api("/api/settings", { model: modelInput.value, expected_provider: s.provider })) }; delete modelDrafts.get(s.provider).model; toast(s.model ? copy("Model saved: ", "Modelo guardado: ") + s.model : copy("Model cleared (the CLI picks its own)", "Modelo borrado. El proveedor elegirá uno."), "ok"); syncModel(); }
+    try { s = { ...s, ...(await api("/api/settings", { model: modelInput.value, expected_provider: s.provider })) }; delete modelDrafts.get(s.provider).model; toast(s.model ? copy("Model saved: ", "Modelo guardado: ") + s.model : copy("Model cleared (the CLI picks its own)", "Modelo borrado. El proveedor elegirá uno."), "ok"); syncModel(); Quota.load(); }
     catch (e) { toast(e.message, "bad"); }
     finally { saving(false); }
   };

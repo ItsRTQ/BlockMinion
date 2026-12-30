@@ -115,6 +115,33 @@
           <div class="form inline"><button id="env-roles-save" class="mini" data-es="Guardar modelos por función">Save role models</button><span id="env-roles-note" class="muted"></span></div>
         </details>
       </div>
+      <section class="card hidden" id="quota-card" aria-labelledby="quota-title">
+        <div class="card-head quota-head">
+          <h3 id="quota-title" data-es="Cuota de los modelos">Model quota</h3>
+          <select id="quota-provider" aria-label="View quota for" data-es-aria="Ver la cuota de"></select>
+          <button type="button" id="quota-check" aria-describedby="quota-help" data-es="Consultar cuota">Check quota</button>
+        </div>
+        <p id="quota-models"></p>
+        <p id="quota-help" class="muted"></p>
+        <p id="quota-partial" class="hidden warn-text" data-es="Solo se muestran los límites compatibles.">Only supported limits are shown.</p>
+        <div id="quota-status" role="status"></div>
+        <div id="quota-readings"></div>
+        <details id="quota-manual" class="hidden">
+          <summary data-es="Anotar una lectura manual">Record a manual reading</summary>
+          <form id="quota-form" class="form" autocomplete="off">
+            <label><span data-es="Modelo">Model</span><select id="quota-group"></select></label>
+            <label><span data-es="Período">Period</span><select id="quota-window">
+              <option value="unspecified" data-es="Sin especificar">Unspecified</option>
+              <option value="five_hour" data-es="5 horas">5 hours</option>
+              <option value="daily" data-es="Diario">Daily</option>
+              <option value="seven_day" data-es="Semanal">Weekly</option>
+            </select></label>
+            <label><span data-es="Disponible (%)">Left (%)</span><input id="quota-percent" inputmode="decimal" maxlength="12" required></label>
+            <label><span data-es="Reinicio local (opcional)">Local reset (optional)</span><input id="quota-reset" type="datetime-local"></label>
+            <button type="submit" id="quota-save" data-es="Guardar lectura">Save reading</button>
+          </form>
+        </details>
+      </section>
       <div class="card hidden" id="minions-card">
         <div class="card-head">
           <h3><label for="env-minions" data-es="Minions en acción">Minions in action</label></h3>
@@ -600,6 +627,7 @@
 <script src="/kit.js"></script>
 <script src="/mapcore.js"></script>
 <script src="/mapview.js"></script>
+<script src="/quota.js"></script>
 <script src="/app.js"></script>
 </body>
 </html>
