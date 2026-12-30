@@ -110,7 +110,7 @@ export async function loadPage(server, {overrides = {}, settle = true, beforeApp
   });
   const w = dom.window, doc = w.document;
   beforeApp?.(w);
-  for (const file of ['kit.js', 'mapcore.js', 'mapview.js', 'app.js']) { const s = doc.createElement('script'); s.textContent = readFileSync(path.join(STATIC, file), 'utf8'); doc.body.append(s); }
+  for (const file of ['kit.js', 'mapcore.js', 'mapview.js', 'quota.js', 'app.js']) { const s = doc.createElement('script'); s.textContent = readFileSync(path.join(STATIC, file), 'utf8'); doc.body.append(s); }
   const page = {
     dom, w, doc, calls, popups, overrides,
     $: (sel) => doc.querySelector(sel), $$: (sel) => [...doc.querySelectorAll(sel)],

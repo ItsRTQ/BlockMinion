@@ -2,11 +2,12 @@
 from __future__ import annotations
 
 import math
+import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 
-from . import chat, dispatch, model_storage, pairing
+from . import chat, claude_quota, dispatch, model_storage, pairing
 from .conversation import ConversationTransaction
 from .execution import safe_path
 from .pair_stage import Stages
@@ -134,14 +135,20 @@ def _check_ownership(stages, handoff):
         raise StateError("This feature needs the same assets as the Designer. Review the tasks separately.")
 
 
-def _work(jobs, provider, stages):
+def _work(store, jobs, provider, stages):
     # Neither provider receives a database handle or the other worker's workspace.
+    def run(env, log):
+        # Completion order can differ from the order the controller collects results.
+        return provider.run(env, log), time.time()
+
     envelopes = [stages.envelope(j.envelope) for j in jobs]
     with ThreadPoolExecutor(max_workers=2, thread_name_prefix="minion") as pool:
-        futures = [pool.submit(provider.run, env, j.log) for env, j in zip(envelopes, jobs)]
+        futures = [pool.submit(run, env, j.log) for env, j in zip(envelopes, jobs)]
         for job, future in zip(jobs, futures):
             try:
-                job.result = result = future.result()
+                result, checked_at = future.result()
+                job.result = result
+                claude_quota.observe(store, provider, result, checked_at)
                 if result.errors or result.exit_code or result.killed:
                     job.error = redact("; ".join(result.errors))[:500] or "Worker did not finish."
                 elif (validate_handoff(result.handoff) or result.handoff["task"] != job.task["id"]
@@ -177,7 +184,7 @@ def run_pair(store, pid, coder, designer, provider, *, guard, stop=None):
                 local = ConversationTransaction(store, connection)
                 if _assignment(local, pid, tasks, guard, stop, jobs) != baseline:
                     raise StateError("Project changed before dispatch.")
-            _work(jobs, provider, stages)
+            _work(store, jobs, provider, stages)
             with store.tx() as connection:
                 local = ConversationTransaction(store, connection)
                 if _assignment(local, pid, tasks, guard, stop, jobs, publishing=True) != baseline:

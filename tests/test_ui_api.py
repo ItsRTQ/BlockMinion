@@ -646,14 +646,44 @@ class UiApi(unittest.TestCase):
         self.call("/api/settings", {"provider": None})
         self.assertEqual(self.call("/api/settings", {"role_models": {"coordinator": None}})[1]["role_models"], {})
 
+    def test_quota_reads_are_local_and_only_an_explicit_authorized_check_invokes_agy(self):
+        from mod_orchestra import agy_quota, quota
+        refresh = "/api/quota/refresh"
+        choice = {"provider": quota.AGY}
+        reading = {"provider": quota.CLAUDE, "group": "", "window": "five_hour",
+                   "remaining_pct": 37.5, "resets_at": None}
+        row = {"group": "Gemini Models", "window": "seven_day", "remaining_pct": 72,
+               "remaining_count": None, "resets_at": None, "status": "reported"}
+        original = self.call("/api/settings")[1]["provider"]
+        try:
+            with patch.object(agy_quota, "read_quota", return_value=("ok", [row])) as check:
+                self.assertEqual(self.call("/api/quota")[0], 200)
+                self.assertEqual(self.call(refresh)[0], 400)
+                self.assertEqual(self.call(refresh, choice, origin=False)[0], 403)
+                self.assertEqual(self.call(refresh, {"provider": quota.CLAUDE})[0], 400)
+                self.assertEqual(self.call(refresh, dict(choice, command="anything"))[0], 400)
+                self.assertEqual(self.call("/api/quota/manual", reading, origin=False)[0], 403)
+                self.assertEqual(self.call("/api/quota/manual", reading)[0], 200)
+                check.assert_not_called()
+                code, data = self.call(refresh, choice)
+                self.assertEqual((code, data["result"]), (200, "ok"))
+                self.assertEqual(data["providers"][quota.AGY]["rows"][0]["remaining_pct"], 72)
+                self.assertEqual(self.call("/api/quota")[1]["providers"], data["providers"])
+                self.assertEqual(self.call("/api/settings")[1]["provider"], original)
+                check.assert_called_once_with()
+        finally:
+            for name in (quota.AGY, quota.CLAUDE):
+                self.store.set_global("quota:" + name, None)
+
     def test_the_ui_kit_is_served_and_loads_before_the_app(self):
         """kit.js (dialogs, refresh guard, activity banner) must be reachable, never cached, and run before app.js, which uses it."""
         import urllib.request
-        for path in ("/kit.js", "/app.js", "/style.css", "/"):
+        for path in ("/kit.js", "/quota.js", "/app.js", "/style.css", "/"):
             with urllib.request.urlopen(f"http://127.0.0.1:{self.port}{path}") as r:
                 self.assertEqual(r.status, 200, path); self.assertEqual(r.headers["Cache-Control"], "no-store", path)
                 if path == "/":
                     html = r.read().decode(); self.assertLess(html.index('<script src="/kit.js">'), html.index('<script src="/app.js">'))
+                    self.assertLess(html.index('<script src="/quota.js">'), html.index('<script src="/app.js">'))
                     for needle in ('id="dlg"', 'id="activity-bar"', 'id="activity-pill"', 'id="activity-panel"'):
                         self.assertIn(needle, html)
         self.assertEqual(self.call("/api/activity")[1].keys(), {"now", "projects", "recent"})

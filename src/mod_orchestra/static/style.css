@@ -496,6 +496,33 @@ body:has(#view-new:not(.hidden),#view-env:not(.hidden)) #project-panel .language
 #view-env .language-picker{margin-bottom:20px}
 #runtime-card .form.inline{flex-wrap:wrap}
 #runtime-card .form.inline input,#runtime-card .form.inline select{min-width:0;max-width:100%}
+#quota-card{container-type:inline-size;overflow-wrap:anywhere}
+.quota-head{display:flex;align-items:center;flex-wrap:wrap;gap:8px}
+.quota-head h3{margin-right:auto}
+#quota-provider{width:auto;max-width:100%}
+#quota-models,#quota-help,#quota-partial{margin:6px 0 0}
+#quota-status:not(:empty){margin-top:6px}
+#quota-readings{margin-top:12px}
+#quota-readings:has(button){--clear-width:4.5rem}
+.quota-reading{border-top:1px solid var(--line);display:grid;grid-template-columns:minmax(0,1.25fr) minmax(120px,1fr) minmax(0,1fr) var(--clear-width,0px);align-items:center;gap:0 14px;padding:10px 0;font-variant-numeric:tabular-nums}
+.quota-reading small,.quota-reading strong{display:block}
+.quota-reading small{font-size:12px}
+.quota-balance{color:var(--accent)}
+.quota-balance meter{display:block;appearance:none;border:0;border-radius:4px;width:100%;height:6px;background:var(--line);margin-top:5px}
+.quota-balance meter::-webkit-meter-bar{border:0;background:var(--line)}
+.quota-balance meter::-webkit-meter-optimum-value{background:linear-gradient(90deg,var(--accent-2),var(--accent))}
+.quota-balance meter::-moz-meter-bar{background:linear-gradient(90deg,var(--accent-2),var(--accent))}
+#quota-manual summary{cursor:pointer;color:var(--info);margin-top:8px}
+#quota-form{display:flex;flex-wrap:wrap;gap:12px;align-items:flex-end;margin-top:12px}
+#quota-form label{margin:0;min-width:0;flex:1 1 145px}
+#quota-form label:nth-child(3){flex:0 1 104px}
+#quota-form label:last-of-type{flex-basis:220px}
+#quota-form input{min-width:0;color-scheme:dark}
+#quota-save{min-height:40px}
+@container (max-width:570px){
+  .quota-reading{grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:6px 14px}
+  .quota-reading button{justify-self:start}
+}
 #env-roles{margin-top:14px}
 #view-new .language-picker{justify-self:end}
 .sidebar-foot{margin:0;color:var(--muted);padding:0 14px 6px}.nav-section{color:var(--muted)}

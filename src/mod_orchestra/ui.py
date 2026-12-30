@@ -31,7 +31,7 @@ from .game_assets import ASSET_KIND, request_assets, prepare_assets
 from .evidence import record_evidence
 from .fabric import mod_version, validate_generated
 from .redact import redact
-from . import update_drafts
+from . import quota, update_drafts
 
 MAX_BODY = 7_000_000  # texture (≤2 MB) and sound (≤5 MB) uploads arrive base64-encoded
 STATIC_IMAGES = {
@@ -267,6 +267,7 @@ def serve(store: Store, port: int = 8765) -> None:
                     return {"minecraft": PROFILE["minecraft"], "loader": PROFILE["loader"],
                             "loader_version": PROFILE["fabric_loader"]}
                 if path == "/api/doctor": return inspect()
+                if path == "/api/quota": return quota.snapshot(store)
                 if path == "/api/settings":
                     from .design_bridge import available as design_available
                     from .dispatch import provider_name_for, PROVIDER_NAMES
@@ -371,6 +372,8 @@ def serve(store: Store, port: int = 8765) -> None:
                         return validate_generated(root)
                     raise InputError("Unknown project query")
             else:
+                if path == "/api/quota/refresh": return quota.refresh(store, payload)
+                if path == "/api/quota/manual": return quota.manual(store, payload)
                 if path == "/api/settings":
                     if "minion_limit" in payload:
                         if set(payload) != {"minion_limit"}:
@@ -811,7 +814,7 @@ def serve(store: Store, port: int = 8765) -> None:
                 self.send_response(200); self.send_header("Content-Type", STATIC_IMAGES[path])
                 self.send_header("Cache-Control", "private, max-age=86400"); self.send_header("X-Content-Type-Options", "nosniff")
                 self.send_header("Content-Length", str(len(raw))); self.end_headers(); self.wfile.write(raw); return
-            if path in ("/", "/app.js", "/kit.js", "/mapcore.js", "/mapview.js", "/style.css"):
+            if path in ("/", "/app.js", "/kit.js", "/quota.js", "/mapcore.js", "/mapview.js", "/style.css"):
                 if self.headers.get("Host") != f"127.0.0.1:{port}":
                     return self.response({"error": "Invalid host"}, 403)
                 resource = "index.html" if path == "/" else path[1:]

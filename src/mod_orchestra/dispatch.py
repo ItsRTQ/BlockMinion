@@ -15,6 +15,7 @@ from contextlib import nullcontext
 from pathlib import Path
 
 from .capabilities import CAPABILITIES, IDEA_EXCERPT, handoff
+from . import claude_quota
 from .fabric import accept_changes
 from .fabric_integrations import HookReview
 from .modeledit import assignment_state, latest_model_event
@@ -857,6 +858,7 @@ def dispatch(store: Store, pid: str, *, task_id: str | None = None, provider: Ag
             check_code()
         else:
             result = provider.run(envelope, log_path)
+            claude_quota.observe(store, provider, result, time.time())
             if reuse and not result.errors and (result.handoff or {}).get("status") == "DONE":
                 try:
                     code_bridge.verify_direct(envelope, spec, before, hashes, result.handoff.get("changed_files"))

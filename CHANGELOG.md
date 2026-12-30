@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- **Model quota.** Open Settings & environment to compare your providers without changing which one runs your mod. Check Antigravity’s shared limits on demand, see the five-hour and weekly percentages Claude Code reports during runs, or record a manual reading for Claude Code or Gemini CLI. Readings show their source, check time and any known reset time.
+
 - **Minions in action.** Set the shared worker limit to two or three in Settings to let Claude Code work on independent code and artwork for the same mod. The default is one. Activity shows both roles and queued projects. BlockMinion checks each worker's changes before applying them, keeps completed work when the other worker fails and pauses if edits conflict. Two calls can use quota before the next spending check.
 
 - **Editable sprites.** The Designer can revise part of a 16×16 item icon or block texture, preserve layers and recolor a shared shade. BlockMinion generates a close-up preview of accepted icons.

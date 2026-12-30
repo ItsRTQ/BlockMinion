@@ -2,6 +2,8 @@
 
 ## Beyond the first release
 
+- Extend on-demand quota checks to more providers when they offer a supported account command that can run without a model turn. Claude Code currently reports its five-hour and weekly balances through existing worker sessions. Historical charts, alerts and quota-based routing remain deferred. Current readings are informational and never switch providers or start paid work.
+
 - Extend same-mod pairing beyond independent coding and new item models or sprite requests. Evaluate additional design types, reviewed providers, mixed-provider routing and wider task groups with separate permissions. Coordination across UI servers and CLI processes and automatic resumption after restart remain deferred.
 
 - Evaluate standalone sprite tasks for Antigravity and Gemini through the reviewed designer workflow. Larger editable textures and layered worn armor remain deferred.
