@@ -106,7 +106,7 @@ class Sprites(Generated):
         (sp / "gem_pie.png").write_bytes(tinted_item_png("block", (5, 5, 5), (6, 6, 6)))         # opaque item -> rejected
         (sp / "ore.png").write_bytes(original_sprite(2, block=True))                              # opaque block -> ok
         (sp / "contact_sheet.png").write_bytes(tinted_item_png("gem", (1, 1, 1), (2, 2, 2)))
-        h = {"task": "t_mod:SPRITES:2", "status": "DONE", "scope": "s", "changed_files": ["models/sprites/gem.png"], "checks_run": [], "evidence": {"level": "STATIC", "pointer": "models/sprites"}, "risks": [], "unknowns": [], "needs_user": [], "next_agent": "none"}
+        h = {"task": "t_mod:SPRITES:2", "status": "DONE", "scope": "s", "changed_files": [f"models/sprites/{name}.png" for name in ("gem", "gemsteel_sword", "gem_pie", "ore")], "checks_run": [], "evidence": {"level": "STATIC", "pointer": "models/sprites"}, "risks": [], "unknowns": [], "needs_user": [], "next_agent": "none"}
         res = dispatch(self.store, "t_mod", task_id="t_mod:SPRITES:2", provider=FakeProvider("```handoff\n" + json.dumps(h) + "\n```"))
         self.assertEqual(res["task_state"], "DONE", res.get("error"))
         sp_out = res["handoff"]["sprites"]

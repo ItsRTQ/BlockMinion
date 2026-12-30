@@ -102,6 +102,30 @@ def _publish(target, data):
     written[rel] = original, replace_bytes(current, data, receipt=True)
 
 
+def image_receipt(root, path, limit):
+    """Snapshot a bounded sprite file, including an explicit receipt for missing outputs."""
+    current = safe_path(root, path.relative_to(root))
+    if not current.exists():
+        return None
+    if not current.is_file() or current.stat().st_size > limit:
+        raise StateError(f"Cannot safely replace {current.name}.")
+    return _signature(current)
+
+
+def install_bytes(target, data):
+    """Publish validated image bytes under the same rollback receipt as the manifest."""
+    _publish(target, data)
+
+
+def verify_installation():
+    """Reject a concurrent edit without undoing it when restoring this delivery's other files."""
+    root, written = _installation.get()
+    for rel, (_, expected) in written.items():
+        current = safe_path(root, rel)
+        if not current.is_file() or _signature(current) != expected:
+            raise StateError("A design output changed during installation.")
+
+
 def install_text(target, text):
     if _installation.get() is None:
         target.write_text(text, encoding="utf8")

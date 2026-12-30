@@ -74,6 +74,44 @@ test('focus goes back to what had it, and Tab stays inside the dialog', async ()
   press('Cancel'); await p; assert.equal(page.w.document.activeElement, outside);
 });
 
+test('a late project refresh keeps focus in sprite notes and still restores ordinary page focus', () => {
+  const guard = page.eval('Guard'), heading = page.$('#p-name');
+  heading.focus();
+  const snap = guard.snapshot();
+  assert.equal(snap.focus, 'p-name');
+  page.eval('openSpritesDialog()');
+  try {
+    const notes = page.$('#sprites-notes');
+    assert.equal(page.doc.activeElement, notes);
+    notes.value = 'Red grip'; notes.setSelectionRange(4, 8);
+    guard.restore(snap);
+    assert.equal(page.doc.activeElement, notes);
+    assert.deepEqual([notes.selectionStart, notes.selectionEnd], [4, 8]);
+  } finally {
+    page.click(page.$('#modal-sprites .modal-close'));
+  }
+  page.$('#nav-env').focus();
+  guard.restore(snap);
+  assert.equal(page.doc.activeElement, heading);
+});
+
+test('a late project refresh keeps the prompt focused until cancellation', async () => {
+  const guard = page.eval('Guard'), heading = page.$('#p-name');
+  heading.focus();
+  const snap = guard.snapshot();
+  const result = page.eval('promptBox("Name?", "Moon")');
+  await page.waitFor(open);
+  try {
+    const field = page.$('#dlg-f-0');
+    assert.equal(page.doc.activeElement, field);
+    guard.restore(snap);
+    assert.equal(page.doc.activeElement, field);
+  } finally {
+    press('Cancel'); await result;
+  }
+  assert.equal(page.doc.activeElement, heading);
+});
+
 test('while a dialog is open the refresh guard says the page is busy', async () => {
   assert.equal(page.eval('Guard.busy()'), false);
   const p = page.eval('confirmBox("busy?")'); await page.waitFor(open); assert.equal(page.eval('Guard.busy()'), true); press('Cancel'); await p;

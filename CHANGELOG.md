@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- **Editable sprites.** The Designer can revise part of a 16×16 item icon or block texture, preserve layers and recolor a shared shade. BlockMinion generates a close-up preview of accepted icons.
+
 - **Blockbench detection.** Settings now recognizes Blockbench Desktop in standard Windows and macOS locations even when the app is missing from `PATH`. The desktop app remains optional.
 
 - **Remove a recipe in chat.** Review the recipe, its recipe book unlock and the ingredients you keep. Launch applies the change locally. BlockMinion stops if another feature needs the recipe or it cannot verify which files belong to it.
